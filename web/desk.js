@@ -1403,23 +1403,94 @@
     ].join('\n');
   }
 
-  function renderInlineMd(parent, text) {
-    const tokens = String(text || '').split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
-    for (const tok of tokens) {
-      if (!tok) continue;
-      if (tok.startsWith('`') && tok.endsWith('`') && tok.length > 2) {
-        const c = document.createElement('code'); c.textContent = tok.slice(1, -1); parent.appendChild(c);
-      } else if (tok.startsWith('**') && tok.endsWith('**') && tok.length > 4) {
-        const b = document.createElement('strong'); b.textContent = tok.slice(2, -2); parent.appendChild(b);
-      } else {
-        parent.appendChild(document.createTextNode(tok));
-      }
+  function resolveSafeUrl(raw, baseRawUrl = '') {
+    const s = String(raw || '').trim();
+    if (!s) return '';
+    if (/^https?:\/\//i.test(s)) return s;
+    if (baseRawUrl && !/^(javascript|data|vbscript|file):/i.test(s)) {
+      try { return new URL(s, baseRawUrl).href; } catch {}
     }
+    return '';
   }
 
-  function renderSafeMarkdown(text) {
+  function renderInlineMd(parent, text, opts = {}) {
+    const refs = opts.refs || {};
+    const onLink = opts.onLink || null;
+    const baseRaw = opts.baseRawUrl || '';
+    const baseLink = opts.baseLinkUrl || '';
+    const re = /\[!\[([^\]]*)\]\(([^)\s]+)\)\]\(([^)\s]+)\)|!\[([^\]]*)\]\(([^)\s]+)\)|\[([^\]]+)\]\(([^)\s]+)\)|\[([^\]]+)\]\[([^\]]*)\]|`([^`]+)`|\*\*([^*]+)\*\*|\*([^*\n]+)\*/g;
+    const src = String(text || '');
+    let last = 0, m;
+    while ((m = re.exec(src)) !== null) {
+      if (m.index > last) parent.appendChild(document.createTextNode(src.slice(last, m.index)));
+      if (m[2] && m[3]) {
+        // Linked badge/image [![alt](img)](href)
+        const imgUrl = resolveSafeUrl(m[2], baseRaw);
+        const href = resolveSafeUrl(m[3], baseLink);
+        const a = document.createElement('a');
+        a.className = 'md-link';
+        if (href) { a.href = href; a.target = '_blank'; a.rel = 'noopener noreferrer'; }
+        if (href && onLink) a.onclick = ev => { ev.preventDefault(); onLink(href); };
+        if (imgUrl) {
+          const img = document.createElement('img');
+          img.src = imgUrl; img.alt = m[1] || ''; img.loading = 'lazy';
+          img.className = /badge|shield|actions\/workflows/i.test(imgUrl) ? 'md-badge' : 'md-img';
+          a.appendChild(img);
+        } else a.textContent = m[1] || href;
+        parent.appendChild(a);
+      } else if (m[5]) {
+        // Standalone image ![alt](img)
+        const imgUrl = resolveSafeUrl(m[5], baseRaw);
+        if (imgUrl) {
+          const img = document.createElement('img');
+          img.src = imgUrl; img.alt = m[4] || ''; img.loading = 'lazy';
+          img.className = /badge|shield|actions\/workflows/i.test(imgUrl) ? 'md-badge' : 'md-img';
+          parent.appendChild(img);
+        } else parent.appendChild(document.createTextNode(m[4] || ''));
+      } else if (m[6] && m[7]) {
+        // Standard link [label](url)
+        const href = resolveSafeUrl(m[7], baseLink);
+        const a = document.createElement('a');
+        a.className = 'md-link';
+        a.textContent = m[6];
+        if (href) {
+          a.href = href; a.target = '_blank'; a.rel = 'noopener noreferrer';
+          if (onLink) a.onclick = ev => { ev.preventDefault(); onLink(href); };
+        }
+        parent.appendChild(a);
+      } else if (m[8]) {
+        // Reference-style link [label][id]
+        const key = (m[9] || m[8]).toLowerCase();
+        const href = resolveSafeUrl(refs[key] || '', baseLink);
+        if (href) {
+          const a = document.createElement('a');
+          a.className = 'md-link'; a.textContent = m[8]; a.href = href; a.target = '_blank'; a.rel = 'noopener noreferrer';
+          if (onLink) a.onclick = ev => { ev.preventDefault(); onLink(href); };
+          parent.appendChild(a);
+        } else parent.appendChild(document.createTextNode(m[0]));
+      } else if (m[10]) {
+        const c = document.createElement('code'); c.textContent = m[10]; parent.appendChild(c);
+      } else if (m[11]) {
+        const b = document.createElement('strong'); b.textContent = m[11]; parent.appendChild(b);
+      } else if (m[12]) {
+        const em = document.createElement('em'); em.textContent = m[12]; parent.appendChild(em);
+      }
+      last = re.lastIndex;
+    }
+    if (last < src.length) parent.appendChild(document.createTextNode(src.slice(last)));
+  }
+
+  function renderSafeMarkdown(text, opts = {}) {
     const frag = document.createDocumentFragment();
-    const lines = String(text || '').replace(/\r\n/g, '\n').split('\n');
+    const rawLines = String(text || '').replace(/\r\n/g, '\n').split('\n');
+    const refs = {};
+    const lines = [];
+    for (const l of rawLines) {
+      const rm = l.match(/^\s*\[([^\]]+)\]:\s*(\S+)/);
+      if (rm) { refs[rm[1].toLowerCase()] = rm[2]; continue; }
+      lines.push(l);
+    }
+    const mdOpts = { ...opts, refs };
     let i = 0;
     while (i < lines.length) {
       const line = lines[i];
@@ -1433,17 +1504,31 @@
         frag.appendChild(pre);
         continue;
       }
-      if (/^#{1,3}\s+/.test(line)) {
-        const h = document.createElement('div'); h.className = 'chat-h';
-        renderInlineMd(h, line.replace(/^#{1,3}\s+/, ''));
+      if (/^\s*([-*_])\1{2,}\s*$/.test(line)) {
+        const hr = document.createElement('hr'); hr.className = 'md-hr';
+        frag.appendChild(hr); i++; continue;
+      }
+      if (/^#{1,6}\s+/.test(line)) {
+        const lvl = (line.match(/^#+/) || ['#'])[0].length;
+        const h = document.createElement('div');
+        h.className = lvl === 1 ? 'md-h1' : lvl === 2 ? 'md-h2' : 'md-h3';
+        renderInlineMd(h, line.replace(/^#{1,6}\s+/, ''), mdOpts);
         frag.appendChild(h);
         i++; continue;
       }
-      if (/^\s*[-*•]\s+/.test(line)) {
-        const ul = document.createElement('ul'); ul.className = 'chat-ul';
-        while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
+      if (/^\s*>\s?/.test(line)) {
+        const bq = document.createElement('blockquote'); bq.className = 'md-quote';
+        const qLines = [];
+        while (i < lines.length && /^\s*>\s?/.test(lines[i])) { qLines.push(lines[i].replace(/^\s*>\s?/, '')); i++; }
+        renderInlineMd(bq, qLines.join(' '), mdOpts);
+        frag.appendChild(bq); continue;
+      }
+      if (/^\s*[-*•]\s+/.test(line) || /^\s*\d+\.\s+/.test(line)) {
+        const ordered = /^\s*\d+\.\s+/.test(line);
+        const ul = document.createElement(ordered ? 'ol' : 'ul'); ul.className = 'chat-ul';
+        while (i < lines.length && (ordered ? /^\s*\d+\.\s+/.test(lines[i]) : /^\s*[-*•]\s+/.test(lines[i]))) {
           const li = document.createElement('li');
-          renderInlineMd(li, lines[i].replace(/^\s*[-*•]\s+/, ''));
+          renderInlineMd(li, lines[i].replace(ordered ? /^\s*\d+\.\s+/ : /^\s*[-*•]\s+/, ''), mdOpts);
           ul.appendChild(li); i++;
         }
         frag.appendChild(ul); continue;
@@ -1452,20 +1537,20 @@
         const tbl = document.createElement('table'); tbl.className = 'chat-tbl';
         const parseRow = r => r.trim().replace(/^\||\|$/g, '').split('|').map(c => c.trim());
         const thead = document.createElement('thead'), trH = document.createElement('tr');
-        for (const cell of parseRow(line)) { const th = document.createElement('th'); renderInlineMd(th, cell); trH.appendChild(th); }
+        for (const cell of parseRow(line)) { const th = document.createElement('th'); renderInlineMd(th, cell, mdOpts); trH.appendChild(th); }
         thead.appendChild(trH); tbl.appendChild(thead);
         i += 2;
         const tbody = document.createElement('tbody');
         while (i < lines.length && lines[i].includes('|') && lines[i].trim()) {
           const tr = document.createElement('tr');
-          for (const cell of parseRow(lines[i])) { const td = document.createElement('td'); renderInlineMd(td, cell); tr.appendChild(td); }
+          for (const cell of parseRow(lines[i])) { const td = document.createElement('td'); renderInlineMd(td, cell, mdOpts); tr.appendChild(td); }
           tbody.appendChild(tr); i++;
         }
         tbl.appendChild(tbody); frag.appendChild(tbl); continue;
       }
       if (!line.trim()) { i++; continue; }
       const p = document.createElement('p'); p.className = 'chat-p';
-      renderInlineMd(p, line);
+      renderInlineMd(p, line, mdOpts);
       frag.appendChild(p);
       i++;
     }
@@ -2472,6 +2557,164 @@
     { keys: ['qiita', 'zenn', '技術記事'], badge: 'gh', tag: 'DEV', title: 'Zenn / Qiita', desc: 'Japanese software engineering articles.', url: 'https://zenn.dev', extOnly: true },
   ];
 
+  function extractYouTubeStartSec(rawUrl) {
+    try {
+      const u = new URL(rawUrl);
+      const t = u.searchParams.get('t') || u.searchParams.get('start') || '';
+      if (!t) return 0;
+      if (/^\d+$/.test(t)) return Number(t);
+      let sec = 0;
+      const hm = t.match(/(\d+)h/i), mm = t.match(/(\d+)m/i), sm = t.match(/(\d+)s/i);
+      if (hm) sec += Number(hm[1]) * 3600;
+      if (mm) sec += Number(mm[1]) * 60;
+      if (sm) sec += Number(sm[1]);
+      return sec;
+    } catch { return 0; }
+  }
+
+  // ---- Federated Okapi BM25 + Multi-Signal Search Ranking Engine ----------------------------------------------
+  function tokenizeSearchText(str) {
+    const norm = String(str || '').normalize('NFKC').toLowerCase();
+    const out = [];
+    const wordRe = /[a-z0-9_+#.-]+|[\u3040-\u309f\u30a0-\u30ff\u4e00-\u9faf]+/g;
+    let m;
+    while ((m = wordRe.exec(norm)) !== null) {
+      const w = m[0];
+      out.push(w);
+      // Add CJK bigrams for Japanese/Chinese substring recall
+      if (/[\u3040-\u30ff\u4e00-\u9faf]/.test(w) && w.length >= 2) {
+        for (let i = 0; i < w.length - 1; i++) out.push(w.slice(i, i + 2));
+      }
+    }
+    return out;
+  }
+
+  function canonicalUrlKey(raw) {
+    try {
+      const u = new URL(raw);
+      return (u.hostname.replace(/^www\./, '').toLowerCase() + u.pathname.replace(/\/+$/, '') + u.search).toLowerCase();
+    } catch { return String(raw || '').trim().toLowerCase(); }
+  }
+
+  function rankSearchResults(query, rawDocs) {
+    const qNorm = String(query || '').normalize('NFKC').toLowerCase().trim();
+    const qTerms = Array.from(new Set(tokenizeSearchText(qNorm))).filter(t => t.length >= 1);
+
+    // 1. Deduplicate by canonical URL & accumulate multi-source consensus
+    const byKey = new Map();
+    for (const d of rawDocs) {
+      if (!d || !d.url || !/^https?:\/\//i.test(d.url)) continue;
+      const key = canonicalUrlKey(d.url);
+      const prev = byKey.get(key);
+      if (!prev) {
+        byKey.set(key, { ...d, sources: new Set([d.source || 'web']) });
+      } else {
+        prev.sources.add(d.source || 'web');
+        if ((d.desc || '').length > (prev.desc || '').length) prev.desc = d.desc;
+        if ((d.authority || 0) > (prev.authority || 0)) { prev.authority = d.authority; prev.badge = d.badge || prev.badge; prev.tag = d.tag || prev.tag; }
+      }
+    }
+    const docs = Array.from(byKey.values());
+    if (!docs.length) return [];
+
+    // 2. Build field token lists + IDF across candidate corpus (Okapi BM25)
+    const N = docs.length;
+    const prepared = docs.map(d => {
+      let host = '';
+      try { host = new URL(d.url).hostname.replace(/^www\./, '').toLowerCase(); } catch {}
+      const tToks = tokenizeSearchText(d.title || '');
+      const uToks = tokenizeSearchText(host + ' ' + d.url);
+      const sToks = tokenizeSearchText(d.desc || '');
+      const allSet = new Set([...tToks, ...uToks, ...sToks]);
+      return { d, host, tToks, uToks, sToks, allSet };
+    });
+    const df = new Map();
+    for (const t of qTerms) {
+      let c = 0;
+      for (const p of prepared) if (p.allSet.has(t)) c++;
+      df.set(t, c);
+    }
+    const avgT = Math.max(1, prepared.reduce((a, p) => a + p.tToks.length, 0) / N);
+    const avgU = Math.max(1, prepared.reduce((a, p) => a + p.uToks.length, 0) / N);
+    const avgS = Math.max(1, prepared.reduce((a, p) => a + p.sToks.length, 0) / N);
+    const k1 = 1.2, b = 0.75;
+    const bm25Field = (toks, avgLen, term, idf) => {
+      let tf = 0;
+      for (let i = 0; i < toks.length; i++) if (toks[i] === term) tf++;
+      if (!tf) return 0;
+      return idf * ((tf * (k1 + 1)) / (tf + k1 * (1 - b + b * (toks.length / avgLen))));
+    };
+
+    // 3. Score each candidate: BM25F + exact-phrase/domain boost + authority prior + consensus
+    for (const p of prepared) {
+      let bm25 = 0;
+      for (const t of qTerms) {
+        const n_q = df.get(t) || 0;
+        const idf = Math.log(1 + (N - n_q + 0.5) / (n_q + 0.5));
+        bm25 += 3.0 * bm25Field(p.tToks, avgT, t, idf);
+        bm25 += 2.2 * bm25Field(p.uToks, avgU, t, idf);
+        bm25 += 1.0 * bm25Field(p.sToks, avgS, t, idf);
+      }
+      const titleLow = (p.d.title || '').normalize('NFKC').toLowerCase();
+      if (qNorm && titleLow === qNorm) bm25 *= 1.85;
+      else if (qNorm && titleLow.includes(qNorm)) bm25 *= 1.35;
+      if (qNorm && p.host && (p.host === qNorm + '.com' || p.host.startsWith(qNorm + '.'))) bm25 += 5.5;
+      const consensus = (p.d.sources.size - 1) * 1.6;
+      const prior = Number(p.d.authority || 0);
+      p.d.score = Number((bm25 + consensus + prior).toFixed(2));
+      p.d.domain = p.host;
+    }
+    docs.sort((a, b) => b.score - a.score);
+    return docs.slice(0, 14);
+  }
+
+  async function fetchWikidataOfficialSites(q, lang) {
+    try {
+      const sUrl = 'https://www.wikidata.org/w/api.php?action=wbsearchentities&origin=*&format=json&limit=3&language=' + lang + '&uselang=' + lang + '&search=' + encodeURIComponent(q);
+      const sData = await fetch(sUrl).then(r => r.ok ? r.json() : null);
+      const hits = (sData && Array.isArray(sData.search)) ? sData.search : [];
+      if (!hits.length) return [];
+      const ids = hits.map(h => h.id).join('|');
+      const eUrl = 'https://www.wikidata.org/w/api.php?action=wbgetentities&origin=*&format=json&props=claims|labels|descriptions&languages=' + lang + '|en&ids=' + encodeURIComponent(ids);
+      const eData = await fetch(eUrl).then(r => r.ok ? r.json() : null);
+      const ents = (eData && eData.entities) || {};
+      const out = [];
+      for (const h of hits) {
+        const ent = ents[h.id];
+        const p856 = ent && ent.claims && ent.claims.P856;
+        const officialUrl = p856 && p856[0] && p856[0].mainsnak && p856[0].mainsnak.datavalue && p856[0].mainsnak.datavalue.value;
+        if (officialUrl && /^https?:\/\//i.test(officialUrl)) {
+          const isYt = /youtube\.com/i.test(officialUrl);
+          out.push({
+            source: 'wikidata',
+            badge: isYt ? 'yt' : '',
+            tag: isYt ? 'OFFICIAL · VIDEO' : 'OFFICIAL SITE',
+            title: h.label || q,
+            desc: h.description || ('Official website for ' + (h.label || q)),
+            url: officialUrl,
+            authority: 7.5,
+          });
+        }
+      }
+      return out;
+    } catch { return []; }
+  }
+
+  function renderHighlightedSnippet(parent, text, query) {
+    const terms = Array.from(new Set(tokenizeSearchText(query))).filter(t => t.length >= 2).slice(0, 6);
+    const s = String(text || '');
+    if (!terms.length || !s) { parent.textContent = s; return; }
+    const esc = terms.map(t => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).sort((a, b) => b.length - a.length);
+    const re = new RegExp('(' + esc.join('|') + ')', 'ig');
+    let last = 0, m;
+    while ((m = re.exec(s)) !== null) {
+      if (m.index > last) parent.appendChild(document.createTextNode(s.slice(last, m.index)));
+      const mk = document.createElement('mark'); mk.textContent = m[0]; parent.appendChild(mk);
+      last = re.lastIndex;
+    }
+    if (last < s.length) parent.appendChild(document.createTextNode(s.slice(last)));
+  }
+
   function extractYouTubeId(rawUrl) {
     try {
       const u = new URL(rawUrl);
@@ -2611,46 +2854,64 @@
       tab.icon = '🔍';
       tab.title = 'Search: ' + q;
       const lang = /[\u3040-\u30ff\u4e00-\u9faf]/.test(q) ? 'ja' : 'en';
-      const items = [];
-      // 1. Direct official website / service matches (e.g. YouTube, GitHub, Maps, Wikipedia)
+      const rawDocs = [];
       for (const s of SITE_DIRECTORY) {
         if (s.keys.some(k => ql.includes(k) || k.includes(ql))) {
-          items.push({ badge: s.badge, tag: s.tag, title: s.title, desc: s.desc, url: s.url, mode: s.mode || '', extOnly: !!s.extOnly });
+          rawDocs.push({ source: 'dir', badge: s.badge, tag: s.tag, title: s.title, desc: s.desc, url: s.url, mode: s.mode || '', extOnly: !!s.extOnly, authority: 6.0 });
         }
       }
-      // 2. Parallel federated search: DuckDuckGo Instant Answer + GitHub Repos + Wikipedia rich snippets
-      const [ddgRes, ghRes, wikiRes] = await Promise.all([
+      const [wdOfficial, ddgRes, hnRes, ghRes, wikiRes] = await Promise.all([
+        fetchWikidataOfficialSites(q, lang),
         fetch('https://api.duckduckgo.com/?q=' + encodeURIComponent(q) + '&format=json&no_html=1&skip_disambig=1').then(r => r.ok ? r.json() : null).catch(() => null),
-        fetch('https://api.github.com/search/repositories?q=' + encodeURIComponent(q) + '&per_page=3').then(r => r.ok ? r.json() : null).catch(() => null),
-        fetch('https://' + lang + '.wikipedia.org/w/api.php?action=query&list=search&srlimit=5&format=json&origin=*&srsearch=' + encodeURIComponent(q)).then(r => r.ok ? r.json() : null).catch(() => null),
+        fetch('https://hn.algolia.com/api/v1/search?hitsPerPage=6&query=' + encodeURIComponent(q)).then(r => r.ok ? r.json() : null).catch(() => null),
+        fetch('https://api.github.com/search/repositories?q=' + encodeURIComponent(q) + '&per_page=5').then(r => r.ok ? r.json() : null).catch(() => null),
+        fetch('https://' + lang + '.wikipedia.org/w/api.php?action=query&list=search&srlimit=6&format=json&origin=*&srsearch=' + encodeURIComponent(q)).then(r => r.ok ? r.json() : null).catch(() => null),
       ]);
+      for (const o of wdOfficial) rawDocs.push(o);
       if (ddgRes && ddgRes.AbstractURL && ddgRes.AbstractText) {
-        items.push({ badge: '', tag: 'WEB', title: ddgRes.Heading || q, desc: ddgRes.AbstractText.slice(0, 220), url: ddgRes.AbstractURL, mode: '' });
+        rawDocs.push({ source: 'ddg', badge: '', tag: 'INSTANT', title: ddgRes.Heading || q, desc: ddgRes.AbstractText.slice(0, 240), url: ddgRes.AbstractURL, authority: 2.5 });
+      }
+      if (hnRes && Array.isArray(hnRes.hits)) {
+        for (const h of hnRes.hits) {
+          if (!h.url || !h.title) continue;
+          const pts = h.points || 0;
+          rawDocs.push({
+            source: 'hn', badge: '', tag: 'WEB · ' + pts + ' PTS',
+            title: h.title,
+            desc: 'Web article · ' + pts + ' points · ' + (h.num_comments || 0) + ' comments',
+            url: h.url,
+            authority: Math.min(3.5, Math.log1p(pts) * 0.45),
+          });
+        }
       }
       if (ghRes && Array.isArray(ghRes.items)) {
-        for (const repo of ghRes.items.slice(0, 3)) {
-          items.push({
-            badge: 'gh', tag: 'GITHUB ★' + (repo.stargazers_count || 0),
+        for (const repo of ghRes.items) {
+          const stars = repo.stargazers_count || 0;
+          rawDocs.push({
+            source: 'github', badge: 'gh', tag: 'GITHUB ★' + stars,
             title: repo.full_name,
             desc: (repo.description || 'GitHub Repository') + (repo.language ? ' · ' + repo.language : ''),
             url: repo.html_url, mode: 'shield',
+            authority: Math.min(4.2, Math.log1p(stars) * 0.35),
           });
         }
       }
       if (wikiRes && wikiRes.query && Array.isArray(wikiRes.query.search)) {
-        for (const w of wikiRes.query.search.slice(0, 5)) {
+        for (const w of wikiRes.query.search) {
           const snip = String(w.snippet || '').replace(/<[^>]+>/g, '').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
-          items.push({
-            badge: 'wiki', tag: 'WIKIPEDIA',
+          rawDocs.push({
+            source: 'wiki', badge: 'wiki', tag: 'WIKIPEDIA',
             title: w.title,
             desc: snip ? (snip + '…') : 'Wikipedia article',
             url: 'https://' + lang + '.wikipedia.org/wiki/' + encodeURIComponent(w.title.replace(/ /g, '_')),
             mode: 'live',
+            authority: 1.4,
           });
         }
       }
+      const items = rankSearchResults(q, rawDocs);
       tab.loading = false;
-      tab.shieldStat = { blocked: false, text: '🛡 Search · ' + items.length + ' hits · 0 scripts · ' + policy.execUs + ' us' };
+      tab.shieldStat = { blocked: false, text: '🛡 BM25 Search · ' + items.length + ' ranked · 0 scripts · ' + policy.execUs + ' us' };
       tab.content = { kind: 'search', query: q, lang, items };
       renderBrowserWindow();
       return;
@@ -2661,12 +2922,14 @@
     try { uObj = new URL(url); } catch {}
     const ytId = extractYouTubeId(url);
     if (ytId) {
+      const startSec = extractYouTubeStartSec(url);
+      const embedUrl = 'https://www.youtube-nocookie.com/embed/' + encodeURIComponent(ytId) + '?rel=0' + (startSec > 0 ? ('&start=' + startSec) : '');
       tab.loading = false;
       tab.mode = 'live';
       tab.icon = '▶';
       tab.title = 'YouTube · ' + ytId;
-      tab.shieldStat = { blocked: false, text: '▶ YouTube Privacy-Enhanced Embed · URL verified' };
-      tab.content = { kind: 'live_iframe', url: 'https://www.youtube-nocookie.com/embed/' + encodeURIComponent(ytId), externalUrl: url };
+      tab.shieldStat = { blocked: false, text: '▶ YouTube Embed' + (startSec > 0 ? (' @' + startSec + 's') : '') + ' · URL verified' };
+      tab.content = { kind: 'live_iframe', url: embedUrl, externalUrl: url };
       renderBrowserWindow();
       return;
     }
@@ -2973,7 +3236,7 @@
     if (c.kind === 'live_iframe' || c.kind === 'local_live') {
       const bar = document.createElement('div');
       bar.className = 'br-live-bar';
-      bar.innerHTML = '<span>🌐 Live Sandboxed View (<code>no-referrer</code> · URL verified by Wasm)</span><div class="wasm-foot-btns"><button type="button" class="xs" id="br-to-shield">🛡 Shield Reader</button><a class="os-btn-link xs" id="br-ext-a" target="_blank" rel="noopener noreferrer">↗ Open External</a></div>';
+      bar.innerHTML = '<span>🌐 Live Sandboxed View (URL verified by Wasm)</span><div class="wasm-foot-btns"><button type="button" class="xs" id="br-to-shield">🛡 Shield Reader</button><a class="os-btn-link xs" id="br-ext-a" target="_blank" rel="noopener noreferrer">↗ Open External</a></div>';
       bar.querySelector('#br-to-shield').onclick = () => navigateBrowserTab(tab, c.externalUrl || c.url, false, 'shield');
       const a = bar.querySelector('#br-ext-a');
       if (c.kind === 'live_iframe') a.href = c.externalUrl || c.url; else a.hidden = true;
@@ -2981,7 +3244,7 @@
       ifr.className = 'br-iframe';
       ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups allow-presentation');
       ifr.setAttribute('allow', 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen');
-      ifr.setAttribute('referrerpolicy', 'no-referrer');
+      ifr.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
       if (c.kind === 'local_live') ifr.srcdoc = c.rawHtml || '';
       else ifr.src = c.url;
       view.replaceChildren(bar, ifr);
@@ -3057,7 +3320,11 @@
       if (c.readme) {
         const art = document.createElement('article');
         art.className = 'br-article';
-        art.replaceChildren(renderSafeMarkdown(c.readme));
+        art.replaceChildren(renderSafeMarkdown(c.readme, {
+          baseRawUrl: 'https://raw.githubusercontent.com/' + c.owner + '/' + c.repo + '/' + c.branch + '/',
+          baseLinkUrl: 'https://github.com/' + c.owner + '/' + c.repo + '/blob/' + c.branch + '/',
+          onLink: href => navigateBrowserTab(tab, href, true),
+        }));
         page.appendChild(art);
       }
       view.replaceChildren(page);
@@ -3100,14 +3367,16 @@
       list.className = 'br-link-list';
       for (const item of c.items) {
         const row = document.createElement('button');
-        row.type = 'button'; row.className = 'br-link-row';
-        row.innerHTML = '<div class="br-link-head"><span class="br-badge"></span><b></b></div><span class="dim xs-note"></span><small></small>';
+        row.type = 'button'; row.className = 'br-sr-card';
+        row.innerHTML = '<div class="br-sr-top"><span class="br-badge"></span><span class="br-sr-dom"></span><span class="br-sr-score"></span></div><div class="br-sr-title"></div><div class="br-sr-snip"></div>';
         const bd = row.querySelector('.br-badge');
         if (item.badge) bd.classList.add(item.badge);
         bd.textContent = item.tag || 'WEB';
-        row.querySelector('b').textContent = item.title;
-        row.querySelector('.xs-note').textContent = item.desc;
-        row.querySelector('small').textContent = item.url;
+        row.querySelector('.br-sr-dom').textContent = item.domain || item.url;
+        if (typeof item.score === 'number') row.querySelector('.br-sr-score').textContent = 'BM25 ' + item.score.toFixed(1);
+        row.querySelector('.br-sr-title').textContent = item.title;
+        if (c.kind === 'search') renderHighlightedSnippet(row.querySelector('.br-sr-snip'), item.desc || '', c.query);
+        else row.querySelector('.br-sr-snip').textContent = item.desc || '';
         row.onclick = () => {
           if (item.extOnly) { window.open(item.url, '_blank', 'noopener,noreferrer'); return; }
           navigateBrowserTab(tab, item.url, true, item.mode || '');
@@ -3136,7 +3405,10 @@
       if (/^https?:/i.test(c.url)) ea.href = c.url; else ea.hidden = true;
       const art = document.createElement('article');
       art.className = 'br-article';
-      art.replaceChildren(renderSafeMarkdown((c.title ? '# ' + c.title + '\n\n' : '') + (c.text || '(empty)')));
+      art.replaceChildren(renderSafeMarkdown((c.title ? '# ' + c.title + '\n\n' : '') + (c.text || '(empty)'), {
+        baseLinkUrl: /^https?:/i.test(c.url) ? c.url : '',
+        onLink: href => navigateBrowserTab(tab, href, true),
+      }));
       page.append(strip, art);
       view.replaceChildren(page);
       return;
