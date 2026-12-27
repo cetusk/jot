@@ -96,6 +96,16 @@ function buildAiSystemPrompt(wcetBudget = 50000000) {
     '- Keys bits: 0=Left/A, 1=Right/D, 2=Up/W, 3=Down/S, 4=Space, 5=Enter, 6=Z, 7=X, 8..17=Digits 0..9, 18=Backspace, 19=Esc.',
     '- Ptr packs (pressed<<32)|(y<<16)|x in 0..255. Audio receives 735 Q15 mono samples per frame.',
     '- Keep ABI v2 apps compact (~80-220 lines) so formal SMT verification succeeds on the first try.',
+    '- Valid scalar ops ONLY: const.u64(N), const.u32(N), const.i32(N), iadd, isub, imul, udiv, urem, bit.and, bit.or, bit.xor, bit.shl, bit.shr, cmp.eq, cmp.ne, cmp.lt, cmp.le, cmp.gt, cmp.ge, select.scalar, cast.trunc<T>, cast.zext<T>, load.scalar<T>(Reg, idx), store.scalar(Reg, idx, val). Never invent add/sub/mul/mod or C-style if/for/while/return.',
+    '- Every SSA name (%x) must be unique in its function (never reassign %x; use %x1, %x2). Every wave.if/wave.else yielding a value MUST yield the exact same type in both branches.',
+    '- Initialize game/app state inside @fn when Tick == 1 (or State[0] == 0) using wave.if, and keep all State indices provably < 8192 (bit.and(%idx, 8191) + proof.bounds(%idx < 8192)).',
+    '- Verified stdlib helper signatures:',
+    '    gfx_rgb(r:u64, g:u64, b:u64) -> u32',
+    '    gfx_clear(Fb:region_mut<u32,65536>, N:u64, col:u32) -> void',
+    '    gfx_rect(Fb:region_mut<u32,65536>, N:u64, W:u64, H:u64, x:u64, y:u64, rw:u64, rh:u64, col:u32) -> void',
+    '    gfx_circle(Fb:region_mut<u32,65536>, N:u64, W:u64, H:u64, cx:u64, cy:u64, rad:u64, col:u32) -> void',
+    '    gfx_u64(Fb:region_mut<u32,65536>, N:u64, W:u64, H:u64, x:u64, y:u64, val:u64, scale:u64, col:u32) -> void',
+    '    ui_ptr_x(Ptr:u64) -> u64, ui_ptr_y(Ptr:u64) -> u64, ui_ptr_down(Ptr:u64) -> u64, ui_key_down(Keys:u64, bit:u64) -> u64',
     '- Minimal VALID ABI v2 skeleton (follow exact syntax, no nested expressions, always proof.bounds before load/store on dynamic index, always proof.terminates(max_steps=N) on wave.while):',
     '```jots',
     '@import "lib/gfx2d.jots"',
@@ -177,12 +187,46 @@ function buildAiSystemPrompt(wcetBudget = 50000000) {
 }
 
 function extractJotsSource(raw) {
-  const text = String(raw || '').trim();
-  const fenced = /```(?:jots|jot)?\s*\r?\n([\s\S]*?)```/i.exec(text);
-  if (fenced) return fenced[1].trim() + '\n';
-  const start = text.search(/^@(?:import|module|unit)\b/m);
-  if (start >= 0) return text.slice(start).trim() + '\n';
-  return text;
+  let text = String(raw || '').replace(/\r\n/g, '\n').trim();
+  const fenced = /```(?:jots|jot)?\s*\n([\s\S]*?)```/i.exec(text);
+  if (fenced) text = fenced[1].trim();
+  else {
+    const start = text.search(/^@(?:import|module|unit)\b/m);
+    if (start >= 0) text = text.slice(start).trim();
+  }
+  // Strip accidental C++/shell comments that models occasionally emit outside strings
+  text = text.split('\n').filter(line => !/^\s*(?:\/\/|#)/.test(line)).join('\n');
+  return text.trim() + '\n';
+}
+
+function buildRepairHints(diags) {
+  const hints = [];
+  const joined = diags.map(d => (String(d.code || '') + ' ' + String(d.message || '') + ' ' + String(d.counterexample || '')).toLowerCase()).join('\n');
+  if (/bound|oob|range|index/.test(joined)) {
+    hints.push('BOUNDS FIX: Before every dynamic load.scalar/store.scalar on region of size CAP, mask or clamp the index (e.g. %i_s:u64 = bit.and(%i, 8191) or select.scalar) AND place proof.bounds(%i_s < CAP) immediately before the access.');
+  }
+  if (/terminat|max_steps|loop/.test(joined)) {
+    hints.push('LOOP FIX: Every wave.while MUST start with proof.terminates(max_steps = N) for a finite constant N; every wave.for MUST have proof.terminates(steps = N) and proof.affine_bounds(%i < N).');
+  }
+  if (/wcet|cycle|budget/.test(joined)) {
+    hints.push('WCET FIX: Reduce loop trip counts (max_steps) or avoid per-pixel nested loops; draw with gfx_clear + gfx_rect / gfx_circle instead of 65536-iteration scalar loops.');
+  }
+  if (/zero_alloc|arena|alloc/.test(joined)) {
+    hints.push('ZERO-ALLOC FIX: Remove any arena allocation and store all persistent data inside the State:region_mut<u64,8192> buffer.');
+  }
+  if (/stack|call_graph/.test(joined)) {
+    hints.push('STACK FIX: Add proof.stack_bound(2048) to every @fn and abi.call_graph(max_depth=8, max_stack_bytes=8192, acyclic=true) inside @silicon.');
+  }
+  if (/parse|syntax|expect|token|brace|unknown/.test(joined)) {
+    hints.push('SYNTAX FIX: Remove all comments, avoid nested expressions (strict 3-address SSA), ensure every "{" ends a line and every "}" is on its own line, and use only valid ops (iadd, isub, imul, bit.and/or/xor/shl/shr, cmp.*, select.scalar, call.direct).');
+  }
+  if (/redef|ssa|type|mismatch|undef/.test(joined)) {
+    hints.push('SSA/TYPE FIX: Give every %var a unique name within its @fn, declare explicit types (%v:u64 = ...), and ensure wave.if / wave.else yield identical types.');
+  }
+  if (/abi|export|region/.test(joined)) {
+    hints.push('ABI FIX: Match the exact ABI v2 signature: (Fb:region_mut<u32,65536>, State:region_mut<u64,8192>, Audio:region_mut<i32,1024>, Tick:u64, Ptr:u64, Keys:u64, ParamA:u64, ParamB:u64) -> u64.');
+  }
+  return hints;
 }
 
 function formatRepairPrompt(prevSource, verdict) {
@@ -190,16 +234,18 @@ function formatRepairPrompt(prevSource, verdict) {
   const diags = Array.isArray(verdict.diagnostics) && verdict.diagnostics.length
     ? verdict.diagnostics
     : [{ code: 'verify.failed', line: 0, message: verdict.reason || 'rejected', counterexample: '' }];
+  const hints = buildRepairHints(diags);
   return [
     'Your previous .jots program was REJECTED by ' + gateName + '.',
     'Structured diagnostics JSON:',
     JSON.stringify({ gate: gateName, reason: verdict.reason || '', diagnostics: diags }, null, 2),
+    hints.length ? ('Targeted repair guidance:\n- ' + hints.join('\n- ')) : '',
     'Fix EVERY reported issue (including bounds/counterexample, zero_alloc, WCET budget, or ABI) and output ONLY the complete repaired .jots unit.',
     'Previous source:',
     '```jots',
     prevSource.trim(),
     '```',
-  ].join('\n');
+  ].filter(Boolean).join('\n');
 }
 
 const DEFAULT_ENDPOINTS = {
