@@ -267,7 +267,7 @@ inline constexpr uint32_t kCallGraphMaxStackLocal = 16384;
 inline constexpr uint64_t kWhileMaxSteps = uint64_t(1) << 40;  // wave.while proof.terminates(max_steps = <const>)
 // Limits of functions: the __jot_cap_gate span of a buffer is none and comes on top.
 inline constexpr size_t kMaxFunctionSpans = 1024;        // functions per verified code buffer, default of X64Policy
-inline constexpr size_t kMaxUnitFunctionSpans = 4096;    // the same for a compiled unit (x64_policy; v0.1.1: raised from 2048)
+inline constexpr size_t kMaxUnitFunctionSpans = 2048;    // the same for a compiled unit (x64_policy; Stage 0 / Stage 1 spec parity)
 
 // Alignment pad of a canonical frame with P pushes and `scratch` (a multiple of 8) scratch bytes: the
 // 0 or 8 bytes that make (8 + 8*P + 16*X + scratch + pad) % 16 == 0.
