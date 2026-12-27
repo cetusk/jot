@@ -1,5 +1,5 @@
-<p align="left">
-  <img src="docs/assets/jot-banner.svg" alt="jot" width="320">
+<p align="center">
+  <img src="docs/assets/jot-banner.svg" alt="jot" width="100%">
 </p>
 
 # jot
