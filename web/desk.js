@@ -411,6 +411,10 @@
   let installedPkgIds = new Set(['music', 'starfighter', 'breakout']); // Showcase HD 3D Starfighter, Breakout & Music; users install more via Packages / AI
   let filesFilter = '';
   let filesSelectedPath = '';
+  const filesSelectedSet = new Set();
+  let filesLastClickIdx = -1;
+  const deskSelectedPaths = new Set();
+  let lastMarqueeEndAt = 0;
   let sysLibCache = null; // Map<path, { bytes, sha256, content }>
   let editorTabs = []; // { path, content, savedContent, readOnly }
   let editorSplitMd = false;
@@ -1484,6 +1488,69 @@
     return r;
   }
 
+  function attachMarqueeSelection(container, opts) {
+    if (!container || container.dataset.marqueeWired) return;
+    container.dataset.marqueeWired = '1';
+    container.addEventListener('pointerdown', ev => {
+      if (ev.button !== 0) return;
+      if (opts.canStart && !opts.canStart(ev)) return;
+      const additive = ev.ctrlKey || ev.metaKey || ev.shiftKey;
+      const sx = ev.clientX, sy = ev.clientY;
+      const baseSel = additive ? new Set(opts.getSelected()) : new Set();
+      let box = null;
+      let active = false;
+
+      const updateBox = (cx, cy) => {
+        const crect = container.getBoundingClientRect();
+        const x1 = Math.min(sx, cx), y1 = Math.min(sy, cy);
+        const x2 = Math.max(sx, cx), y2 = Math.max(sy, cy);
+        if (box) {
+          box.style.left = Math.round(x1 - crect.left + container.scrollLeft) + 'px';
+          box.style.top = Math.round(y1 - crect.top + container.scrollTop) + 'px';
+          box.style.width = Math.max(1, Math.round(x2 - x1)) + 'px';
+          box.style.height = Math.max(1, Math.round(y2 - y1)) + 'px';
+        }
+        const hit = new Set(baseSel);
+        const nodes = container.querySelectorAll(opts.itemSelector);
+        for (const node of nodes) {
+          const r = node.getBoundingClientRect();
+          const overlap = !(r.right < x1 || r.left > x2 || r.bottom < y1 || r.top > y2);
+          const id = node.dataset.path;
+          if (!id) continue;
+          if (overlap) hit.add(id);
+          else if (!additive) hit.delete(id);
+        }
+        opts.onUpdate(hit);
+      };
+
+      const onMove = mv => {
+        if (!active) {
+          if (Math.hypot(mv.clientX - sx, mv.clientY - sy) < 5) return;
+          active = true;
+          document.body.classList.add('os-dragging');
+          box = document.createElement('div');
+          box.className = 'os-marquee';
+          container.appendChild(box);
+        }
+        updateBox(mv.clientX, mv.clientY);
+      };
+      const onDone = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onDone);
+        window.removeEventListener('pointercancel', onDone);
+        if (box) box.remove();
+        if (active) {
+          document.body.classList.remove('os-dragging');
+          lastMarqueeEndAt = Date.now();
+          if (opts.onFinish) opts.onFinish();
+        }
+      };
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onDone);
+      window.addEventListener('pointercancel', onDone);
+    });
+  }
+
   function openFilesWindow() {
     const win = createOrFocusWindow({ id: 'files', appId: 'files', kind: 'native', title: 'Files Explorer', icon: '◫', w: 820, h: 490, x: 36, y: 22 });
     if (!win.bodyEl.dataset.wired) {
@@ -1533,16 +1600,97 @@
         vfsMkdir(dir + '/Folder_' + (vfsDirs().length + 1));
       };
       win.bodyEl.querySelector('#fl-import').onclick = () => importLocalFilesToVfs(vfsCwd.startsWith('/home') ? vfsCwd : '/home/Documents');
+      const itemsEl = win.bodyEl.querySelector('#fl-items');
+      if (itemsEl) {
+        itemsEl.onclick = ev => {
+          if (Date.now() - lastMarqueeEndAt < 180) return;
+          if (ev.target === itemsEl) {
+            filesSelectedSet.clear();
+            filesSelectedPath = '';
+            renderFilesWindow();
+          }
+        };
+        attachMarqueeSelection(itemsEl, {
+          itemSelector: '.fl-row[data-path]',
+          canStart: ev => !ev.target.closest('button, input'),
+          getSelected: () => filesSelectedSet,
+          onUpdate: hit => {
+            filesSelectedSet.clear();
+            for (const p of hit) filesSelectedSet.add(p);
+            filesSelectedPath = hit.size === 1 ? Array.from(hit)[0] : (filesSelectedPath && hit.has(filesSelectedPath) ? filesSelectedPath : (Array.from(hit)[0] || ''));
+            itemsEl.querySelectorAll('.fl-row[data-path]').forEach(n => n.classList.toggle('sel', filesSelectedSet.has(n.dataset.path)));
+          },
+          onFinish: () => {
+            renderFilesPreview(filesSelectedPath);
+            updateFilesFooterCount();
+          },
+        });
+      }
     }
     renderFilesWindow();
     return win;
   }
 
+  function updateFilesFooterCount() {
+    const ft = $('fl-foot');
+    if (!ft) return;
+    const base = ft.dataset.baseText || ft.textContent;
+    ft.textContent = filesSelectedSet.size > 0
+      ? (filesSelectedSet.size + ' selected · ' + base)
+      : base;
+  }
+
   async function renderFilesPreview(filePath) {
     const pv = $('fl-preview');
     if (!pv) return;
+    if (filesSelectedSet.size > 1) {
+      const paths = Array.from(filesSelectedSet);
+      const writable = paths.filter(p => !isReadOnlyPath(p) && vfsRead(p) !== null);
+      const filePaths = paths.filter(p => vfsRead(p) !== null || isReadOnlyPath(p));
+      let totalBytes = 0;
+      for (const p of paths) { const c = vfsRead(p); if (c !== null) totalBytes += c.length; }
+      pv.innerHTML =
+        '<div class="fl-pv-head">' +
+          '<div class="fl-pv-title">' + icUi('layers', 16) + '<b></b></div>' +
+          '<div class="dim xs-note" id="fl-pv-meta"></div>' +
+        '</div>' +
+        '<div class="fl-pv-actions" id="fl-pv-acts"></div>' +
+        '<pre class="fl-pv-code" id="fl-pv-code"></pre>';
+      pv.querySelector('.fl-pv-title b').textContent = paths.length + ' items selected';
+      pv.querySelector('#fl-pv-meta').textContent = (totalBytes ? (totalBytes + ' B total · ') : '') + 'Drag to select · Ctrl/Shift+Click to adjust';
+      pv.querySelector('#fl-pv-code').textContent = paths.map(p => '• ' + p).join('\n');
+      const acts = pv.querySelector('#fl-pv-acts');
+      const addB = (ic, lbl, cls, fn) => {
+        const b = document.createElement('button');
+        b.type = 'button'; b.className = cls + ' ic-btn';
+        b.innerHTML = (ic ? icUi(ic, 12) : '') + '<span>' + lbl + '</span>';
+        b.onclick = fn;
+        acts.appendChild(b);
+      };
+      if (filePaths.length) {
+        addB('edit', 'Open All (' + filePaths.length + ')', 'primary xs', async () => { for (const p of filePaths) await openNotesWindow(p); });
+        addB('upload', 'Download (' + filePaths.length + ')', 'ghost xs', async () => {
+          for (const p of filePaths) {
+            const t = await readAnyVfs(p);
+            if (t !== null && sys()) sys().downloadLocalFile(p.split('/').pop(), t);
+          }
+          notify('Downloaded ' + filePaths.length + ' file(s)', 'ok');
+        });
+      }
+      if (writable.length) {
+        addB('trash', 'Delete (' + writable.length + ')', 'ghost xs', () => {
+          for (const p of writable) vfsDelete(p);
+          filesSelectedSet.clear();
+          filesSelectedPath = '';
+          saveVault(true);
+          renderFilesWindow();
+          notify('Deleted ' + writable.length + ' file(s)', 'ok');
+        });
+      }
+      return;
+    }
     if (!filePath) {
-      pv.innerHTML = '<div class="fl-pv-empty"><div class="fl-pv-glyph">' + icApp('files', 36) + '</div><b>No file selected</b><p class="dim xs-note">Click any file to inspect its contents, verify .jots code, rename, or download to your PC.</p></div>';
+      pv.innerHTML = '<div class="fl-pv-empty"><div class="fl-pv-glyph">' + icApp('files', 36) + '</div><b>No file selected</b><p class="dim xs-note">Click any file to inspect, or drag a box across files to multi-select.</p></div>';
       return;
     }
     const ro = isReadOnlyPath(filePath);
@@ -1625,7 +1773,7 @@
         const b = document.createElement('button');
         b.type = 'button'; b.className = 'fl-crumb' + (i === segs.length - 1 ? ' on' : '');
         b.textContent = (i > 0 ? '/ ' : '') + seg;
-        b.onclick = () => { vfsCwd = target; filesSelectedPath = ''; renderFilesWindow(); };
+        b.onclick = () => { vfsCwd = target; filesSelectedPath = ''; filesSelectedSet.clear(); renderFilesWindow(); };
         return b;
       }));
     }
@@ -1638,7 +1786,7 @@
       b.className = 'fl-dir-btn' + (d === vfsCwd ? ' on' : '');
       b.innerHTML = icUi('folder', 13) + '<span></span>';
       b.querySelector('span').textContent = d.replace(/^\/home\/?/, 'home/');
-      b.onclick = () => { vfsCwd = d; filesSelectedPath = ''; renderFilesWindow(); };
+      b.onclick = () => { vfsCwd = d; filesSelectedPath = ''; filesSelectedSet.clear(); renderFilesWindow(); };
       sideNodes.push(b);
     }
     sideNodes.push(mkHdr('SYSTEM (READ-ONLY)'));
@@ -1648,7 +1796,7 @@
       b.className = 'fl-dir-btn' + (d === vfsCwd ? ' on' : '');
       b.innerHTML = icUi(ic, 13) + '<span></span>';
       b.querySelector('span').textContent = lbl;
-      b.onclick = () => { vfsCwd = d; filesSelectedPath = ''; renderFilesWindow(); };
+      b.onclick = () => { vfsCwd = d; filesSelectedPath = ''; filesSelectedSet.clear(); renderFilesWindow(); };
       sideNodes.push(b);
     }
     dirsEl.replaceChildren(...sideNodes);
@@ -1668,19 +1816,44 @@
       fileList = listed.files;
     }
 
+    const visiblePaths = [];
     for (const d of dirList) {
       if (q && !d.toLowerCase().includes(q)) continue;
+      const dirPath = normPath(vfsCwd + '/' + d, '/home');
+      const rowIdx = visiblePaths.length;
+      visiblePaths.push(dirPath);
       const row = document.createElement('div');
-      row.className = 'fl-row';
+      row.className = 'fl-row' + (filesSelectedSet.has(dirPath) ? ' sel' : '');
+      row.dataset.path = dirPath;
+      row.dataset.kind = 'dir';
       row.innerHTML = '<span class="fl-row-l">' + icUi('folder', 15, 'ic-jots') + '<b></b></span><span class="dim">folder</span>';
       row.querySelector('b').textContent = d;
-      row.onclick = () => { vfsCwd = normPath(vfsCwd + '/' + d, '/home'); filesSelectedPath = ''; renderFilesWindow(); };
+      row.onclick = ev => {
+        if (Date.now() - lastMarqueeEndAt < 180) return;
+        if (ev.ctrlKey || ev.metaKey) {
+          if (filesSelectedSet.has(dirPath)) filesSelectedSet.delete(dirPath); else filesSelectedSet.add(dirPath);
+          filesLastClickIdx = rowIdx;
+          renderFilesWindow();
+          return;
+        }
+        if (ev.shiftKey && filesLastClickIdx >= 0) {
+          const [a, b] = [Math.min(filesLastClickIdx, rowIdx), Math.max(filesLastClickIdx, rowIdx)];
+          for (let i = a; i <= b; i++) filesSelectedSet.add(visiblePaths[i]);
+          renderFilesWindow();
+          return;
+        }
+        vfsCwd = dirPath; filesSelectedPath = ''; filesSelectedSet.clear(); renderFilesWindow();
+      };
       rows.push(row);
     }
     for (const f of fileList) {
       if (q && !f.name.toLowerCase().includes(q)) continue;
+      const rowIdx = visiblePaths.length;
+      visiblePaths.push(f.path);
       const row = document.createElement('div');
-      row.className = 'fl-row' + (filesSelectedPath === f.path ? ' sel' : '');
+      row.className = 'fl-row' + ((filesSelectedSet.has(f.path) || filesSelectedPath === f.path) ? ' sel' : '');
+      row.dataset.path = f.path;
+      row.dataset.kind = 'file';
       const left = document.createElement('span');
       left.className = 'fl-row-l';
       left.innerHTML = icFile(f.name, 15) + '<span></span>';
@@ -1689,10 +1862,39 @@
       right.className = 'dim';
       right.textContent = f.bytes ? (f.bytes + ' B') : (f.tag || 'jots');
       row.append(left, right);
-      row.onclick = () => { filesSelectedPath = f.path; renderFilesWindow(); };
+      row.onclick = ev => {
+        if (Date.now() - lastMarqueeEndAt < 180) return;
+        if (ev.ctrlKey || ev.metaKey) {
+          if (filesSelectedSet.has(f.path)) filesSelectedSet.delete(f.path); else filesSelectedSet.add(f.path);
+          filesSelectedPath = filesSelectedSet.has(f.path) ? f.path : (Array.from(filesSelectedSet)[0] || '');
+        } else if (ev.shiftKey && filesLastClickIdx >= 0) {
+          const [a, b] = [Math.min(filesLastClickIdx, rowIdx), Math.max(filesLastClickIdx, rowIdx)];
+          for (let i = a; i <= b; i++) filesSelectedSet.add(visiblePaths[i]);
+          filesSelectedPath = f.path;
+        } else {
+          filesSelectedSet.clear();
+          filesSelectedSet.add(f.path);
+          filesSelectedPath = f.path;
+        }
+        filesLastClickIdx = rowIdx;
+        renderFilesWindow();
+      };
       row.ondblclick = () => openNotesWindow(f.path);
       row.oncontextmenu = ev => {
         ev.preventDefault(); ev.stopPropagation();
+        if (filesSelectedSet.size > 1 && filesSelectedSet.has(f.path)) {
+          const selFiles = Array.from(filesSelectedSet).filter(p => vfsRead(p) !== null || isReadOnlyPath(p));
+          const selWritable = selFiles.filter(p => !isReadOnlyPath(p));
+          const multiItems = [
+            { uiIcon: 'edit', label: 'Open ' + selFiles.length + ' Files in Editor', action: async () => { for (const p of selFiles) await openNotesWindow(p); } },
+            { uiIcon: 'upload', label: 'Download ' + selFiles.length + ' Files', action: async () => { for (const p of selFiles) { const t = await readAnyVfs(p); if (t !== null && sys()) sys().downloadLocalFile(p.split('/').pop(), t); } notify('Downloaded ' + selFiles.length + ' file(s)', 'ok'); } },
+          ];
+          if (selWritable.length) {
+            multiItems.push({ sep: true }, { uiIcon: 'trash', label: 'Delete ' + selWritable.length + ' Files', danger: true, action: () => { for (const p of selWritable) vfsDelete(p); filesSelectedSet.clear(); filesSelectedPath = ''; saveVault(true); renderFilesWindow(); notify('Deleted ' + selWritable.length + ' file(s)', 'ok'); } });
+          }
+          showContextMenu(ev.clientX, ev.clientY, multiItems);
+          return;
+        }
         const ro = isReadOnlyPath(f.path);
         const items = [
           { icon: '▤', label: 'Open in Editor', action: () => openNotesWindow(f.path) },
@@ -1705,7 +1907,7 @@
           items.push(
             { icon: '⧉', label: 'Duplicate', action: () => { vfsWrite(normPath('copy_' + f.name, vfsCwd), vfsRead(f.path) || ''); saveVault(true); } },
             { sep: true },
-            { icon: '×', label: 'Delete', danger: true, action: () => { vfsDelete(f.path); if (filesSelectedPath === f.path) filesSelectedPath = ''; saveVault(true); } },
+            { icon: '×', label: 'Delete', danger: true, action: () => { vfsDelete(f.path); filesSelectedSet.delete(f.path); if (filesSelectedPath === f.path) filesSelectedPath = ''; saveVault(true); } },
           );
         }
         showContextMenu(ev.clientX, ev.clientY, items);
@@ -1720,8 +1922,14 @@
     }
     itemsEl.replaceChildren(...rows);
     const ft = $('fl-foot');
-    if (ft) ft.textContent = dirList.length + ' folder(s) · ' + fileList.length + ' file(s) in ' + vfsCwd + (vfsCwd.startsWith('/home') ? ' · SHA-256 Vault' : ' · Verified Read-Only System VFS');
+    if (ft) {
+      ft.dataset.baseText = dirList.length + ' folder(s) · ' + fileList.length + ' file(s) in ' + vfsCwd + (vfsCwd.startsWith('/home') ? ' · SHA-256 Vault' : ' · Verified Read-Only System VFS');
+      updateFilesFooterCount();
+    }
     if (filesSelectedPath && !fileList.some(f => f.path === filesSelectedPath)) filesSelectedPath = '';
+    for (const p of Array.from(filesSelectedSet)) {
+      if (!visiblePaths.includes(p)) filesSelectedSet.delete(p);
+    }
     renderFilesPreview(filesSelectedPath);
   }
 
@@ -5675,10 +5883,15 @@
     // Also any files placed directly in /home root
     for (const f of homeListed.files) entries.push({ kind: 'file', name: f.name, path: f.path, bytes: f.bytes });
 
+    const validPaths = new Set(entries.map(e => e.path));
+    for (const p of Array.from(deskSelectedPaths)) if (!validPaths.has(p)) deskSelectedPaths.delete(p);
+
     el.replaceChildren(...entries.map(item => {
       const b = document.createElement('button');
       b.type = 'button';
-      b.className = 'desk-icon';
+      b.className = 'desk-icon' + (deskSelectedPaths.has(item.path) ? ' sel' : '');
+      b.dataset.path = item.path;
+      b.dataset.kind = item.kind;
       b.title = item.path + (item.kind === 'dir' ? ' (Double-click to open folder)' : ' (' + item.bytes + ' B · Double-click to open)');
       const ic = item.kind === 'dir'
         ? icApp('files', 36)
@@ -5687,16 +5900,65 @@
       b.querySelector('.desk-icon-lbl').textContent = item.name;
       b.onclick = ev => {
         ev.stopPropagation();
-        el.querySelectorAll('.desk-icon.sel').forEach(n => n.classList.remove('sel'));
-        b.classList.add('sel');
+        if (ev.ctrlKey || ev.metaKey || ev.shiftKey) {
+          if (deskSelectedPaths.has(item.path)) deskSelectedPaths.delete(item.path);
+          else deskSelectedPaths.add(item.path);
+        } else {
+          deskSelectedPaths.clear();
+          deskSelectedPaths.add(item.path);
+        }
+        el.querySelectorAll('.desk-icon').forEach(n => n.classList.toggle('sel', deskSelectedPaths.has(n.dataset.path)));
       };
       b.ondblclick = ev => {
         ev.stopPropagation();
-        if (item.kind === 'dir') { vfsCwd = item.path; filesSelectedPath = ''; openFilesWindow(); }
+        if (item.kind === 'dir') { vfsCwd = item.path; filesSelectedPath = ''; filesSelectedSet.clear(); openFilesWindow(); }
         else openNotesWindow(item.path);
       };
       b.oncontextmenu = ev => {
         ev.preventDefault(); ev.stopPropagation();
+        if (!deskSelectedPaths.has(item.path)) {
+          deskSelectedPaths.clear();
+          deskSelectedPaths.add(item.path);
+          el.querySelectorAll('.desk-icon').forEach(n => n.classList.toggle('sel', deskSelectedPaths.has(n.dataset.path)));
+        }
+        if (deskSelectedPaths.size > 1) {
+          const selItems = entries.filter(e => deskSelectedPaths.has(e.path));
+          const selFiles = selItems.filter(e => e.kind === 'file');
+          const menu = [];
+          menu.push({
+            uiIcon: 'edit',
+            label: 'Open Selected (' + selItems.length + ')',
+            action: () => {
+              for (const it of selItems) {
+                if (it.kind === 'dir') { vfsCwd = it.path; openFilesWindow(); }
+                else openNotesWindow(it.path);
+              }
+            },
+          });
+          if (selFiles.length) {
+            menu.push({
+              uiIcon: 'upload',
+              label: 'Download ' + selFiles.length + ' File(s)',
+              action: () => {
+                for (const it of selFiles) { if (sys()) sys().downloadLocalFile(it.name, vfsRead(it.path) || ''); }
+                notify('Downloaded ' + selFiles.length + ' file(s)', 'ok');
+              },
+            });
+            menu.push({ sep: true }, {
+              uiIcon: 'trash',
+              label: 'Delete ' + selFiles.length + ' File(s)',
+              danger: true,
+              action: () => {
+                for (const it of selFiles) vfsDelete(it.path);
+                deskSelectedPaths.clear();
+                saveVault(true);
+                notify('Deleted ' + selFiles.length + ' file(s)', 'ok');
+              },
+            });
+          }
+          showContextMenu(ev.clientX, ev.clientY, menu);
+          return;
+        }
         if (item.kind === 'dir') {
           showContextMenu(ev.clientX, ev.clientY, [
             { uiIcon: 'folder', label: 'Open in Files', action: () => { vfsCwd = item.path; openFilesWindow(); } },
@@ -5705,7 +5967,7 @@
           const items = [{ uiIcon: 'edit', label: 'Open in Editor', action: () => openNotesWindow(item.path) }];
           if (item.name.toLowerCase().endsWith('.jots')) items.push({ uiIcon: 'play', label: 'Verify & Run', action: () => runJotsFromPath(item.path) });
           items.push({ uiIcon: 'upload', label: 'Download to PC', action: () => { if (sys()) sys().downloadLocalFile(item.name, vfsRead(item.path) || ''); } });
-          items.push({ sep: true }, { uiIcon: 'trash', label: 'Delete', danger: true, action: () => { vfsDelete(item.path); saveVault(true); } });
+          items.push({ sep: true }, { uiIcon: 'trash', label: 'Delete', danger: true, action: () => { vfsDelete(item.path); deskSelectedPaths.delete(item.path); saveVault(true); } });
           showContextMenu(ev.clientX, ev.clientY, items);
         }
       };
@@ -6233,16 +6495,33 @@
     });
     window.addEventListener('keyup', ev => { const bit = mapKeyBit(ev.code); if (bit >= 0n) keysMask &= ~(1n << bit); });
 
-    document.addEventListener('click', () => {
+    document.addEventListener('click', ev => {
       hideContextMenu();
       const m = $('os-menu-pop'); if (m) m.hidden = true;
       const vp = $('os-vol-pop'); if (vp) vp.hidden = true;
-      document.querySelectorAll('.desk-icon.sel').forEach(n => n.classList.remove('sel'));
+      if (Date.now() - lastMarqueeEndAt < 180) return;
+      if (!ev.target || !ev.target.closest('.desk-icon')) {
+        deskSelectedPaths.clear();
+        document.querySelectorAll('.desk-icon.sel').forEach(n => n.classList.remove('sel'));
+      }
     });
 
-    // Right-click on desktop wallpaper + Drag-and-Drop files from real Local PC!
+    // Right-click on desktop wallpaper + Rubber-band Marquee Multi-Selection + Drag-and-Drop files from real Local PC!
     const stage = $('os-stage');
     if (stage) {
+      attachMarqueeSelection(stage, {
+        itemSelector: '.desk-icon[data-path]',
+        canStart: ev => !ev.target.closest('.jot-win, .desk-icon'),
+        getSelected: () => deskSelectedPaths,
+        onUpdate: hit => {
+          deskSelectedPaths.clear();
+          for (const p of hit) deskSelectedPaths.add(p);
+          stage.querySelectorAll('.desk-icon[data-path]').forEach(n => n.classList.toggle('sel', deskSelectedPaths.has(n.dataset.path)));
+        },
+        onFinish: () => {
+          if (deskSelectedPaths.size > 1) notify(deskSelectedPaths.size + ' desktop items selected', '');
+        },
+      });
       stage.oncontextmenu = ev => {
         if (ev.target.closest('.jot-win')) return;
         ev.preventDefault();

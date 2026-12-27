@@ -374,6 +374,11 @@ body.os-desktop-mode > header.bar { display: none; }
 
 .jot-stage { position: relative; flex: 1; overflow: hidden; transition: box-shadow .16s; }
 .jot-stage.drop-active { box-shadow: inset 0 0 0 3px var(--jot-accent); }
+.os-marquee {
+  position: absolute; pointer-events: none; z-index: 32;
+  background: rgba(72, 212, 186, .16); border: 1px solid rgba(72, 212, 186, .82);
+  border-radius: 3px; box-shadow: 0 0 0 1px rgba(0, 0, 0, .28) inset;
+}
 
 /* Original Geometric Window Chrome (Chamfered Border + Right-Aligned Crisp Controls + Smooth Micro-Animations) */
 .jot-win {
@@ -546,7 +551,7 @@ body.os-desktop-mode > header.bar { display: none; }
 .fl-side-hdr:first-child { padding-top: 2px; }
 .fl-dir-btn { display: flex; align-items: center; gap: 6px; text-align: left; background: transparent; border: none; color: #b9c9de; padding: 5px 8px; border-radius: 4px; font: 12px var(--sans); cursor: pointer; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fl-dir-btn.on, .fl-dir-btn:hover { background: rgba(240, 168, 72, .16); color: #fff; }
-.fl-list { padding: 8px; overflow: auto; display: flex; flex-direction: column; gap: 4px; border-right: 1px solid var(--jot-edge); }
+.fl-list { position: relative; padding: 8px; overflow: auto; display: flex; flex-direction: column; gap: 4px; border-right: 1px solid var(--jot-edge); user-select: none; }
 .fl-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; border-radius: 4px; background: rgba(255, 255, 255, .03); border: 1px solid transparent; cursor: pointer; font: 12.5px var(--sans); }
 .fl-row-l { display: inline-flex; align-items: center; gap: 7px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fl-row:hover { background: rgba(240, 168, 72, .12); }
