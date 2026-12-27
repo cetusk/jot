@@ -123,9 +123,10 @@
   let browserTabSeq = 0;
   let browserBookmarks = [
     { title: 'Home', url: 'jot://home' },
+    { title: 'YouTube', url: 'https://www.youtube.com' },
     { title: 'Wikipedia', url: 'https://ja.wikipedia.org/wiki/WebAssembly' },
+    { title: 'GitHub', url: 'https://github.com/WebAssembly/spec' },
     { title: 'Hacker News', url: 'https://news.ycombinator.com' },
-    { title: 'GitHub jot', url: 'https://github.com/cetusk/jot' },
     { title: 'OpenStreetMap', url: 'https://www.openstreetmap.org/export/embed.html?bbox=139.68%2C35.65%2C139.79%2C35.72&layer=mapnik', mode: 'live' },
     { title: 'Local HTML', url: 'jot://vfs/home/Documents/demo.html' },
     { title: 'Shield Lab', url: 'jot://shield' },
@@ -2459,11 +2460,60 @@
     return { url: 'jot://search?q=' + encodeURIComponent(s), isSearch: true, query: s };
   }
 
-  function createBrowserTab(url = 'jot://home', mode = 'shield') {
+  const BROWSER_NO_IFRAME_HOSTS = new Set(['github.com', 'news.ycombinator.com', 'x.com', 'twitter.com', 'reddit.com', 'www.reddit.com', 'google.com', 'www.google.com', 'www.youtube.com', 'youtube.com']);
+
+  const SITE_DIRECTORY = [
+    { keys: ['youtube', 'yt', 'ユーチューブ', '動画'], badge: 'yt', tag: 'VIDEO', title: 'YouTube', desc: 'Watch videos directly in jot Browser (paste any YouTube URL/ID) or search YouTube.', url: 'https://www.youtube.com', extOnly: false },
+    { keys: ['github', 'git', 'ギットハブ'], badge: 'gh', tag: 'CODE', title: 'GitHub — WebAssembly/spec', desc: 'Browse public GitHub repositories, source trees & READMEs directly in jot Browser.', url: 'https://github.com/WebAssembly/spec', mode: 'shield' },
+    { keys: ['wikipedia', 'wiki', 'ウィキペディア'], badge: 'wiki', tag: 'ENCYCLOPEDIA', title: 'Wikipedia (日本語)', desc: 'Free online encyclopedia — opens directly in Live view with optional Wasm Shield reader.', url: 'https://ja.wikipedia.org/wiki/WebAssembly', mode: 'live' },
+    { keys: ['openstreetmap', 'map', '地図', 'マップ'], badge: 'wiki', tag: 'MAP', title: 'OpenStreetMap Live', desc: 'Interactive world map running inside a sandboxed Live frame.', url: 'https://www.openstreetmap.org/export/embed.html?bbox=139.68%2C35.65%2C139.79%2C35.72&layer=mapnik', mode: 'live' },
+    { keys: ['hacker news', 'hn', 'ニュース'], badge: '', tag: 'TECH NEWS', title: 'Hacker News — Top Stories', desc: 'Live tech news feed with zero tracking scripts.', url: 'https://news.ycombinator.com', mode: 'shield' },
+    { keys: ['mdn', 'javascript', 'html', 'css', 'wasm', 'webassembly'], badge: 'wiki', tag: 'DOCS', title: 'MDN Web Docs', desc: 'Web technology reference for developers.', url: 'https://developer.mozilla.org/en-US/docs/WebAssembly', mode: 'shield' },
+    { keys: ['qiita', 'zenn', '技術記事'], badge: 'gh', tag: 'DEV', title: 'Zenn / Qiita', desc: 'Japanese software engineering articles.', url: 'https://zenn.dev', extOnly: true },
+  ];
+
+  function extractYouTubeId(rawUrl) {
+    try {
+      const u = new URL(rawUrl);
+      const h = u.hostname.replace(/^www\./, '').toLowerCase();
+      if (h === 'youtu.be') return u.pathname.slice(1).split('/')[0] || '';
+      if (h === 'youtube.com' || h === 'm.youtube.com' || h === 'youtube-nocookie.com') {
+        if (u.pathname === '/watch') return u.searchParams.get('v') || '';
+        const m = u.pathname.match(/^\/(embed|shorts|live)\/([a-zA-Z0-9_-]{6,})/);
+        if (m) return m[2];
+      }
+    } catch {}
+    return '';
+  }
+
+  function cleanShieldMarkdown(text) {
+    return String(text || '')
+      .replace(/\r\n/g, '\n')
+      .split('\n')
+      .map(l => l.trimEnd())
+      .filter(l => !/^[-•]\s*$/.test(l.trim()))
+      .join('\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  function defaultModeForUrl(url) {
+    if (!url || url.startsWith('jot://') || url.startsWith('/home/')) return 'shield';
+    if (extractYouTubeId(url)) return 'live';
+    try {
+      const h = new URL(url).hostname.toLowerCase();
+      if (BROWSER_NO_IFRAME_HOSTS.has(h)) return 'shield';
+      return 'live';
+    } catch {
+      return 'shield';
+    }
+  }
+
+  function createBrowserTab(url = 'jot://home', mode = '') {
     const tab = {
       id: ++browserTabSeq,
       url,
-      mode,
+      mode: mode || defaultModeForUrl(url),
       title: url === 'jot://home' ? 'Start Page' : url,
       icon: '🌐',
       history: [],
@@ -2483,10 +2533,10 @@
 
   async function navigateBrowserTab(tab, rawInput, pushHist = true, forceMode = '') {
     if (!tab) return;
-    if (forceMode) tab.mode = forceMode;
     const norm = normalizeBrowserInput(rawInput);
     const url = norm.url;
     tab.url = url;
+    tab.mode = forceMode || defaultModeForUrl(url);
     if (pushHist) {
       tab.history = tab.history.slice(0, tab.histIdx + 1);
       tab.history.push(url);
@@ -2545,7 +2595,7 @@
         tab.icon = '📄';
         tab.title = res.title || vpath.split('/').pop();
         tab.shieldStat = { blocked: false, text: '🛡 ' + res.scriptsStripped + ' scripts stripped · ' + res.execUs + ' us' };
-        tab.content = { kind: tab.mode === 'live' ? 'local_live' : 'reader', url, vpath, rawHtml: raw, title: tab.title, text: res.cleanText, stats: res };
+        tab.content = { kind: tab.mode === 'live' ? 'local_live' : 'reader', url, vpath, rawHtml: raw, title: tab.title, text: cleanShieldMarkdown(res.cleanText), stats: res };
       } else {
         tab.icon = '▤';
         tab.title = vpath.split('/').pop();
@@ -2557,45 +2607,148 @@
     }
     if (url.startsWith('jot://search?q=')) {
       const q = decodeURIComponent(url.slice('jot://search?q='.length));
+      const ql = q.toLowerCase();
       tab.icon = '🔍';
       tab.title = 'Search: ' + q;
       const lang = /[\u3040-\u30ff\u4e00-\u9faf]/.test(q) ? 'ja' : 'en';
-      try {
-        const apiUrl = 'https://' + lang + '.wikipedia.org/w/api.php?action=opensearch&origin=*&limit=8&search=' + encodeURIComponent(q);
-        const r = await fetch(apiUrl);
-        const data = await r.json();
-        const titles = data[1] || [], descs = data[2] || [], links = data[3] || [];
-        const items = titles.map((t, i) => ({ title: t, desc: descs[i] || '', url: links[i] || '' })).filter(x => x.url);
-        tab.loading = false;
-        tab.shieldStat = { blocked: false, text: '🛡 Search (' + lang + ') · 0 scripts · ' + policy.execUs + ' us' };
-        tab.content = { kind: 'search', query: q, lang, items };
-      } catch (e) {
-        tab.loading = false;
-        tab.content = { kind: 'error', title: 'Search offline or blocked', message: e.message, fallbackUrl: 'https://duckduckgo.com/?q=' + encodeURIComponent(q) };
+      const items = [];
+      // 1. Direct official website / service matches (e.g. YouTube, GitHub, Maps, Wikipedia)
+      for (const s of SITE_DIRECTORY) {
+        if (s.keys.some(k => ql.includes(k) || k.includes(ql))) {
+          items.push({ badge: s.badge, tag: s.tag, title: s.title, desc: s.desc, url: s.url, mode: s.mode || '', extOnly: !!s.extOnly });
+        }
       }
+      // 2. Parallel federated search: DuckDuckGo Instant Answer + GitHub Repos + Wikipedia rich snippets
+      const [ddgRes, ghRes, wikiRes] = await Promise.all([
+        fetch('https://api.duckduckgo.com/?q=' + encodeURIComponent(q) + '&format=json&no_html=1&skip_disambig=1').then(r => r.ok ? r.json() : null).catch(() => null),
+        fetch('https://api.github.com/search/repositories?q=' + encodeURIComponent(q) + '&per_page=3').then(r => r.ok ? r.json() : null).catch(() => null),
+        fetch('https://' + lang + '.wikipedia.org/w/api.php?action=query&list=search&srlimit=5&format=json&origin=*&srsearch=' + encodeURIComponent(q)).then(r => r.ok ? r.json() : null).catch(() => null),
+      ]);
+      if (ddgRes && ddgRes.AbstractURL && ddgRes.AbstractText) {
+        items.push({ badge: '', tag: 'WEB', title: ddgRes.Heading || q, desc: ddgRes.AbstractText.slice(0, 220), url: ddgRes.AbstractURL, mode: '' });
+      }
+      if (ghRes && Array.isArray(ghRes.items)) {
+        for (const repo of ghRes.items.slice(0, 3)) {
+          items.push({
+            badge: 'gh', tag: 'GITHUB ★' + (repo.stargazers_count || 0),
+            title: repo.full_name,
+            desc: (repo.description || 'GitHub Repository') + (repo.language ? ' · ' + repo.language : ''),
+            url: repo.html_url, mode: 'shield',
+          });
+        }
+      }
+      if (wikiRes && wikiRes.query && Array.isArray(wikiRes.query.search)) {
+        for (const w of wikiRes.query.search.slice(0, 5)) {
+          const snip = String(w.snippet || '').replace(/<[^>]+>/g, '').replace(/&quot;/g, '"').replace(/&amp;/g, '&');
+          items.push({
+            badge: 'wiki', tag: 'WIKIPEDIA',
+            title: w.title,
+            desc: snip ? (snip + '…') : 'Wikipedia article',
+            url: 'https://' + lang + '.wikipedia.org/wiki/' + encodeURIComponent(w.title.replace(/ /g, '_')),
+            mode: 'live',
+          });
+        }
+      }
+      tab.loading = false;
+      tab.shieldStat = { blocked: false, text: '🛡 Search · ' + items.length + ' hits · 0 scripts · ' + policy.execUs + ' us' };
+      tab.content = { kind: 'search', query: q, lang, items };
       renderBrowserWindow();
       return;
+    }
+
+    // Special rich handling for YouTube & GitHub regardless of Live/Shield toggle (avoids X-Frame-Options: DENY!)
+    let uObj = null;
+    try { uObj = new URL(url); } catch {}
+    const ytId = extractYouTubeId(url);
+    if (ytId) {
+      tab.loading = false;
+      tab.mode = 'live';
+      tab.icon = '▶';
+      tab.title = 'YouTube · ' + ytId;
+      tab.shieldStat = { blocked: false, text: '▶ YouTube Privacy-Enhanced Embed · URL verified' };
+      tab.content = { kind: 'live_iframe', url: 'https://www.youtube-nocookie.com/embed/' + encodeURIComponent(ytId), externalUrl: url };
+      renderBrowserWindow();
+      return;
+    }
+    if (uObj && (uObj.hostname === 'www.youtube.com' || uObj.hostname === 'youtube.com')) {
+      tab.loading = false;
+      tab.mode = 'shield';
+      tab.icon = '▶';
+      tab.title = 'YouTube Portal';
+      tab.shieldStat = { blocked: false, text: '▶ YouTube Embed Portal · 0 scripts' };
+      tab.content = { kind: 'youtube_portal', url };
+      renderBrowserWindow();
+      return;
+    }
+
+    // GitHub native API viewer (works cleanly despite GitHub X-Frame-Options: DENY!)
+    if (uObj && uObj.hostname === 'github.com') {
+      const segs = uObj.pathname.split('/').filter(Boolean);
+      if (segs.length >= 2) {
+        const owner = segs[0], repo = segs[1];
+        const isBlob = segs[2] === 'blob' && segs.length >= 5;
+        const isTree = segs[2] === 'tree' && segs.length >= 4;
+        const branch = (isBlob || isTree) ? segs[3] : '';
+        const subPath = (isBlob || isTree) ? segs.slice(4).join('/') : '';
+        tab.mode = 'shield';
+        try {
+          if (isBlob) {
+            const rawResp = await fetch('https://api.github.com/repos/' + owner + '/' + repo + '/contents/' + subPath + (branch ? ('?ref=' + encodeURIComponent(branch)) : ''), { headers: { Accept: 'application/vnd.github.raw+json' } });
+            if (!rawResp.ok) throw new Error('GitHub HTTP ' + rawResp.status);
+            const code = (await rawResp.text()).slice(0, 48000);
+            tab.loading = false;
+            tab.icon = '🐙';
+            tab.title = subPath.split('/').pop() + ' · ' + repo;
+            tab.shieldStat = { blocked: false, text: '🐙 GitHub File · 0 scripts · ' + policy.execUs + ' us' };
+            tab.content = { kind: 'github_file', owner, repo, branch: branch || 'main', path: subPath, code, url };
+            renderBrowserWindow();
+            return;
+          }
+          const [meta, entries, rd] = await Promise.all([
+            fetch('https://api.github.com/repos/' + owner + '/' + repo).then(r => r.ok ? r.json() : null),
+            fetch('https://api.github.com/repos/' + owner + '/' + repo + '/contents/' + subPath + (branch ? ('?ref=' + encodeURIComponent(branch)) : '')).then(r => r.ok ? r.json() : []),
+            subPath ? Promise.resolve('') : fetch('https://api.github.com/repos/' + owner + '/' + repo + '/readme', { headers: { Accept: 'application/vnd.github.raw+json' } }).then(r => r.ok ? r.text() : ''),
+          ]);
+          const defBranch = (meta && meta.default_branch) || branch || 'main';
+          const list = Array.isArray(entries) ? entries.slice().sort((a, b) => (a.type === b.type ? a.name.localeCompare(b.name) : a.type === 'dir' ? -1 : 1)) : [];
+          tab.loading = false;
+          tab.icon = '🐙';
+          tab.title = owner + '/' + repo + (subPath ? '/' + subPath : '');
+          tab.shieldStat = { blocked: false, text: '🐙 GitHub Native Viewer · 0 scripts · ' + policy.execUs + ' us' };
+          tab.content = { kind: 'github_repo', owner, repo, branch: defBranch, subPath, meta, entries: list, readme: (rd || '').slice(0, 24000), url };
+          renderBrowserWindow();
+          return;
+        } catch (e) {
+          tab.loading = false;
+          tab.icon = '🐙';
+          tab.title = owner + '/' + repo;
+          tab.content = { kind: 'error', title: 'GitHub API limit or network error', message: e.message, fallbackUrl: url };
+          renderBrowserWindow();
+          return;
+        }
+      }
     }
 
     if (tab.mode === 'live') {
       tab.loading = false;
       tab.icon = '🌐';
-      try { tab.title = new URL(url).hostname; } catch { tab.title = url; }
-      tab.shieldStat = { blocked: false, text: '🌐 Sandboxed Iframe · URL verified (' + policy.execUs + ' us)' };
-      tab.content = { kind: 'live_iframe', url };
+      try { tab.title = uObj ? (uObj.hostname.includes('wikipedia') ? decodeURIComponent(uObj.pathname.replace(/^\/wiki\//, '')).replace(/_/g, ' ') : uObj.hostname) : url; } catch { tab.title = url; }
+      tab.shieldStat = { blocked: false, text: '🌐 Live Frame · URL verified (' + policy.execUs + ' us)' };
+      tab.content = { kind: 'live_iframe', url, externalUrl: url };
       renderBrowserWindow();
       return;
     }
 
     try {
-      const uObj = new URL(url);
+      if (!uObj) throw new Error('Invalid URL');
       if (uObj.hostname === 'news.ycombinator.com') {
         const ids = await fetch('https://hacker-news.firebaseio.com/v0/topstories.json').then(r => r.json());
         const top = (Array.isArray(ids) ? ids.slice(0, 14) : []);
         const stories = await Promise.all(top.map(id => fetch('https://hacker-news.firebaseio.com/v0/item/' + id + '.json').then(r => r.json()).catch(() => null)));
         const items = stories.filter(Boolean).map(s => ({
+          badge: '', tag: (s.score || 0) + ' PTS',
           title: s.title || '(untitled)',
-          desc: (s.score || 0) + ' pts · by ' + (s.by || 'anon') + ' · ' + (s.descendants || 0) + ' comments',
+          desc: 'by ' + (s.by || 'anon') + ' · ' + (s.descendants || 0) + ' comments',
           url: s.url || ('https://news.ycombinator.com/item?id=' + s.id),
         }));
         tab.loading = false;
@@ -2624,27 +2777,7 @@
         tab.icon = '📖';
         tab.title = res.title || decodeURIComponent(slug).replace(/_/g, ' ');
         tab.shieldStat = { blocked: false, text: '🛡 ' + res.scriptsStripped + ' scr / ' + res.embedsStripped + ' emb stripped · ' + res.execUs + ' us' };
-        tab.content = { kind: 'reader', url, title: tab.title, text: res.cleanText, stats: res };
-        renderBrowserWindow();
-        return;
-      }
-      const ghM = uObj.hostname === 'github.com' && uObj.pathname.match(/^\/([^/]+)\/([^/]+)\/?$/);
-      if (ghM) {
-        const [, owner, repo] = ghM;
-        const [meta, rd] = await Promise.all([
-          fetch('https://api.github.com/repos/' + owner + '/' + repo).then(r => r.ok ? r.json() : null),
-          fetch('https://api.github.com/repos/' + owner + '/' + repo + '/readme', { headers: { Accept: 'application/vnd.github.raw+json' } }).then(r => r.ok ? r.text() : ''),
-        ]);
-        const head = meta
-          ? ('# ' + meta.full_name + '\n' + (meta.description || '') + '\n\n- ★ Stars: **' + (meta.stargazers_count || 0) + '** · Language: **' + (meta.language || 'n/a') + '** · Default branch: `' + (meta.default_branch || 'main') + '`\n\n---\n\n')
-          : '';
-        const text = (head + (rd || '(README unavailable)')).slice(0, 24000);
-        const res = shield.sanitizeHtml('<title>' + owner + '/' + repo + '</title>');
-        tab.loading = false;
-        tab.icon = '🐙';
-        tab.title = owner + '/' + repo;
-        tab.shieldStat = { blocked: false, text: '🛡 GitHub API · 0 scripts · ' + res.execUs + ' us' };
-        tab.content = { kind: 'reader', url, title: owner + '/' + repo, text, stats: { bytesIn: text.length, bytesOut: text.length, scriptsStripped: 0, embedsStripped: 0, handlersStripped: 0, tagsSeen: 0, execUs: res.execUs } };
+        tab.content = { kind: 'reader', url, title: tab.title, text: cleanShieldMarkdown(res.cleanText), stats: res };
         renderBrowserWindow();
         return;
       }
@@ -2656,7 +2789,7 @@
       tab.icon = '🛡';
       tab.title = res.title || uObj.hostname;
       tab.shieldStat = { blocked: false, text: '🛡 ' + res.scriptsStripped + ' scr / ' + res.handlersStripped + ' hnd stripped · ' + res.execUs + ' us' };
-      tab.content = { kind: 'reader', url, title: tab.title, text: res.cleanText, stats: res };
+      tab.content = { kind: 'reader', url, title: tab.title, text: cleanShieldMarkdown(res.cleanText), stats: res };
       renderBrowserWindow();
     } catch (e) {
       tab.loading = false;
@@ -2724,7 +2857,7 @@
         b.type = 'button'; b.className = 'br-bm';
         b.textContent = bm.title;
         b.title = bm.url;
-        b.onclick = () => navigateBrowserTab(activeBrowserTab(), bm.url, true, bm.mode || 'shield');
+        b.onclick = () => navigateBrowserTab(activeBrowserTab(), bm.url, true, bm.mode || '');
         return b;
       }));
     }
@@ -2753,9 +2886,10 @@
       page.appendChild(hero);
 
       const dials = [
-        ['📖 Wikipedia (WebAssembly)', 'Wasm Shield Reader Demo', 'https://ja.wikipedia.org/wiki/WebAssembly', 'shield'],
+        ['📖 Wikipedia (WebAssembly)', 'Live Interactive View', 'https://ja.wikipedia.org/wiki/WebAssembly', 'live'],
+        ['▶ YouTube Player', 'Watch YouTube inside jot OS', 'https://www.youtube.com', 'shield'],
+        ['🐙 GitHub: WebAssembly/spec', 'Native Repo, Files & README', 'https://github.com/WebAssembly/spec', 'shield'],
         ['📰 Hacker News Live', 'Zero-Script Top Stories', 'https://news.ycombinator.com', 'shield'],
-        ['🐙 GitHub: cetusk/jot', 'Live Repo & README Viewer', 'https://github.com/cetusk/jot', 'shield'],
         ['🗺 OpenStreetMap Live', 'Sandboxed Interactive Map', 'https://www.openstreetmap.org/export/embed.html?bbox=139.68%2C35.65%2C139.79%2C35.72&layer=mapnik', 'live'],
         ['🛡 Wasm Shield Lab', 'Live XSS & Script Neutralizer', 'jot://shield', 'shield'],
         ['📄 Local /home/demo.html', 'Preview Local VFS HTML', 'jot://vfs/home/Documents/demo.html', 'shield'],
@@ -2839,17 +2973,111 @@
     if (c.kind === 'live_iframe' || c.kind === 'local_live') {
       const bar = document.createElement('div');
       bar.className = 'br-live-bar';
-      bar.innerHTML = '<span>🌐 Sandboxed Live Frame (<code>no-referrer</code> · isolated origin)</span><div class="wasm-foot-btns"><button type="button" class="xs" id="br-to-shield">🛡 Shield Reader</button><a class="os-btn-link xs" id="br-ext-a" target="_blank" rel="noopener noreferrer">↗ Open External</a></div>';
-      bar.querySelector('#br-to-shield').onclick = () => navigateBrowserTab(tab, c.url, false, 'shield');
+      bar.innerHTML = '<span>🌐 Live Sandboxed View (<code>no-referrer</code> · URL verified by Wasm)</span><div class="wasm-foot-btns"><button type="button" class="xs" id="br-to-shield">🛡 Shield Reader</button><a class="os-btn-link xs" id="br-ext-a" target="_blank" rel="noopener noreferrer">↗ Open External</a></div>';
+      bar.querySelector('#br-to-shield').onclick = () => navigateBrowserTab(tab, c.externalUrl || c.url, false, 'shield');
       const a = bar.querySelector('#br-ext-a');
-      if (c.kind === 'live_iframe') a.href = c.url; else a.hidden = true;
+      if (c.kind === 'live_iframe') a.href = c.externalUrl || c.url; else a.hidden = true;
       const ifr = document.createElement('iframe');
       ifr.className = 'br-iframe';
-      ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups');
+      ifr.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-forms allow-popups allow-presentation');
+      ifr.setAttribute('allow', 'accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; fullscreen');
       ifr.setAttribute('referrerpolicy', 'no-referrer');
       if (c.kind === 'local_live') ifr.srcdoc = c.rawHtml || '';
       else ifr.src = c.url;
       view.replaceChildren(bar, ifr);
+      return;
+    }
+
+    if (c.kind === 'youtube_portal') {
+      const page = document.createElement('div');
+      page.className = 'br-page';
+      const box = document.createElement('div');
+      box.className = 'br-yt-box';
+      box.innerHTML =
+        '<b>▶ YouTube in jot Browser</b>' +
+        '<p class="dim xs-note">YouTube トップページ自体は iframe 制限がありますが、動画 URL や Video ID を貼るだけで <b>youtube-nocookie.com</b> 経由で jot OS 内で直接再生できます。</p>' +
+        '<form class="br-search-box" id="br-yt-play"><input type="text" placeholder="YouTube URL (https://youtu.be/...) または 11文字の Video ID…"><button type="submit" class="primary xs">▶ Play</button></form>' +
+        '<div class="br-search-ext"><a class="xs" href="https://www.youtube.com" target="_blank" rel="noopener noreferrer">↗ Open YouTube.com in Host Tab</a></div>';
+      box.querySelector('#br-yt-play').onsubmit = ev => {
+        ev.preventDefault();
+        const v = box.querySelector('input').value.trim();
+        if (!v) return;
+        const target = /^https?:\/\//i.test(v) ? v : ('https://www.youtube.com/watch?v=' + encodeURIComponent(v));
+        navigateBrowserTab(tab, target, true, 'live');
+      };
+      page.appendChild(box);
+      view.replaceChildren(page);
+      return;
+    }
+
+    if (c.kind === 'github_repo') {
+      const page = document.createElement('div');
+      page.className = 'br-page';
+      const hd = document.createElement('div');
+      hd.className = 'br-gh-head';
+      const m = c.meta || {};
+      hd.innerHTML =
+        '<div class="br-gh-title"><b>🐙 ' + c.owner + '/' + c.repo + (c.subPath ? (' / ' + c.subPath) : '') + '</b><div class="wasm-foot-btns">' +
+          (c.subPath ? '<button type="button" class="xs" id="br-gh-up">↑ Up</button>' : '') +
+          '<a class="xs" target="_blank" rel="noopener noreferrer" id="br-gh-ext">↗ Open on GitHub</a>' +
+        '</div></div>' +
+        '<div class="dim xs-note"></div>' +
+        '<div class="br-gh-stats"></div>';
+      hd.querySelector('#br-gh-ext').href = c.url;
+      if (c.subPath && hd.querySelector('#br-gh-up')) {
+        const upPath = c.subPath.split('/').slice(0, -1).join('/');
+        hd.querySelector('#br-gh-up').onclick = () => navigateBrowserTab(tab, upPath ? ('https://github.com/' + c.owner + '/' + c.repo + '/tree/' + c.branch + '/' + upPath) : ('https://github.com/' + c.owner + '/' + c.repo), true, 'shield');
+      }
+      hd.querySelector('.xs-note').textContent = m.description || (c.meta ? 'Repository files & README via GitHub API (zero scripts)' : 'Private repository or API rate-limited — click "↗ Open on GitHub" to view signed in.');
+      hd.querySelector('.br-gh-stats').textContent = c.meta
+        ? ('★ ' + (m.stargazers_count || 0) + ' stars · ⑂ ' + (m.forks_count || 0) + ' forks · ' + (m.language || 'Code') + ' · branch: ' + c.branch)
+        : 'Public GitHub API returned 404/403 (private repo or unauthenticated limit)';
+      page.appendChild(hd);
+
+      if (c.entries && c.entries.length) {
+        const tree = document.createElement('div');
+        tree.className = 'br-gh-tree';
+        for (const e of c.entries.slice(0, 60)) {
+          const row = document.createElement('button');
+          row.type = 'button'; row.className = 'br-gh-row';
+          const left = document.createElement('span');
+          left.textContent = (e.type === 'dir' ? '📁 ' : '📄 ') + e.name;
+          const right = document.createElement('span');
+          right.className = 'dim';
+          right.textContent = e.type === 'dir' ? 'dir' : ((e.size || 0) + ' B');
+          row.append(left, right);
+          row.onclick = () => {
+            const kindSeg = e.type === 'dir' ? 'tree' : 'blob';
+            navigateBrowserTab(tab, 'https://github.com/' + c.owner + '/' + c.repo + '/' + kindSeg + '/' + c.branch + '/' + e.path, true, 'shield');
+          };
+          tree.appendChild(row);
+        }
+        page.appendChild(tree);
+      }
+      if (c.readme) {
+        const art = document.createElement('article');
+        art.className = 'br-article';
+        art.replaceChildren(renderSafeMarkdown(c.readme));
+        page.appendChild(art);
+      }
+      view.replaceChildren(page);
+      return;
+    }
+
+    if (c.kind === 'github_file') {
+      const page = document.createElement('div');
+      page.className = 'br-page';
+      const strip = document.createElement('div');
+      strip.className = 'br-meta-strip';
+      strip.innerHTML = '<span></span><div class="wasm-foot-btns"><button type="button" class="xs" id="br-gh-back">← Repo Root</button><a class="xs" id="br-gh-fext" target="_blank" rel="noopener noreferrer">↗ GitHub</a></div>';
+      strip.querySelector('span').textContent = '🐙 ' + c.owner + '/' + c.repo + ' · ' + c.path + ' (' + c.code.length + ' B)';
+      strip.querySelector('#br-gh-back').onclick = () => navigateBrowserTab(tab, 'https://github.com/' + c.owner + '/' + c.repo, true, 'shield');
+      strip.querySelector('#br-gh-fext').href = c.url;
+      const pre = document.createElement('pre');
+      pre.className = 'br-gh-code';
+      pre.textContent = c.code;
+      page.append(strip, pre);
+      view.replaceChildren(page);
       return;
     }
 
@@ -2858,22 +3086,36 @@
       page.className = 'br-page';
       const head = document.createElement('div');
       head.className = 'br-meta-strip';
-      head.textContent = c.kind === 'search' ? ('🔍 Search results for "' + c.query + '" (' + c.items.length + ' hits · 0 scripts)') : ('📰 ' + c.heading + ' · ' + c.items.length + ' items · 0 scripts');
+      if (c.kind === 'search') {
+        head.innerHTML = '<span></span><div class="br-search-ext"><a class="xs" id="br-ext-yt" target="_blank" rel="noopener noreferrer">▶ YouTube ↗</a><a class="xs" id="br-ext-gg" target="_blank" rel="noopener noreferrer">🔍 Google ↗</a><a class="xs" id="br-ext-ddg" target="_blank" rel="noopener noreferrer">🦆 DuckDuckGo ↗</a></div>';
+        head.querySelector('span').textContent = '🔍 "' + c.query + '" · ' + c.items.length + ' results · 0 scripts';
+        head.querySelector('#br-ext-yt').href = 'https://www.youtube.com/results?search_query=' + encodeURIComponent(c.query);
+        head.querySelector('#br-ext-gg').href = 'https://www.google.com/search?q=' + encodeURIComponent(c.query);
+        head.querySelector('#br-ext-ddg').href = 'https://duckduckgo.com/?q=' + encodeURIComponent(c.query);
+      } else {
+        head.textContent = '📰 ' + c.heading + ' · ' + c.items.length + ' items · 0 scripts';
+      }
       page.appendChild(head);
       const list = document.createElement('div');
       list.className = 'br-link-list';
       for (const item of c.items) {
         const row = document.createElement('button');
         row.type = 'button'; row.className = 'br-link-row';
-        row.innerHTML = '<b></b><span class="dim xs-note"></span><small></small>';
+        row.innerHTML = '<div class="br-link-head"><span class="br-badge"></span><b></b></div><span class="dim xs-note"></span><small></small>';
+        const bd = row.querySelector('.br-badge');
+        if (item.badge) bd.classList.add(item.badge);
+        bd.textContent = item.tag || 'WEB';
         row.querySelector('b').textContent = item.title;
-        row.querySelector('span').textContent = item.desc;
+        row.querySelector('.xs-note').textContent = item.desc;
         row.querySelector('small').textContent = item.url;
-        row.onclick = () => navigateBrowserTab(tab, item.url, true, 'shield');
+        row.onclick = () => {
+          if (item.extOnly) { window.open(item.url, '_blank', 'noopener,noreferrer'); return; }
+          navigateBrowserTab(tab, item.url, true, item.mode || '');
+        };
         list.appendChild(row);
       }
       if (!c.items.length) {
-        const p = document.createElement('p'); p.className = 'dim'; p.textContent = 'No results found.';
+        const p = document.createElement('p'); p.className = 'dim'; p.textContent = 'No instant results found. Use the Google / YouTube buttons above.';
         list.appendChild(p);
       }
       page.appendChild(list);
