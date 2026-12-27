@@ -59,6 +59,9 @@
     'close':       '<line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/>',
     'plus':        '<line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>',
     'sun':         '<circle cx="12" cy="12" r="4"/><path d="M12 2.5v2M12 19.5v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2.5 12h2M19.5 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
+    'clock':       '<circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/>',
+    'palette':     '<circle cx="12" cy="12" r="9"/><circle cx="9" cy="10" r="1.2" fill="currentColor"/><circle cx="13" cy="8.5" r="1.2" fill="currentColor"/><circle cx="16" cy="11.5" r="1.2" fill="currentColor"/><circle cx="10.5" cy="14.8" r="1.4" fill="currentColor"/>',
+    'settings':    '<circle cx="12" cy="12" r="3.2"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>',
     'brand':       '<polygon points="12 2.5 21 12 12 21.5 3 12 12 2.5" fill="rgba(240,168,72,0.18)" stroke="currentColor"/><polygon points="12 7 16.5 12 12 17 7.5 12 12 7" fill="currentColor" stroke="none"/>',
   };
 
@@ -161,6 +164,12 @@
       '<rect x="7" y="21" width="4.5" height="4.5" rx="1.2" fill="#2e3b52"/>' +
       '<rect x="13.7" y="21" width="4.5" height="4.5" rx="1.2" fill="#2e3b52"/>' +
       '<rect x="20.5" y="21" width="4.5" height="4.5" rx="1.2" fill="#48d4ba"/>',
+
+    settings:
+      '<rect x="1.5" y="1.5" width="29" height="29" rx="7.5" fill="#181c24" stroke="#9eb4cf" stroke-opacity=".55"/>' +
+      '<circle cx="16" cy="16" r="7.4" fill="none" stroke="#9eb4cf" stroke-width="2.1" stroke-dasharray="3.6 2.2"/>' +
+      '<circle cx="16" cy="16" r="4.6" fill="#232a38" stroke="#f0a848" stroke-width="1.5"/>' +
+      '<circle cx="16" cy="16" r="1.9" fill="#48d4ba"/>',
 
     custom:
       '<rect x="1.5" y="1.5" width="29" height="29" rx="7.5" fill="#102220" stroke="#48d4ba" stroke-opacity=".58"/>' +

@@ -25,7 +25,7 @@
     slotBase: 64, slotStride: 16, ipcBase: 160, ipcStride: 8, telemetry: 256,
   };
   const REGIME_NAMES = ['Balanced', 'IPC Burst', 'Reject Storm', 'Sparse', 'Dense Burst', 'Sched Load'];
-  const THEMES = ['obsidian', 'ember', 'slate', 'deepsea'];
+  const THEMES = ['obsidian', 'monolith', 'ember', 'slate', 'deepsea'];
   const VAULT_LS_KEY = 'jot_os_vault_v1';
   const VAULT_IDB_NAME = 'jot_os_vault_db';
   const VAULT_IDB_STORE = 'snapshots';
@@ -48,6 +48,7 @@
     { id: 'packages', label: 'Apps & Games',     icon: '⊞', w: 720, h: 590, desc: 'Launch, install, inspect & upgrade verified 60 FPS games and apps' },
     { id: 'monitor',  label: 'Resource Monitor', icon: '◈', w: 740, h: 530, desc: 'Live CPU/frame charts, memory blocks, security & tuning' },
     { id: 'devices',  label: 'Devices & I/O',    icon: '⏣', w: 610, h: 460, desc: 'Live CPU, GPU, audio, input, gamepad & local PC link' },
+    { id: 'settings', label: 'Settings',         icon: '⚙', w: 800, h: 560, desc: 'Language (EN/日本語), timezone, clock, themes, wallpaper, GPU, audio & Vault' },
   ];
 
   const JOTS_STARTER_TEMPLATE = [
@@ -190,6 +191,197 @@
   let initialized = false;
   let deskActive = false;
   let currentTheme = 'obsidian';
+  const DEFAULT_OS_SETTINGS = () => ({
+    lang: (typeof navigator !== 'undefined' && /^ja/i.test(navigator.language || '')) ? 'ja' : 'en',
+    theme: 'obsidian',
+    wallpaper: 'grid',
+    uiScale: 100,
+    reduceMotion: false,
+    timezone: 'auto',
+    hour12: false,
+    showSeconds: false,
+    showDate: true,
+    gpuDefault: true,
+    autoSaveVault: true,
+    browserStrictShield: false,
+  });
+  let osSettings = DEFAULT_OS_SETTINGS();
+  let settingsActiveTab = 'datetime';
+
+  const TZ_OPTIONS = [
+    { v: 'auto', labelEn: 'System Local (Auto)', labelJa: 'システム自動検出 (ローカル)' },
+    { v: 'Asia/Tokyo', labelEn: 'Asia/Tokyo (JST, UTC+9)', labelJa: '東京 / Asia/Tokyo (JST, UTC+9)' },
+    { v: 'UTC', labelEn: 'UTC (Coordinated Universal Time)', labelJa: 'UTC (協定世界時)' },
+    { v: 'America/New_York', labelEn: 'America/New_York (EST/EDT)', labelJa: 'ニューヨーク / New York (EST/EDT)' },
+    { v: 'America/Los_Angeles', labelEn: 'America/Los_Angeles (PST/PDT)', labelJa: 'ロサンゼルス / Los Angeles (PST/PDT)' },
+    { v: 'Europe/London', labelEn: 'Europe/London (GMT/BST)', labelJa: 'ロンドン / London (GMT/BST)' },
+    { v: 'Europe/Berlin', labelEn: 'Europe/Berlin (CET/CEST)', labelJa: 'ベルリン / Berlin (CET/CEST)' },
+    { v: 'Asia/Singapore', labelEn: 'Asia/Singapore (SGT, UTC+8)', labelJa: 'シンガポール / Singapore (UTC+8)' },
+    { v: 'Australia/Sydney', labelEn: 'Australia/Sydney (AEST/AEDT)', labelJa: 'シドニー / Sydney (AEST/AEDT)' },
+  ];
+
+  const I18N = {
+    en: {
+      settingsTitle: 'System Settings',
+      navDatetime: 'Language & Time',
+      navAppearance: 'Appearance',
+      navGraphics: 'Graphics & Audio',
+      navSecurity: 'Security & Vault',
+      navAbout: 'About jot OS',
+      menuSettings: 'Settings',
+      menuMonitor: 'Resource Monitor & Shield',
+      menuDevices: 'Devices & Interfaces',
+      menuGrid: 'Arrange Windows (Grid)',
+      menuSave: 'Seal & Save Workspace',
+      menuBrain: 'Switch to Creative Brain Lab',
+      menuOpt: 'Switch to Self-Optimizer Lab',
+      menuShutdown: 'Shut down local server',
+      barSearch: 'Search',
+      spotPlaceholder: 'Jump to app or tool (Browser, Files, Editor, Terminal, AI, Settings…)',
+      secLangTime: 'Language, Region & Clock',
+      secLangTimeSub: 'Configure display language, IANA timezone, and status-bar clock format.',
+      lblLang: 'Display Language',
+      lblLangHint: 'Applies immediately to OS menus, rail, clock, and Settings.',
+      lblTz: 'Timezone',
+      lblTzHint: 'Controls taskbar clock, Settings preview, and Terminal date output.',
+      lblHour12: '12-Hour Clock (AM / PM)',
+      lblHour12Hint: 'Use 12-hour clock format instead of 24-hour military time.',
+      lblSeconds: 'Show Seconds',
+      lblSecondsHint: 'Display live ticking seconds in the bottom-right clock.',
+      lblShowDate: 'Show Date in Taskbar',
+      lblShowDateHint: 'Include short month & day alongside the time.',
+      secAppear: 'Appearance & Desktop',
+      secAppearSub: 'Customize color theme, wallpaper pattern, UI density, and motion.',
+      lblTheme: 'Color Theme',
+      lblWall: 'Wallpaper Pattern',
+      lblScale: 'Interface Scale',
+      lblScaleHint: 'Adjust overall desktop typography and spacing.',
+      lblMotion: 'Reduce Motion',
+      lblMotionHint: 'Disable window entrance animations and micro-transitions.',
+      secGfx: 'Graphics & Audio Mastering',
+      secGfxSub: 'Control default WebGL2 HDR GPU rendering and Studio Audio output.',
+      lblGpu: 'WebGL2 HDR GPU Renderer',
+      lblGpuHint: 'Use 3D lit GPU shaders & ACES Filmic bloom for verified Wasm apps.',
+      lblVol: 'Master Volume',
+      lblOutput: 'Audio Output Device',
+      lblOutputHint: 'Route 44.1 kHz Studio Audio Bus to speakers or headphones.',
+      btnOpenDev: 'Open Devices & Interfaces',
+      secSec: 'Zero-Trust Security & Vault',
+      secSecSub: 'Manage SHA-256 workspace sealing and Wasm Browser Shield defaults.',
+      lblAutoSave: 'Auto-Seal Settings to Vault',
+      lblAutoSaveHint: 'Automatically save preferences to SHA-256 verified storage on change.',
+      lblStrictShield: 'Strict Wasm Browser Shield',
+      lblStrictShieldHint: 'Default external URLs to zero-script Wasm-sanitized reader mode.',
+      btnSaveNow: 'Seal & Save Vault Now',
+      btnTamper: 'Run Tamper Audit',
+      btnReset: 'Reset Defaults',
+      secAbout: 'About jot OS',
+      secAboutSub: 'Zero-LLVM, formally verified WebAssembly desktop operating system.',
+      ctxNewNote: 'New Note on Desktop',
+      ctxNewJots: 'New .jots App on Desktop',
+      ctxNewFolder: 'New Folder on Desktop',
+      ctxImport: 'Import File to Desktop…',
+      ctxTerm: 'Open Terminal',
+      ctxAi: 'AI Assistant · Chat & Build',
+      ctxSettings: 'System Settings',
+      ctxMonitor: 'Resource Monitor',
+      ctxDevices: 'Devices & Interfaces',
+      ctxGrid: 'Arrange Windows (Grid)',
+      ctxCascade: 'Cascade Windows',
+      ctxTheme: 'Next Theme',
+      ctxSave: 'Seal & Save Workspace',
+      muted: 'Muted',
+      unmute: 'Unmute',
+      mute: 'Mute',
+      saved: 'Settings saved',
+      resetDone: 'Settings restored to defaults',
+    },
+    ja: {
+      settingsTitle: 'システム設定',
+      navDatetime: '言語と時刻',
+      navAppearance: '外観とテーマ',
+      navGraphics: 'グラフィックスと音声',
+      navSecurity: 'セキュリティと Vault',
+      navAbout: 'システム情報',
+      menuSettings: 'システム設定',
+      menuMonitor: 'リソースモニター＆保護',
+      menuDevices: 'デバイスとインターフェース',
+      menuGrid: 'ウィンドウを整列 (グリッド)',
+      menuSave: 'ワークスペースを署名保存',
+      menuBrain: 'Creative Brain Lab へ切替',
+      menuOpt: 'Self-Optimizer Lab へ切替',
+      menuShutdown: 'ローカルサーバーを停止',
+      barSearch: '検索',
+      spotPlaceholder: 'アプリ・設定を検索 (Browser, Files, Editor, Terminal, AI, 設定…)',
+      secLangTime: '言語・地域・時計',
+      secLangTimeSub: '表示言語、タイムゾーン、タスクバー時計の表示形式を設定します。',
+      lblLang: '表示言語',
+      lblLangHint: 'メニュー・左レール・時計・設定画面に即時反映されます。',
+      lblTz: 'タイムゾーン',
+      lblTzHint: 'タスクバー時計・プレビュー時計・Terminal の date 表示に適用されます。',
+      lblHour12: '12時間制表示 (午前/午後)',
+      lblHour12Hint: '24時間制の代わりに 12時間制で時刻を表示します。',
+      lblSeconds: '秒を表示する',
+      lblSecondsHint: '右下の時計にリアルタイムの秒数を表示します。',
+      lblShowDate: 'タスクバーに日付を表示',
+      lblShowDateHint: '時刻の横に月日をあわせて表示します。',
+      secAppear: '外観とデスクトップ',
+      secAppearSub: 'カラーテーマ・壁紙パターン・UIサイズ・アニメーションをカスタマイズします。',
+      lblTheme: 'カラーテーマ',
+      lblWall: '壁紙パターン',
+      lblScale: 'UI スケール',
+      lblScaleHint: 'デスクトップ全体の文字サイズと密度を調整します。',
+      lblMotion: '視差効果・アニメーションを減らす',
+      lblMotionHint: 'ウィンドウ開閉やホバーのトランジションを無効化します。',
+      secGfx: 'グラフィックスとサウンド',
+      secGfxSub: 'WebGL2 HDR GPU レンダリングとスタジオオーディオ出力を設定します。',
+      lblGpu: 'WebGL2 HDR GPU レンダラーを既定にする',
+      lblGpuHint: '検証済み Wasm アプリで 3D シェーダー・ブルーム描画を有効にします。',
+      lblVol: 'マスター音量',
+      lblOutput: '音声出力デバイス',
+      lblOutputHint: '44.1 kHz スタジオオーディオの出力先（スピーカー／イヤホン）を選びます。',
+      btnOpenDev: 'デバイスとインターフェースを開く',
+      secSec: 'ゼロトラスト保護と Vault',
+      secSecSub: 'SHA-256 署名保存と Wasm Browser Shield の既定動作を管理します。',
+      lblAutoSave: '設定変更時に Vault へ自動保存',
+      lblAutoSaveHint: '変更を SHA-256 検証付きストレージへ自動的に保存します。',
+      lblStrictShield: '厳格 Wasm Shield モード',
+      lblStrictShieldHint: '外部ページを既定でスクリプト無効の Wasm 検証リーダーで開きます。',
+      btnSaveNow: '今すぐ署名保存 (SHA-256)',
+      btnTamper: '改ざん検知テストを実行',
+      btnReset: '設定を初期化',
+      secAbout: 'jot OS について',
+      secAboutSub: 'Zero-LLVM・形式検証済み WebAssembly デスクトップ OS',
+      ctxNewNote: 'デスクトップに新規メモを作成',
+      ctxNewJots: 'デスクトップに新規 .jots アプリを作成',
+      ctxNewFolder: 'デスクトップに新規フォルダを作成',
+      ctxImport: 'ローカル PC からファイルをインポート…',
+      ctxTerm: 'ターミナルを開く',
+      ctxAi: 'AI アシスタント · チャット＆生成',
+      ctxSettings: 'システム設定',
+      ctxMonitor: 'リソースモニター',
+      ctxDevices: 'デバイスとインターフェース',
+      ctxGrid: 'ウィンドウを整列 (グリッド)',
+      ctxCascade: 'ウィンドウを重ねて表示',
+      ctxTheme: '次のテーマへ切替',
+      ctxSave: 'ワークスペースを署名保存',
+      muted: 'ミュート',
+      unmute: 'ミュート解除',
+      mute: 'ミュート',
+      saved: '設定を保存しました',
+      resetDone: '設定を初期状態に戻しました',
+    },
+  };
+
+  function tr(key) {
+    const lang = osSettings.lang === 'ja' ? 'ja' : 'en';
+    return (I18N[lang] && I18N[lang][key]) || I18N.en[key] || key;
+  }
+
+  function resolvedTimeZone() {
+    if (osSettings.timezone && osSettings.timezone !== 'auto') return osSettings.timezone;
+    try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch { return 'UTC'; }
+  }
   let focusedSlot = 0;
   let keysMask = 0n;
   let rafId = 0;
@@ -547,9 +739,69 @@
   function setTheme(name) {
     const t = THEMES.includes(name) ? name : 'obsidian';
     currentTheme = t;
+    osSettings.theme = t;
     const root = $('view-desk');
     if (root) root.dataset.theme = t;
+    if (windows.has('settings')) renderSettingsWindow();
     return t;
+  }
+
+  function updateOsChromeLocale() {
+    if (typeof document !== 'undefined' && document.documentElement) {
+      document.documentElement.lang = osSettings.lang === 'ja' ? 'ja' : 'en';
+    }
+    const setMenuLabel = (id, key) => {
+      const btn = $(id);
+      if (!btn) return;
+      const sp = btn.querySelector('span');
+      if (sp) sp.textContent = tr(key);
+    };
+    setMenuLabel('os-menu-settings', 'menuSettings');
+    setMenuLabel('os-menu-monitor', 'menuMonitor');
+    setMenuLabel('os-menu-devices', 'menuDevices');
+    setMenuLabel('os-menu-grid', 'menuGrid');
+    setMenuLabel('os-menu-save', 'menuSave');
+    setMenuLabel('os-menu-brain', 'menuBrain');
+    setMenuLabel('os-menu-opt', 'menuOpt');
+    setMenuLabel('os-menu-shutdown', 'menuShutdown');
+    const spotBtn = $('os-bar-spot');
+    if (spotBtn) {
+      const sp = spotBtn.querySelector('span');
+      if (sp) sp.textContent = tr('barSearch');
+    }
+    const spotIn = $('os-spot-in');
+    if (spotIn) spotIn.placeholder = tr('spotPlaceholder');
+    const sw = windows.get('settings');
+    if (sw) {
+      sw.title = tr('settingsTitle');
+      const nm = sw.el.querySelector('.win-name');
+      if (nm) nm.textContent = sw.title;
+      renderTaskStrip();
+    }
+    renderRail();
+  }
+
+  function applyOsSettings(persist = true) {
+    const t = THEMES.includes(osSettings.theme) ? osSettings.theme : 'obsidian';
+    osSettings.theme = t;
+    currentTheme = t;
+    const wall = ['grid', 'dots', 'aurora', 'solid'].includes(osSettings.wallpaper) ? osSettings.wallpaper : 'grid';
+    osSettings.wallpaper = wall;
+    const sc = [92, 100, 110].includes(Number(osSettings.uiScale)) ? Number(osSettings.uiScale) : 100;
+    osSettings.uiScale = sc;
+    const root = $('view-desk');
+    if (root) {
+      root.dataset.theme = t;
+      root.dataset.wallpaper = wall;
+      root.dataset.scale = String(sc);
+      root.dataset.reduceMotion = osSettings.reduceMotion ? '1' : '0';
+    }
+    updateOsChromeLocale();
+    updateClock();
+    if (windows.has('settings')) renderSettingsWindow();
+    if (persist && osSettings.autoSaveVault && dk && initialized) {
+      saveVault(true).catch(() => {});
+    }
   }
 
   // ---- Right-Click Context Menu Engine -------------------------------------------------------------------------
@@ -581,21 +833,22 @@
 
   function desktopContextItems() {
     return [
-      { uiIcon: 'file-md', label: 'New Note on Desktop', action: () => { const p = vfsWrite('/home/Desktop/Note_' + (Object.keys(vfs).length + 1) + '.md', '# New Note\n\n'); openNotesWindow(p); } },
-      { uiIcon: 'zap', label: 'New .jots App on Desktop', action: () => { const n = Object.keys(vfs).filter(k => k.endsWith('.jots')).length + 1; const p = vfsWrite('/home/Desktop/MyApp_' + n + '.jots', JOTS_STARTER_TEMPLATE.replace(/hello_wave/g, 'my_app_' + n)); openNotesWindow(p); } },
-      { uiIcon: 'folder-plus', label: 'New Folder on Desktop', action: () => { vfsMkdir('/home/Desktop/Folder_' + (vfsDirs().length + 1)); } },
-      { uiIcon: 'download', label: 'Import File to Desktop…', action: () => importLocalFilesToVfs('/home/Desktop') },
+      { uiIcon: 'file-md', label: tr('ctxNewNote'), action: () => { const p = vfsWrite('/home/Desktop/Note_' + (Object.keys(vfs).length + 1) + '.md', '# New Note\n\n'); openNotesWindow(p); } },
+      { uiIcon: 'zap', label: tr('ctxNewJots'), action: () => { const n = Object.keys(vfs).filter(k => k.endsWith('.jots')).length + 1; const p = vfsWrite('/home/Desktop/MyApp_' + n + '.jots', JOTS_STARTER_TEMPLATE.replace(/hello_wave/g, 'my_app_' + n)); openNotesWindow(p); } },
+      { uiIcon: 'folder-plus', label: tr('ctxNewFolder'), action: () => { vfsMkdir('/home/Desktop/Folder_' + (vfsDirs().length + 1)); } },
+      { uiIcon: 'download', label: tr('ctxImport'), action: () => importLocalFilesToVfs('/home/Desktop') },
       { sep: true },
-      { uiIcon: 'terminal', label: 'Open Terminal', hint: 'Shell', action: () => openApp('terminal') },
-      { uiIcon: 'sparkles', label: 'AI Assistant · Chat & Build', action: () => openApp('ai') },
-      { uiIcon: 'activity', label: 'Resource Monitor', action: () => openApp('monitor') },
-      { uiIcon: 'cpu', label: 'Devices & Interfaces', action: () => openApp('devices') },
+      { uiIcon: 'settings', label: tr('ctxSettings'), action: () => openApp('settings') },
+      { uiIcon: 'terminal', label: tr('ctxTerm'), hint: 'Shell', action: () => openApp('terminal') },
+      { uiIcon: 'sparkles', label: tr('ctxAi'), action: () => openApp('ai') },
+      { uiIcon: 'activity', label: tr('ctxMonitor'), action: () => openApp('monitor') },
+      { uiIcon: 'cpu', label: tr('ctxDevices'), action: () => openApp('devices') },
       { sep: true },
-      { uiIcon: 'grid', label: 'Arrange Windows (Grid)', action: () => arrangeWindows('grid') },
-      { uiIcon: 'layers', label: 'Cascade Windows', action: () => arrangeWindows('cascade') },
-      { uiIcon: 'sun', label: 'Next Theme (' + currentTheme + ')', action: () => { const next = THEMES[(THEMES.indexOf(currentTheme) + 1) % THEMES.length]; setTheme(next); notify('Theme: ' + next, 'ok'); } },
+      { uiIcon: 'grid', label: tr('ctxGrid'), action: () => arrangeWindows('grid') },
+      { uiIcon: 'layers', label: tr('ctxCascade'), action: () => arrangeWindows('cascade') },
+      { uiIcon: 'sun', label: tr('ctxTheme') + ' (' + currentTheme + ')', action: () => { const next = THEMES[(THEMES.indexOf(currentTheme) + 1) % THEMES.length]; setTheme(next); applyOsSettings(true); notify('Theme: ' + next, 'ok'); } },
       { sep: true },
-      { uiIcon: 'lock', label: 'Seal & Save Workspace', action: () => saveVault(false) },
+      { uiIcon: 'lock', label: tr('ctxSave'), action: () => saveVault(false) },
     ];
   }
 
@@ -938,6 +1191,7 @@
       if (window.jotGpuGfx && window.jotGpuGfx.createGpuRenderer) {
         s.gpuRenderer = window.jotGpuGfx.createGpuRenderer(glCv, hudCv);
       }
+      s.gpuEnabled = !!osSettings.gpuDefault;
       const syncGpuVis = () => {
         const useGpu = !!(s.gpuEnabled && s.gpuRenderer);
         glCv.hidden = !useGpu;
@@ -948,6 +1202,7 @@
           gpuBtn.classList.toggle('cpu-mode', !useGpu);
         }
       };
+      s._syncGpuVis = syncGpuVis;
       syncGpuVis();
       gpuBtn.onclick = () => {
         if (!s.gpuRenderer) { notify('WebGL2 unavailable — using CPU framebuffer', ''); return; }
@@ -1151,6 +1406,7 @@
     if (appId === 'packages') return openAiHubWindow('packages');
     if (appId === 'monitor') return openMonitorWindow();
     if (appId === 'devices') return openDevicesWindow();
+    if (appId === 'settings') return openSettingsWindow(opts.tab || settingsActiveTab);
     if (WASM_BUILTIN.some(a => a.id === appId)) installedPkgIds.add(appId);
     const already = slots.find(s => s.state > 0 && s.appId === appId);
     if (already) {
@@ -1782,7 +2038,7 @@
   const TERM_CMDS = [
     'help', 'ls', 'cd', 'pwd', 'cat', 'head', 'tail', 'grep', 'wc', 'cp', 'mv', 'mkdir', 'touch', 'rm',
     'tree', 'find', 'echo', 'edit', 'verify', 'sha256', 'ps', 'top', 'kill', 'open', 'run', 'close',
-    'browser', 'pkg', 'vol', 'theme', 'arrange', 'ai', 'devices', 'hw', 'local', 'ipc', 'vault',
+    'browser', 'pkg', 'vol', 'theme', 'settings', 'arrange', 'ai', 'devices', 'hw', 'local', 'ipc', 'vault',
     'neofetch', 'uname', 'date', 'uptime', 'history', 'clear',
   ];
 
@@ -1833,7 +2089,16 @@
     }
     if (cmd === 'pwd') return termCwd;
     if (cmd === 'echo') return args.join(' ');
-    if (cmd === 'date') return new Date().toLocaleString();
+    if (cmd === 'date') {
+      const tz = resolvedTimeZone();
+      const loc = osSettings.lang === 'ja' ? 'ja-JP' : 'en-US';
+      try { return new Intl.DateTimeFormat(loc, { timeZone: tz, dateStyle: 'full', timeStyle: 'long', hour12: !!osSettings.hour12 }).format(new Date()) + ' [' + tz + ']'; }
+      catch { return new Date().toLocaleString() + ' [' + tz + ']'; }
+    }
+    if (cmd === 'settings') {
+      openSettingsWindow(args[0] || 'datetime');
+      return 'opened System Settings (' + (args[0] || 'datetime') + ')';
+    }
     if (cmd === 'uname') return 'jot-os 4.16E wasm32-microkernel (zero-LLVM, zero-trust)';
     if (cmd === 'uptime') {
       const s = Math.floor((Date.now() - bootTimeMs) / 1000);
@@ -3637,6 +3902,338 @@
     }));
   }
 
+  // ---- 6B. System Settings App (Language, Timezone & Clock, Appearance, Graphics & Audio, Security, About) ----
+  function formatLiveClockParts(now = new Date()) {
+    const loc = osSettings.lang === 'ja' ? 'ja-JP' : 'en-US';
+    const tz = resolvedTimeZone();
+    let timeStr = '', fullDate = '', shortDate = '', tzShort = tz;
+    try {
+      const tOpts = { timeZone: tz, hour: '2-digit', minute: '2-digit', hour12: !!osSettings.hour12 };
+      if (osSettings.showSeconds) tOpts.second = '2-digit';
+      timeStr = new Intl.DateTimeFormat(loc, tOpts).format(now);
+      fullDate = new Intl.DateTimeFormat(loc, { timeZone: tz, year: 'numeric', month: 'long', day: 'numeric', weekday: 'short' }).format(now);
+      shortDate = new Intl.DateTimeFormat(loc, { timeZone: tz, month: 'short', day: 'numeric' }).format(now);
+      const parts = new Intl.DateTimeFormat('en-US', { timeZone: tz, timeZoneName: 'shortOffset' }).formatToParts(now);
+      const off = (parts.find(p => p.type === 'timeZoneName') || {}).value || '';
+      tzShort = off ? (tz + ' · ' + off) : tz;
+    } catch {
+      timeStr = String(now.getHours()).padStart(2, '0') + ':' + String(now.getMinutes()).padStart(2, '0');
+      fullDate = now.toDateString();
+      shortDate = (now.getMonth() + 1) + '/' + now.getDate();
+    }
+    const barStr = osSettings.showDate ? (shortDate + '  ' + timeStr) : timeStr;
+    return { timeStr, fullDate, shortDate, tzShort, barStr };
+  }
+
+  function openSettingsWindow(initialTab = settingsActiveTab || 'datetime') {
+    const validTabs = ['datetime', 'appearance', 'graphics', 'security', 'about'];
+    if (validTabs.includes(initialTab)) settingsActiveTab = initialTab;
+    const win = createOrFocusWindow({
+      id: 'settings', appId: 'settings', kind: 'native',
+      title: tr('settingsTitle'), icon: '⚙', w: 800, h: 560, x: 150, y: 30,
+    });
+    if (!win.bodyEl.dataset.wired) {
+      win.bodyEl.dataset.wired = '1';
+      win.bodyEl.innerHTML =
+        '<div class="set-shell">' +
+          '<nav class="set-nav" id="set-nav" aria-label="Settings categories"></nav>' +
+          '<div class="set-panel" id="set-panel"></div>' +
+        '</div>';
+    }
+    renderSettingsWindow();
+    if (sys() && sys().listAudioOutputs) sys().listAudioOutputs().then(() => { if (windows.has('settings') && settingsActiveTab === 'graphics') renderSettingsWindow(); }).catch(() => {});
+    return win;
+  }
+
+  function mkSettingRow(title, hint, ctrlEl) {
+    const row = document.createElement('div');
+    row.className = 'set-row';
+    const info = document.createElement('div');
+    info.className = 'set-row-info';
+    const b = document.createElement('b'); b.textContent = title;
+    const sp = document.createElement('span'); sp.textContent = hint;
+    info.append(b, sp);
+    row.append(info, ctrlEl);
+    return row;
+  }
+
+  function mkSwitch(checked, onChange, ariaLabel) {
+    const lbl = document.createElement('label');
+    lbl.className = 'set-switch';
+    const inp = document.createElement('input');
+    inp.type = 'checkbox';
+    inp.checked = !!checked;
+    if (ariaLabel) inp.setAttribute('aria-label', ariaLabel);
+    inp.onchange = () => onChange(inp.checked);
+    const bar = document.createElement('i');
+    lbl.append(inp, bar);
+    return lbl;
+  }
+
+  function mkSeg(options, activeVal, onPick) {
+    const wrap = document.createElement('div');
+    wrap.className = 'set-seg';
+    for (const o of options) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = o.label;
+      if (o.value === activeVal) b.classList.add('on');
+      b.onclick = () => onPick(o.value);
+      wrap.appendChild(b);
+    }
+    return wrap;
+  }
+
+  function renderSettingsWindow() {
+    const nav = $('set-nav'), panel = $('set-panel');
+    if (!nav || !panel) return;
+    const isJa = osSettings.lang === 'ja';
+    const cats = [
+      { id: 'datetime',   ic: 'clock',     label: tr('navDatetime') },
+      { id: 'appearance', ic: 'palette',   label: tr('navAppearance') },
+      { id: 'graphics',   ic: 'zap',       label: tr('navGraphics') },
+      { id: 'security',   ic: 'shield-ok', label: tr('navSecurity') },
+      { id: 'about',      ic: 'info',      label: tr('navAbout') },
+    ];
+    nav.innerHTML = '<div class="set-nav-title">' + tr('settingsTitle') + '</div>';
+    for (const c of cats) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'set-nav-btn' + (settingsActiveTab === c.id ? ' on' : '');
+      b.dataset.setTab = c.id;
+      b.innerHTML = icUi(c.ic, 15) + '<span></span>';
+      b.querySelector('span').textContent = c.label;
+      b.onclick = () => { settingsActiveTab = c.id; renderSettingsWindow(); };
+      nav.appendChild(b);
+    }
+
+    panel.replaceChildren();
+    const mkHead = (title, sub) => {
+      const hd = document.createElement('div');
+      hd.className = 'set-head';
+      const h3 = document.createElement('h3'); h3.textContent = title;
+      const p = document.createElement('p'); p.textContent = sub;
+      hd.append(h3, p);
+      return hd;
+    };
+
+    if (settingsActiveTab === 'datetime') {
+      panel.appendChild(mkHead(tr('secLangTime'), tr('secLangTimeSub')));
+      const clk = formatLiveClockParts();
+      const card = document.createElement('div');
+      card.className = 'set-clock-card';
+      card.innerHTML =
+        '<div id="set-live-time" class="set-clock-time"></div>' +
+        '<div class="set-clock-meta"><div id="set-live-date" class="set-clock-date"></div><div id="set-live-tz" class="set-clock-tz"></div></div>';
+      card.querySelector('#set-live-time').textContent = clk.timeStr;
+      card.querySelector('#set-live-date').textContent = clk.fullDate;
+      card.querySelector('#set-live-tz').textContent = clk.tzShort;
+      panel.appendChild(card);
+
+      const grp = document.createElement('div');
+      grp.className = 'set-group';
+      grp.appendChild(mkSettingRow(
+        tr('lblLang'), tr('lblLangHint'),
+        mkSeg([{ value: 'ja', label: '日本語' }, { value: 'en', label: 'English' }], osSettings.lang, v => {
+          osSettings.lang = v;
+          applyOsSettings(true);
+          notify(v === 'ja' ? '表示言語を日本語に変更しました' : 'Display language set to English', 'ok');
+        })
+      ));
+
+      const tzSel = document.createElement('select');
+      tzSel.id = 'set-tz-select';
+      tzSel.className = 'set-select';
+      for (const o of TZ_OPTIONS) {
+        const opt = document.createElement('option');
+        opt.value = o.v;
+        opt.textContent = isJa ? o.labelJa : o.labelEn;
+        tzSel.appendChild(opt);
+      }
+      tzSel.value = TZ_OPTIONS.some(o => o.v === osSettings.timezone) ? osSettings.timezone : 'auto';
+      tzSel.onchange = () => { osSettings.timezone = tzSel.value; applyOsSettings(true); };
+      grp.appendChild(mkSettingRow(tr('lblTz'), tr('lblTzHint'), tzSel));
+
+      grp.appendChild(mkSettingRow(tr('lblHour12'), tr('lblHour12Hint'), mkSwitch(osSettings.hour12, v => { osSettings.hour12 = v; applyOsSettings(true); }, tr('lblHour12'))));
+      grp.appendChild(mkSettingRow(tr('lblSeconds'), tr('lblSecondsHint'), mkSwitch(osSettings.showSeconds, v => { osSettings.showSeconds = v; applyOsSettings(true); }, tr('lblSeconds'))));
+      grp.appendChild(mkSettingRow(tr('lblShowDate'), tr('lblShowDateHint'), mkSwitch(osSettings.showDate, v => { osSettings.showDate = v; applyOsSettings(true); }, tr('lblShowDate'))));
+      panel.appendChild(grp);
+    } else if (settingsActiveTab === 'appearance') {
+      panel.appendChild(mkHead(tr('secAppear'), tr('secAppearSub')));
+      const themeGrp = document.createElement('div');
+      themeGrp.className = 'set-group';
+      const thGrid = document.createElement('div');
+      thGrid.className = 'set-theme-grid';
+      const themeMeta = [
+        { id: 'obsidian', name: 'Obsidian', sub: 'Amber · Teal' },
+        { id: 'monolith', name: 'Monolith AI', sub: 'Cold · Ice' },
+        { id: 'ember',    name: 'Ember',    sub: 'Coral · Gold' },
+        { id: 'slate',    name: 'Slate',    sub: 'Cobalt · Mint' },
+        { id: 'deepsea',  name: 'Deepsea',  sub: 'Cyan · Azure' },
+      ];
+      for (const tm of themeMeta) {
+        const card = document.createElement('button');
+        card.type = 'button';
+        card.dataset.themePick = tm.id;
+        card.className = 'set-theme-card' + (osSettings.theme === tm.id ? ' on' : '');
+        card.innerHTML = '<div class="set-swatch set-sw-' + tm.id + '"></div><b></b><small></small>';
+        card.querySelector('b').textContent = tm.name;
+        card.querySelector('small').textContent = tm.sub;
+        card.onclick = () => { osSettings.theme = tm.id; applyOsSettings(true); };
+        thGrid.appendChild(card);
+      }
+      themeGrp.appendChild(thGrid);
+      panel.appendChild(themeGrp);
+
+      const grp = document.createElement('div');
+      grp.className = 'set-group';
+      grp.appendChild(mkSettingRow(
+        tr('lblWall'), isJa ? 'デスクトップ背景のグリッドやパターンを選択します。' : 'Choose desktop background geometry.',
+        mkSeg([
+          { value: 'grid', label: isJa ? 'グリッド' : 'Grid' },
+          { value: 'dots', label: isJa ? 'ドット' : 'Dots' },
+          { value: 'aurora', label: isJa ? 'オーロラ' : 'Aurora' },
+          { value: 'solid', label: isJa ? '単色' : 'Solid' },
+        ], osSettings.wallpaper, v => { osSettings.wallpaper = v; applyOsSettings(true); })
+      ));
+      grp.appendChild(mkSettingRow(
+        tr('lblScale'), tr('lblScaleHint'),
+        mkSeg([
+          { value: 92, label: '92%' },
+          { value: 100, label: '100%' },
+          { value: 110, label: '110%' },
+        ], osSettings.uiScale, v => { osSettings.uiScale = v; applyOsSettings(true); })
+      ));
+      grp.appendChild(mkSettingRow(
+        tr('lblMotion'), tr('lblMotionHint'),
+        mkSwitch(osSettings.reduceMotion, v => { osSettings.reduceMotion = v; applyOsSettings(true); }, tr('lblMotion'))
+      ));
+      panel.appendChild(grp);
+    } else if (settingsActiveTab === 'graphics') {
+      panel.appendChild(mkHead(tr('secGfx'), tr('secGfxSub')));
+      const grp = document.createElement('div');
+      grp.className = 'set-group';
+      grp.appendChild(mkSettingRow(
+        tr('lblGpu'), tr('lblGpuHint'),
+        mkSwitch(osSettings.gpuDefault, v => {
+          osSettings.gpuDefault = v;
+          for (const sl of slots) {
+            if (sl.state > 0) {
+              sl.gpuEnabled = v;
+              if (sl._syncGpuVis) sl._syncGpuVis();
+            }
+          }
+          applyOsSettings(true);
+          notify(v ? '⚡ GPU HDR Renderer enabled by default' : 'CPU Software Framebuffer set as default', 'ok');
+        }, tr('lblGpu'))
+      ));
+
+      const a = sys() ? sys().getAudioState() : { volume: 78, muted: true, outputs: [], sinkId: '', sinkSupported: false };
+      const volWrap = document.createElement('div');
+      volWrap.className = 'set-vol-wrap';
+      const slider = document.createElement('input');
+      slider.type = 'range'; slider.min = '0'; slider.max = '100'; slider.value = String(a.volume);
+      const valLbl = document.createElement('span');
+      valLbl.className = 'set-vol-val';
+      valLbl.textContent = a.muted ? tr('muted') : (a.volume + '%');
+      const muteBtn = document.createElement('button');
+      muteBtn.type = 'button'; muteBtn.className = 'xs';
+      muteBtn.textContent = a.muted ? tr('unmute') : tr('mute');
+      slider.oninput = () => {
+        if (!sys()) return;
+        const st = sys().setVolume(slider.value);
+        valLbl.textContent = st.muted ? tr('muted') : (st.volume + '%');
+        muteBtn.textContent = st.muted ? tr('unmute') : tr('mute');
+        renderVolumeUi();
+      };
+      muteBtn.onclick = () => {
+        if (!sys()) return;
+        const nextMuted = !sys().getAudioState().muted;
+        sys().setMuted(nextMuted);
+        renderVolumeUi();
+        renderSettingsWindow();
+      };
+      volWrap.append(slider, valLbl, muteBtn);
+      grp.appendChild(mkSettingRow(tr('lblVol'), '44.1 kHz Studio Audio Bus (EQ + Hall Reverb + Limiter)', volWrap));
+
+      const sinkSel = document.createElement('select');
+      sinkSel.className = 'set-select';
+      const outs = (Array.isArray(a.outputs) && a.outputs.length) ? a.outputs : [{ deviceId: '', label: 'System Default Output' }];
+      for (const o of outs) sinkSel.appendChild(Object.assign(document.createElement('option'), { value: o.deviceId, textContent: o.label }));
+      sinkSel.value = a.sinkId || '';
+      sinkSel.disabled = !a.sinkSupported;
+      sinkSel.onchange = async () => {
+        if (!sys()) return;
+        const r = await sys().setAudioOutput(sinkSel.value);
+        notify(r.ok ? '🎧 Audio output switched' : ('Audio output: ' + r.reason), r.ok ? 'ok' : '');
+      };
+      grp.appendChild(mkSettingRow(tr('lblOutput'), tr('lblOutputHint'), sinkSel));
+      panel.appendChild(grp);
+
+      const actRow = document.createElement('div');
+      actRow.className = 'set-actions';
+      const devBtn = document.createElement('button');
+      devBtn.type = 'button'; devBtn.className = 'xs ic-btn';
+      devBtn.innerHTML = icUi('cpu', 13) + '<span></span>';
+      devBtn.querySelector('span').textContent = tr('btnOpenDev');
+      devBtn.onclick = () => openApp('devices');
+      actRow.appendChild(devBtn);
+      panel.appendChild(actRow);
+    } else if (settingsActiveTab === 'security') {
+      panel.appendChild(mkHead(tr('secSec'), tr('secSecSub')));
+      const grp = document.createElement('div');
+      grp.className = 'set-group';
+      grp.appendChild(mkSettingRow(tr('lblAutoSave'), tr('lblAutoSaveHint'), mkSwitch(osSettings.autoSaveVault, v => { osSettings.autoSaveVault = v; applyOsSettings(v); }, tr('lblAutoSave'))));
+      grp.appendChild(mkSettingRow(tr('lblStrictShield'), tr('lblStrictShieldHint'), mkSwitch(osSettings.browserStrictShield, v => { osSettings.browserStrictShield = v; applyOsSettings(true); }, tr('lblStrictShield'))));
+      const vRow = document.createElement('div');
+      vRow.className = 'set-row';
+      vRow.innerHTML = '<div class="set-row-info"><b>SHA-256 Vault Status</b><span id="set-vault-meta"></span></div>';
+      vRow.querySelector('#set-vault-meta').textContent = lastVaultInfo.verified
+        ? ('SEALED · ' + lastVaultInfo.sha256.slice(0, 24) + '… · ' + Object.keys(vfs).length + ' files')
+        : ('Ready to seal · ' + Object.keys(vfs).length + ' files in /home');
+      grp.appendChild(vRow);
+
+      const acts = document.createElement('div');
+      acts.className = 'set-actions';
+      const bSave = document.createElement('button'); bSave.type = 'button'; bSave.className = 'primary xs ic-btn';
+      bSave.innerHTML = icUi('lock', 12) + '<span></span>'; bSave.querySelector('span').textContent = tr('btnSaveNow');
+      bSave.onclick = async () => { await saveVault(false); renderSettingsWindow(); };
+      const bTamper = document.createElement('button'); bTamper.type = 'button'; bTamper.className = 'xs ic-btn';
+      bTamper.innerHTML = icUi('shield-ok', 12) + '<span></span>'; bTamper.querySelector('span').textContent = tr('btnTamper');
+      bTamper.onclick = async () => { await tamperVaultAudit(); renderSettingsWindow(); };
+      const bReset = document.createElement('button'); bReset.type = 'button'; bReset.className = 'ghost xs ic-btn';
+      bReset.innerHTML = icUi('rotate-ccw', 12) + '<span></span>'; bReset.querySelector('span').textContent = tr('btnReset');
+      bReset.onclick = () => { osSettings = DEFAULT_OS_SETTINGS(); applyOsSettings(true); notify(tr('resetDone'), 'ok'); };
+      acts.append(bSave, bTamper, bReset);
+      grp.appendChild(acts);
+      panel.appendChild(grp);
+    } else {
+      panel.appendChild(mkHead(tr('secAbout'), tr('secAboutSub')));
+      const hw = lastHwProbe;
+      const kvs = [
+        ['OS Edition', 'jot OS 4.16 · Pure-.jots Desktop'],
+        ['Verifier TCB', 'JOT-WASM-CERT/1 (Zero-Trust)'],
+        ['Kernel Digest', dk ? dk.word(DW.digest).toString(16).padStart(16, '0') : 'pending'],
+        ['Active Theme / Locale', osSettings.theme + ' · ' + osSettings.lang.toUpperCase() + ' · ' + resolvedTimeZone()],
+        ['Hardware GPU', hw ? cleanGpuName(hw.display.gpu.renderer) : 'Probing…'],
+        ['Active AI Engine', formatAiLabel()],
+        ['Workspace Vault', lastVaultInfo.verified ? (lastVaultInfo.sha256.slice(0, 16) + '…') : 'Unsealed'],
+        ['Installed Packages', Array.from(installedPkgIds).join(', ') || 'none'],
+      ];
+      const grid = document.createElement('div');
+      grid.className = 'set-about-grid';
+      for (const [k, v] of kvs) {
+        const box = document.createElement('div');
+        box.className = 'set-about-kv';
+        const sp = document.createElement('span'); sp.textContent = k;
+        const b = document.createElement('b'); b.textContent = v;
+        box.append(sp, b);
+        grid.appendChild(box);
+      }
+      panel.appendChild(grid);
+    }
+  }
+
   // ---- 7. Fast & Safe Wasm-Shielded Multi-Tab jot Browser (Phase 4.16C · GitHub Pages Ready) -------------------
   const SHIELD_MAGIC = 5354586449852009521n; // "JOTSHLD1"
   const SHIELD_VERDICT_NAMES = ['SAFE_WEB', 'SAFE_JOT_INTERNAL', 'SAFE_LOCAL_VFS', 'BLOCKED_PROTOCOL', 'BLOCKED_CRED_PHISH'];
@@ -4076,6 +4673,7 @@
   function defaultModeForUrl(url) {
     if (!url || url.startsWith('jot://') || url.startsWith('/home/')) return 'shield';
     if (extractYouTubeId(url)) return 'live';
+    if (osSettings.browserStrictShield) return 'shield';
     try {
       const h = new URL(url).hostname.toLowerCase();
       if (BROWSER_NO_IFRAME_HOSTS.has(h)) return 'shield';
@@ -5112,21 +5710,27 @@
 
   const RAIL_SHORT = {
     browser: 'Browser', files: 'Files', notes: 'Editor', terminal: 'Terminal', ai: 'AI',
-    packages: 'Apps', monitor: 'Monitor', devices: 'Devices',
+    packages: 'Apps', monitor: 'Monitor', devices: 'Devices', settings: 'Settings',
     starfighter: 'Starfight', music: 'Music', breakout: 'Breakout', synth: 'Synth', calc: 'Calc',
+  };
+  const RAIL_SHORT_JA = {
+    browser: 'ブラウザ', files: 'ファイル', notes: 'エディタ', terminal: '端末', ai: 'AI',
+    packages: 'アプリ', monitor: 'モニター', devices: 'デバイス', settings: '設定',
+    starfighter: 'Starfight', music: '音楽', breakout: 'Breakout', synth: 'シンセ', calc: '電卓',
   };
 
   function renderRail() {
     const el = $('os-rail');
     if (!el) return;
     const runningIds = new Set(Array.from(windows.values()).map(w => w.appId));
+    const labels = osSettings.lang === 'ja' ? RAIL_SHORT_JA : RAIL_SHORT;
     el.replaceChildren(...railItems().map(item => {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'rail-btn' + (runningIds.has(item.id) ? ' running' : '') + (recentlyInstalledId === item.id ? ' just-installed' : '');
       b.title = item.label + ' — ' + item.desc;
       b.innerHTML = '<span class="rail-glyph">' + icApp(item.id, 26) + '</span><span class="rail-lbl"></span>';
-      b.querySelector('.rail-lbl').textContent = RAIL_SHORT[item.id] || item.label.split(' ')[0];
+      b.querySelector('.rail-lbl').textContent = labels[item.id] || item.label.split(' ')[0];
       b.onclick = () => openApp(item.id);
       return b;
     }));
@@ -5273,7 +5877,7 @@
     const brain = window.jotAiBridge && window.jotAiBridge.exportBrainVault ? window.jotAiBridge.exportBrainVault() : null;
     const opt = window.jotOpt && window.jotOpt.exportVaultState ? window.jotOpt.exportVaultState() : null;
     return {
-      schema: 'jot.os.vault/1', savedAt: Date.now(), theme: currentTheme, focusedSlot, activeAiChoice,
+      schema: 'jot.os.vault/1', savedAt: Date.now(), theme: currentTheme, settings: { ...osSettings }, focusedSlot, activeAiChoice,
       installedPackages: Array.from(installedPkgIds), browserBookmarks, ytHistory, ytSaved, vfs,
       slots: slots.map(s => ({ idx: s.idx, state: s.state, prio: s.prio, budgetUs: s.budgetUs, appId: s.appId })),
       ipcRoutes: ipcRoutes.map(r => ({ ep: r.ep, active: r.active, src: r.src, dst: r.dst })),
@@ -5311,7 +5915,12 @@
     }
     const obj = JSON.parse(rec.payload);
     if (obj.schema !== 'jot.os.vault/1') return { ok: false, reason: 'bad_schema' };
-    if (obj.theme) setTheme(obj.theme);
+    if (obj.settings && typeof obj.settings === 'object') {
+      osSettings = { ...DEFAULT_OS_SETTINGS(), ...obj.settings };
+      applyOsSettings(false);
+    } else if (obj.theme) {
+      setTheme(obj.theme);
+    }
     if (obj.activeAiChoice && typeof obj.activeAiChoice === 'object') activeAiChoice = { provider: 'ollama', model: '', submodel: '', effort: '', ...obj.activeAiChoice };
     if (Array.isArray(obj.installedPackages)) installedPkgIds = new Set(obj.installedPackages);
     if (Array.isArray(obj.browserBookmarks) && obj.browserBookmarks.length) browserBookmarks = obj.browserBookmarks;
@@ -5551,9 +6160,15 @@
 
   function updateClock() {
     const el = $('os-bar-clock');
-    if (!el) return;
-    const d = new Date();
-    el.textContent = String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0');
+    const clk = formatLiveClockParts();
+    if (el && el.textContent !== clk.barStr) {
+      el.textContent = clk.barStr;
+      el.title = clk.fullDate + ' · ' + clk.tzShort + ' — ' + tr('navDatetime');
+    }
+    const lt = $('set-live-time'), ld = $('set-live-date'), ltz = $('set-live-tz');
+    if (lt && lt.textContent !== clk.timeStr) lt.textContent = clk.timeStr;
+    if (ld && ld.textContent !== clk.fullDate) ld.textContent = clk.fullDate;
+    if (ltz && ltz.textContent !== clk.tzShort) ltz.textContent = clk.tzShort;
   }
 
   function mapKeyBit(code) {
@@ -5621,6 +6236,7 @@
     if ($('os-menu-btn')) {
       $('os-menu-btn').onclick = e => { e.stopPropagation(); const m = $('os-menu-pop'); if (m) m.hidden = !m.hidden; };
     }
+    if ($('os-menu-settings')) $('os-menu-settings').onclick = () => openApp('settings');
     if ($('os-menu-monitor')) $('os-menu-monitor').onclick = () => openApp('monitor');
     if ($('os-menu-devices')) $('os-menu-devices').onclick = () => openApp('devices');
     if ($('os-menu-grid')) $('os-menu-grid').onclick = () => arrangeWindows('grid');
@@ -5628,6 +6244,7 @@
     if ($('os-menu-brain')) $('os-menu-brain').onclick = () => window.__jotSwitchTab && window.__jotSwitchTab('brain');
     if ($('os-menu-opt')) $('os-menu-opt').onclick = () => window.__jotSwitchTab && window.__jotSwitchTab('opt');
     if ($('os-menu-shutdown')) $('os-menu-shutdown').onclick = () => { const b = $('shutdown'); if (b) b.click(); };
+    if ($('os-bar-clock')) $('os-bar-clock').onclick = () => openApp('settings', { tab: 'datetime' });
 
     if ($('os-bar-spot')) $('os-bar-spot').onclick = () => toggleSpotlight(true);
     if ($('os-bar-sound')) {
@@ -5671,12 +6288,12 @@
     askFn = ask;
     attachDeskKernel(await WebAssembly.instantiate(deskModule, { env: { __jot_cap_gate: () => 0n } }));
     dk.call(DCMD.BOOT);
-    setTheme(currentTheme);
+    applyOsSettings(false);
     wireGlobalControls();
     renderRail();
     renderVolumeUi();
     updateClock();
-    if (!clockTimer) clockTimer = setInterval(updateClock, 15000);
+    if (!clockTimer) clockTimer = setInterval(updateClock, 1000);
 
     // Probe existing AIs & hardware interfaces in background on boot!
     refreshAiDiscovery().catch(() => {});
@@ -5710,6 +6327,8 @@
 
   window.jotDesk = {
     init: initDesk, setActive, openApp, closeWindow, arrangeWindows, snapWindow, setTheme,
+    getSettings: () => ({ ...osSettings }),
+    applySettings: (patch, persist = true) => { if (patch && typeof patch === 'object') Object.assign(osSettings, patch); applyOsSettings(persist); return { ...osSettings }; },
     installPackage, uninstallPackage, switchAiHubTab,
     launchAppInSlot, closeSlot, focusSlot, grantIpcRoute, revokeIpcRoute, testForgedIpc,
     saveVault, restoreVault, tamperVaultAudit, createAppWithAi, optimizeSlotWithAi, registerAppInLibrary,
