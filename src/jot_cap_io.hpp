@@ -89,6 +89,7 @@
 #include "jot_cap_sys.hpp"
 #include "jot_cap_proc.hpp"
 #include "jot_cap_native.hpp"
+#include "jot_cap_gpu.hpp"
 
 #include <immintrin.h>  // Phase 4.4B: _mm_getcsr / _mm_setcsr (a worker runs under the caller's MXCSR)
 
@@ -139,8 +140,9 @@ static_assert(kCapEnv == 64u && kCapAlloc == 128u && kCapNet == 256u && kCapPara
                   kIoCapsMask == (kKnownCapsMask & ~uint32_t(kCapWatchdog)),
               "PHASE_4_4_SPEC section 1 capability bit assignment");
 static_assert(kCapRandom == 2048u && kCapTty == 4096u, "PHASE_4_7_SPEC section A1 capability bit assignment");
-static_assert(kCapProc == 65536u && kCapExec == 131072u && kCapWin == 262144u && kCapMmap == 524288u && kHostedCapsMask == 0xF1FFFu,
-              "PHASE_4_10C_SPEC / v0.1.2 capability bit assignment");
+static_assert(kCapProc == 65536u && kCapExec == 131072u && kCapWin == 262144u && kCapMmap == 524288u && kCapGpu == 1048576u &&
+                  kHostedCapsMask == 0x1F1FFFu,
+              "PHASE_4_10C_SPEC / v0.1.2 / v0.1.4 capability bit assignment");
 static_assert(kOpStdioWrite == 1 && kOpStdioRead == 2 && kOpFsRead == 3 && kOpFsWrite == 4 && kOpClockNs == 5 && kOpArgsCopy == 6 &&
                   kOpArgsCount == 7 && kOpFsWriteExec == 8,
               "PHASE_2_4_SPEC / PHASE_S2_SPEC capability operation ids");
@@ -381,6 +383,9 @@ struct CapTelemetry {
     uint64_t win_frames = 0;
     uint64_t win_last_frame_hash = 0;
     uint64_t win_audio_samples = 0;
+    // v0.1.4: zero-trust GPU telemetry
+    uint64_t gpu_dispatches = 0;
+    uint64_t gpu_threads = 0;
 };
 
 // =====================================================================================
@@ -439,6 +444,9 @@ struct CapResources {
     // v0.1.2: native framebuffer windows and zero-copy read-only mmaps
     std::array<cap_detail::NativeWindow, kWinSlots> wins{};
     std::array<cap_detail::MmapView, kMmapSlots> mmaps{};
+    // v0.1.4: zero-trust device buffer table
+    std::array<cap_detail::GpuBuffer, kGpuBufSlots> gpu_bufs{};
+    uint64_t gpu_bytes = 0;
     uint64_t alloc_bytes = 0;  // committed bytes (whole pages) over every live arena
     CapResources() {
         for (File& f : files) f.h = kNoFile;
@@ -484,6 +492,8 @@ struct CapResources {
         for (cap_detail::ExecModule& m : execs) m.unload();
         for (cap_detail::NativeWindow& w : wins) w.close();
         for (cap_detail::MmapView& mm : mmaps) mm.close();
+        for (cap_detail::GpuBuffer& g : gpu_bufs) g.free_slot();
+        gpu_bytes = 0;
         alloc_bytes = 0;
     }
 };
@@ -2219,6 +2229,67 @@ inline uint64_t dispatch_hi(CapContext& c, uint32_t op_id, const std::array<uint
                 (void)cell.compare_exchange_strong(exp, a[3], std::memory_order_seq_cst);
                 return exp;
             }
+            // ---- v0.1.4: zero-trust host-to-GPU capability bridge (JOT-PTX-CERT/1 gated) ----
+            case kOpGpuInfo: {  // (out_u64x4) -> 0
+                if (!in_bounds(c, a[0], 32, true)) return fail(c, "cap.buffer_bounds");
+                const uint64_t live_bytes = c.res ? c.res->gpu_bytes : 0;
+                const uint64_t info[4] = {0, live_bytes, kGpuMaxBufBytes, c.telemetry.gpu_dispatches};
+                std::memcpy(ptr(a[0]), info, 32);
+                return 0;
+            }
+            case kOpGpuAlloc: {  // (bytes) -> handle
+                if (a[0] == 0 || a[0] > kGpuMaxBufBytes) return fail(c, "cap.gpu_args");
+                auto& R = res();
+                if (a[0] > kGpuMaxTotalBytes - R.gpu_bytes) return fail(c, "cap.quota_exceeded");
+                const auto it = std::ranges::find_if(R.gpu_bufs, [](const GpuBuffer& g) { return !g.used; });
+                if (it == R.gpu_bufs.end()) return fail(c, "cap.handles_exhausted");
+                it->bytes.assign(size_t(a[0]), 0);
+                it->used = true;
+                R.gpu_bytes += a[0];
+                return cap_handle(it->gen, uint64_t(it - R.gpu_bufs.begin()) + 1);
+            }
+            case kOpGpuUpload: {  // (handle, dst_off, src_buf, len) -> bytes_uploaded
+                if (!in_bounds(c, a[2], a[3], false)) return fail(c, "cap.buffer_bounds");
+                const uint64_t slot = cap_handle_slot(a[0]);
+                GpuBuffer* g = c.res && slot >= 1 && slot <= kGpuBufSlots ? &c.res->gpu_bufs[size_t(slot - 1)] : nullptr;
+                if (g == nullptr || !g->used || a[0] != cap_handle(g->gen, slot)) return fail(c, "cap.bad_handle");
+                if (a[1] > g->bytes.size() || a[3] > g->bytes.size() - a[1]) return fail(c, "cap.buffer_bounds");
+                if (!bytes_ok(a[3])) return fail(c, "cap.quota_exceeded");
+                if (a[3] != 0) std::memcpy(g->bytes.data() + a[1], ptr(a[2]), size_t(a[3]));
+                c.telemetry.io_bytes += a[3];
+                return a[3];
+            }
+            case kOpGpuDownload: {  // (handle, src_off, dst_buf, len) -> bytes_downloaded
+                if (!in_bounds(c, a[2], a[3], true)) return fail(c, "cap.buffer_bounds");
+                const uint64_t slot = cap_handle_slot(a[0]);
+                const GpuBuffer* g = c.res && slot >= 1 && slot <= kGpuBufSlots ? &c.res->gpu_bufs[size_t(slot - 1)] : nullptr;
+                if (g == nullptr || !g->used || a[0] != cap_handle(g->gen, slot)) return fail(c, "cap.bad_handle");
+                if (a[1] > g->bytes.size() || a[3] > g->bytes.size() - a[1]) return fail(c, "cap.buffer_bounds");
+                if (!bytes_ok(a[3])) return fail(c, "cap.quota_exceeded");
+                if (a[3] != 0) std::memcpy(ptr(a[2]), g->bytes.data() + a[1], size_t(a[3]));
+                c.telemetry.io_bytes += a[3];
+                return a[3];
+            }
+            case kOpGpuFree: {  // (handle) -> 0
+                const uint64_t slot = cap_handle_slot(a[0]);
+                GpuBuffer* g = c.res && slot >= 1 && slot <= kGpuBufSlots ? &c.res->gpu_bufs[size_t(slot - 1)] : nullptr;
+                if (g == nullptr || !g->used || a[0] != cap_handle(g->gen, slot)) return fail(c, "cap.bad_handle");
+                c.res->gpu_bytes -= g->bytes.size();
+                g->free_slot();
+                return 0;
+            }
+            case kOpGpuDispatchPtx: {  // (ptx_buf, ptx_len, args_buf, arg_count, grid_packed, block_packed) -> total_threads
+                if (!in_bounds(c, a[0], a[1], false)) return fail(c, "cap.buffer_bounds");
+                if (a[3] > kGpuMaxArgs) return fail(c, "cap.gpu_args");
+                if (!in_bounds(c, a[2], a[3] << 4, false)) return fail(c, "cap.buffer_bounds");
+                auto& R = res();
+                const std::string_view ptx(reinterpret_cast<const char*>(ptr(a[0])), size_t(a[1]));
+                const auto dr = gpu_dispatch_certified_ptx(ptx, ptr(a[2]), a[3], a[4], a[5], R.gpu_bufs);
+                if (!dr.ok) return fail(c, dr.err ? dr.err : "cap.gpu_trap");
+                ++c.telemetry.gpu_dispatches;
+                c.telemetry.gpu_threads += dr.threads;
+                return dr.threads;
+            }
             default: return fail(c, "cap.permission_denied");
         }
     } catch (...) {
@@ -2236,7 +2307,7 @@ inline bool trace_counted(uint32_t op, size_t k) noexcept {
     switch (op) {
         case kOpStdioRead: return k == 0;
         case kOpArgsCopy: case kOpFsFdRead: case kOpFsFdReadAt: case kOpNetRecv: case kOpNetRecvAt: case kOpNetUdpRecvFrom: return k == 1;
-        case kOpFsRead: case kOpEnvGet: case kOpFsReaddir: case kOpNetResolve: case kOpProcIo: case kOpMmapRead: return k == 2;
+        case kOpFsRead: case kOpEnvGet: case kOpFsReaddir: case kOpNetResolve: case kOpProcIo: case kOpMmapRead: case kOpGpuDownload: return k == 2;
         default: return false;
     }
 }

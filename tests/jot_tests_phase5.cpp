@@ -1,12 +1,15 @@
 // tests/jot_tests_phase5.cpp -- Phase 5.x modular adversarial suites (compiled in parallel with jot_adversarial_tests.cpp)
 #include "jot_test_api.hpp"
 #include "jot_aot_emit.hpp"
+#include "jot_autodiff.hpp"
 #include "jot_cuda_runtime.hpp"
 #include "jot_hybrid_verify.hpp"
 #include "jot_ir.hpp"
 #include "jot_kernel_emit.hpp"
+#include "jot_ptx_compiler.hpp"
 #include "jot_ptx_tcb.hpp"
 #include "jot_runtime_win64.hpp"
+#include "jot_spirv_emit.hpp"
 #include "jot_tcb.hpp"
 #include "jot_x64_encoder.hpp"
 
@@ -1317,6 +1320,319 @@ void test_phase_6_6_v013() {
                 size_t(elf->bytes.size()), qemu_ran ? "LIVE BOOT PASS" : "build-only (no qemu)");
 }
 
+// =====================================================================================
+// Suite 72 (v0.1.4): Zero-Trust GPU Rendering & AI (CPU-Verified Edition: PTX Tensor Core,
+//                    SPIR-V 1.3 Compute TCB, @cap.grant(gpu) Bridge & Reverse-Mode Autodiff)
+// =====================================================================================
+void test_phase_6_7_v014() {
+    const fs::path root = fs::current_path();
+    int passed = 0;
+
+    // 1. Pure-.jots -> PTX sm_89 Tensor Core BF16 MMA (16x8x16) verified by JOT-PTX-CERT/1 + emulate_ptx_grid
+    {
+        const UnitIR ir = load_with_imports(root / "kernels/gpu_tensorcore_gemm_bf16.jots");
+        auto built = compile_ptx_unit(ir);
+        check(built.has_value(), "compile_ptx_unit(gpu_tensorcore_gemm_bf16): " + (built ? std::string{} : built.error()));
+        check(built->cert.verified && ptx_certificate_binds(built->cert, built->ptx), "Tensor Core PTX JOT-PTX-CERT/1 bound");
+        check(built->ptx.find("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32") != std::string::npos,
+              "emitted PTX contains mma.sync.aligned.m16n8k16 BF16 instruction");
+        ++passed;
+
+        auto f32_to_bf16_u16 = [](float v) -> uint16_t { return uint16_t(std::bit_cast<uint32_t>(v) >> 16); };
+        auto bf16_round = [&](float v) -> float { return std::bit_cast<float>(uint32_t(f32_to_bf16_u16(v)) << 16); };
+
+        float A[16][16]{}, B[16][8]{};
+        std::vector<uint32_t> A_packed(128, 0), B_packed(64, 0);
+        std::vector<float> C(128, 0.0f), D(128, 0.0f);
+        for (int r = 0; r < 16; ++r) {
+            for (int k = 0; k < 16; ++k) A[r][k] = bf16_round(0.25f * float((r + 1) - (k % 5)));
+            for (int k = 0; k < 16; k += 2) {
+                A_packed[size_t(r * 8 + k / 2)] = uint32_t(f32_to_bf16_u16(A[r][k])) | (uint32_t(f32_to_bf16_u16(A[r][k + 1])) << 16);
+            }
+        }
+        for (int k = 0; k < 16; ++k) {
+            for (int c = 0; c < 8; ++c) B[k][c] = bf16_round(0.5f * float((c + 1) - (k % 3)));
+        }
+        for (int c = 0; c < 8; ++c) {
+            for (int k = 0; k < 16; k += 2) {
+                B_packed[size_t(c * 8 + k / 2)] = uint32_t(f32_to_bf16_u16(B[k][c])) | (uint32_t(f32_to_bf16_u16(B[k + 1][c])) << 16);
+            }
+        }
+        for (int i = 0; i < 128; ++i) C[size_t(i)] = float(i % 7) * 0.125f;
+
+        PtxLaunchDims launch{{1, 1, 1}, {32, 1, 1}};
+        const std::array<PtxEmuArg, 4> args = {
+            PtxEmuArg::region(std::span<const uint32_t>(A_packed)),
+            PtxEmuArg::region(std::span<const uint32_t>(B_packed)),
+            PtxEmuArg::region(std::span<const float>(C)),
+            PtxEmuArg::region(std::span<float>(D)),
+        };
+        const PtxEmuResult emu = emulate_ptx_grid(built->cert, built->ptx, launch, args);
+        check(emu.ok, "emulate_ptx_grid(gpu_tensorcore_gemm_bf16): " + emu.message);
+        float max_err = 0.0f;
+        for (int r = 0; r < 16; ++r) {
+            for (int c = 0; c < 8; ++c) {
+                float ref = C[size_t(r * 8 + c)];
+                for (int k = 0; k < 16; ++k) ref += A[r][k] * B[k][c];
+                max_err = std::max(max_err, std::fabs(D[size_t(r * 8 + c)] - ref));
+            }
+        }
+        check(max_err < 1e-4f, std::format("Tensor Core BF16 GEMM max_err={} >= 1e-4", max_err));
+        ++passed;
+    }
+
+    // 2. Dual-Backend GPU Pathtracer (PTX sm_89 JOT-PTX-CERT/1 + Vulkan SPIR-V 1.3 JOT-SPIRV-CERT/1)
+    {
+        const UnitIR ir = load_with_imports(root / "kernels/gpu_pathtracer_4k.jots");
+        auto ptx_b = compile_ptx_unit(ir);
+        check(ptx_b.has_value() && ptx_b->cert.verified,
+              "compile_ptx_unit(gpu_pathtracer_4k): " + (ptx_b ? std::string{} : ptx_b.error()));
+        auto spv_b = spirv::compile_spirv_unit(ir);
+        check(spv_b.has_value() && spv_b->cert.verified,
+              "compile_spirv_unit(gpu_pathtracer_4k): " + (spv_b ? std::string{} : spv_b.error()));
+        check(spv_b->words.size() > 32 && spv_b->words[0] == spirv::kSpirvMagic && spv_b->words[1] == spirv::kSpirvVersion13,
+              "valid SPIR-V 1.3 binary header");
+        ++passed;
+
+        // Scene: 32x32 frame, sphere at (0, 0, -2.5) radius 0.9, light dir normalized (0.57735, 0.57735, 0.57735)
+        std::vector<float> scene(16, 0.0f);
+        scene[0] = 32.0f; scene[1] = 32.0f;
+        scene[2] = 0.0f;  scene[3] = 0.0f;  scene[4] = -2.5f; scene[5] = 0.9f;
+        scene[6] = 0.57735026f; scene[7] = 0.57735026f; scene[8] = 0.57735026f;
+
+        std::vector<uint32_t> frame_ptx(4096, 0), frame_spv(4096, 0);
+        const std::array<PtxEmuArg, 2> pargs = {
+            PtxEmuArg::region(std::span<const float>(scene)),
+            PtxEmuArg::region(std::span<uint32_t>(frame_ptx)),
+        };
+        const PtxEmuResult pemu = emulate_ptx_grid(ptx_b->cert, ptx_b->ptx, PtxLaunchDims{{4, 4, 1}, {8, 8, 1}}, pargs);
+        check(pemu.ok, "emulate_ptx_grid(gpu_pathtracer_4k): " + pemu.message);
+
+        std::vector<uint32_t> scene_u32(16, 0);
+        for (size_t i = 0; i < 16; ++i) scene_u32[i] = std::bit_cast<uint32_t>(scene[i]);
+        std::vector<std::vector<uint32_t>> sbufs = {scene_u32, frame_spv};
+        const auto semu = spirv::emulate_spirv_compute(spv_b->words, {4, 4, 1}, sbufs);
+        check(semu.ok && semu.invocations == 1024, "emulate_spirv_compute(gpu_pathtracer_4k): " + semu.error);
+        frame_spv = sbufs[1];
+
+        int max_ch_diff = 0;
+        std::set<uint32_t> unique_pixels;
+        for (size_t i = 0; i < 1024; ++i) {
+            const uint32_t a = frame_ptx[i], b = frame_spv[i];
+            unique_pixels.insert(a);
+            for (int sh = 0; sh < 32; sh += 8) {
+                const int da = int((a >> sh) & 0xFFu), db = int((b >> sh) & 0xFFu);
+                max_ch_diff = std::max(max_ch_diff, std::abs(da - db));
+            }
+        }
+        check(max_ch_diff <= 1 && unique_pixels.size() > 20,
+              std::format("PTX vs SPIR-V pathtracer parity failed (max_ch_diff={}, unique={})", max_ch_diff, unique_pixels.size()));
+        ++passed;
+
+        // Adversarial SPIR-V TCB sabotage rejection
+        spirv::SpirvPolicy spol;
+        spol.unit = "gpu_pathtracer_4k";
+        auto bad_magic = spv_b->words;
+        bad_magic[0] = 0xDEADBEEFu;
+        check(!spirv::verify_spirv_kernel(bad_magic, spol).verified, "JOT-SPIRV-CERT/1 rejects bad magic");
+        auto bad_op = spv_b->words;
+        bad_op.insert(bad_op.end() - 2, (1u << 16) | 999u);  // illegal opcode 999
+        check(!spirv::verify_spirv_kernel(bad_op, spol).verified, "JOT-SPIRV-CERT/1 rejects illegal opcode");
+        ++passed;
+    }
+
+    // 3. Zero-Trust Host-to-GPU Capability Bridge (@cap.grant(gpu), ops 84..89)
+    {
+        // Compile a certified 16-lane PTX sm_89 vector-affine kernel: Out[i] = In[i] * 2.5 + 1.0
+        const std::string vec_src =
+            "@unit gpu_scale16\n"
+            "@cap.grant(none)\n"
+            "@axiom spec(In:region<f32,16>, Out:region_mut<f32,16>) -> void {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n"
+            "  axiom.grounding(dim: In -> Out, oracle: spec(In,Out) == Out)\n"
+            "  req region.disjoint(In, Out)\n"
+            "  req proof.align(In, 4)\n"
+            "  req proof.align(Out, 4)\n"
+            "  req proof.barrier_uniform()\n"
+            "  req proof.zero_alloc()\n"
+            "  ensures writes(Out)\n"
+            "}\n"
+            "@topology topo(In, Out) {\n"
+            "  gpu.block(16, 1, 1)\n"
+            "  gpu.grid(1, 1, 1)\n"
+            "  tier.residency(In, gpu_global)\n"
+            "  tier.residency(Out, gpu_global)\n"
+            "}\n"
+            "@wave pipe<W=16>(In, Out) verifies_algebraic(spec) {\n"
+            "  %i:u64 = gpu.tid_x()\n"
+            "  %x:f32 = load.scalar<f32>(In, %i)\n"
+            "  %a:f32 = const.f32(2.5)\n"
+            "  %b:f32 = const.f32(1.0)\n"
+            "  %y:f32 = ffma(%x, %a, %b)\n"
+            "  store.scalar(Out, %i, %y)\n"
+            "  wave.return_void\n"
+            "}\n"
+            "@silicon[nvidia.ptx_sm89] lowers(pipe<W=16>) verifies_hybrid(spec) {\n"
+            "  gpu.max_regs(64)\n"
+            "  proof.hazard_free(no_trap, no_syscall, no_indirect_branch, barrier_uniform, shared_bounds)\n"
+            "}\n";
+        auto vir = parse_jots(vec_src);
+        check(vir.has_value(), "parse gpu_scale16");
+        auto vptx = compile_ptx_unit(*vir);
+        check(vptx.has_value() && vptx->cert.verified, "compile_ptx_unit(gpu_scale16): " + (vptx ? std::string{} : vptx.error()));
+
+        std::string bad_ptx = vptx->ptx;
+        const size_t ret_pos = bad_ptx.rfind("\tret;");
+        check(ret_pos != std::string::npos, "ret; present in gpu_scale16 PTX");
+        bad_ptx.insert(ret_pos, "\ttrap;\n");
+
+        const UnitIR app_ir = load_with_imports(root / "examples/app_gpu_ai_bridge.jots");
+        const auto irv = verify_ir(app_ir);
+        check(irv.ok, "verify_ir(examples/app_gpu_ai_bridge.jots)");
+        auto comp = compile_unit(app_ir);
+        check(comp.has_value(), "compile_unit(app_gpu_ai_bridge): " + (comp ? std::string{} : comp.error()));
+        const auto cert = certify_unit(app_ir, comp->code);
+        check(cert.verified && cert.granted_caps == kCapGpu && cert.used_caps == kCapGpu,
+              "app_gpu_ai_bridge JOT-CERT/6 + least-privilege kCapGpu");
+        const auto hv = verify_hybrid(app_ir, comp->code, cert);
+        check(hv.verified, "app_gpu_ai_bridge JOT-HYBRID/8 3-tier verification");
+        ++passed;
+
+        auto unit = ExecutableUnit::load(comp->code, cert, abi::KernelAbi::WaveGeneric, 64);
+        check(unit.has_value(), "ExecutableUnit::load(app_gpu_ai_bridge)");
+        std::vector<uint8_t> ptx_buf(4096, 0), bad_buf(4096, 0);
+        check(vptx->ptx.size() <= 4096 && bad_ptx.size() <= 4096, "PTX fits in 4096B buffer");
+        std::memcpy(ptx_buf.data(), vptx->ptx.data(), vptx->ptx.size());
+        std::memcpy(bad_buf.data(), bad_ptx.data(), bad_ptx.size());
+
+        std::array<float, 16> in_f{}, out_f{};
+        for (size_t i = 0; i < 16; ++i) in_f[i] = float(i) - 5.5f;
+        std::vector<uint8_t> in_b(64, 0), out_b(64, 0);
+        std::memcpy(in_b.data(), in_f.data(), 64);
+
+        CapPolicy pol;
+        pol.allowed_caps = kCapGpu;
+        SupervisoryWatchdog wd{};
+        const GenericArg gargs[] = {
+            GenericArg::region(ptx_buf.data(), vptx->ptx.size(), 1),
+            GenericArg::u64(vptx->ptx.size()),
+            GenericArg::region(bad_buf.data(), bad_ptx.size(), 1),
+            GenericArg::u64(bad_ptx.size()),
+            GenericArg::region(in_b.data(), 64, 1),
+            GenericArg::region_mut(out_b.data(), 64, 1),
+        };
+        auto sr = ffi_call_wave_supervised(*unit, irv.contract, gargs, pol, wd);
+        check(sr.has_value(), "ffi_call_wave_supervised(app_gpu_ai_bridge): " + (sr ? std::string{} : sr.error()));
+        check(sr->value.gpr_bits == 16 && sr->io.gpu_dispatches == 1 && sr->io.gpu_threads == 16,
+              std::format("app_gpu_ai_bridge ret={} dispatches={} threads={}", sr->value.gpr_bits, sr->io.gpu_dispatches, sr->io.gpu_threads));
+        check(sr->io.last_error == "cap.gpu_cert_denied", "sabotaged trap; PTX rejected with cap.gpu_cert_denied, got: " + sr->io.last_error);
+        std::memcpy(out_f.data(), out_b.data(), 64);
+        for (size_t i = 0; i < 16; ++i) {
+            const float expect = in_f[i] * 2.5f + 1.0f;
+            check(std::fabs(out_f[i] - expect) < 1e-5f, std::format("gpu bridge out[{}]={} != {}", i, out_f[i], expect));
+        }
+        ++passed;
+    }
+
+    // 4. Zero-Trust Compile-Time Reverse-Mode Autodiff (@grad -> JOT-CERT/6 + JOT-HYBRID/8 -> Native AVX2)
+    {
+        // Forward kernel: Smooth rational activation + L2 reg:
+        //   y(x) = x / (1.0 + sqrt(1.0 + x*x)) + 0.25 * x * x
+        // Exercises multi-path diamond fan-out of x, fmul, fadd, fsqrt, fdiv, fneg under strict_ieee!
+        const std::string fwd_src =
+            "@module smooth_act_fwd_mod\n"
+            "@unit smooth_act_fwd\n"
+            "@cap.grant(none)\n"
+            "@axiom spec(N:u64, X:region<f32,N>, Y:region_mut<f32,N>) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n"
+            "  axiom.grounding(dim: X -> Y, oracle: spec(0,X,Y) == 0)\n"
+            "  req region.disjoint(X, Y)\n"
+            "  req proof.align(X, 32)\n"
+            "  req proof.align(Y, 32)\n"
+            "  req proof.size(N <= 65536)\n"
+            "  req proof.zero_alloc()\n"
+            "  ensures writes(Y)\n"
+            "}\n"
+            "@topology topo(N, X, Y) {\n"
+            "  tier.residency(X, l2_stream)\n"
+            "  tier.residency(Y, l2_stream)\n"
+            "  layout.synthesize(X, contiguous<align=32>)\n"
+            "  layout.synthesize(Y, contiguous<align=32>)\n"
+            "  core.pin(pcore, efficiency_class > 0)\n"
+            "}\n"
+            "@wave pipe<W=1>(N, X, Y) verifies_algebraic(spec) {\n"
+            "  %ret:u64 = const.u64(0)\n"
+            "  wave.for %i = 0 to N step 1 unroll(1) {\n"
+            "    proof.terminates(steps = N)\n"
+            "    proof.affine_bounds(%i < N)\n"
+            "    %x:f32 = load.scalar<f32>(X, %i)\n"
+            "    %one:f32 = const.f32(1.0)\n"
+            "    %qtr:f32 = const.f32(0.25)\n"
+            "    %x2:f32 = fmul(%x, %x)\n"
+            "    %rad:f32 = fadd(%one, %x2)\n"
+            "    %sq:f32 = fsqrt(%rad)\n"
+            "    %den:f32 = fadd(%one, %sq)\n"
+            "    %q:f32 = fdiv(%x, %den)\n"
+            "    %reg:f32 = fmul(%qtr, %x2)\n"
+            "    %y:f32 = fadd(%q, %reg)\n"
+            "    store.scalar(Y, %i, %y)\n"
+            "  }\n"
+            "  wave.return(%ret)\n"
+            "}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=512)\n"
+            "  code.dsb_align(64)\n"
+            "  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n"
+            "}\n";
+        auto fwd_ir = parse_jots(fwd_src);
+        check(fwd_ir.has_value(), "parse smooth_act_fwd");
+        auto grad_src = autodiff::synthesize_reverse_grad_jots(*fwd_ir);
+        check(grad_src.has_value(), "synthesize_reverse_grad_jots(smooth_act_fwd): " + (grad_src ? std::string{} : grad_src.error()));
+        auto grad_ir = parse_jots(*grad_src);
+        check(grad_ir.has_value(), "parse synthesized smooth_act_fwd_grad: " + (grad_ir ? std::string{} : grad_ir.error().str()));
+        const auto irv = verify_ir(*grad_ir);
+        check(irv.ok, "verify_ir(smooth_act_fwd_grad)");
+        auto comp = compile_unit(*grad_ir);
+        check(comp.has_value(), "compile_unit(smooth_act_fwd_grad): " + (comp ? std::string{} : comp.error()));
+        const auto cert = certify_unit(*grad_ir, comp->code);
+        check(cert.verified && cert.rt.zero_alloc, "smooth_act_fwd_grad JOT-CERT/6 + zero_alloc");
+        const auto hv = verify_hybrid(*grad_ir, comp->code, cert);
+        check(hv.verified, "smooth_act_fwd_grad JOT-HYBRID/8 3-tier verification");
+        ++passed;
+
+        auto unit = ExecutableUnit::load(comp->code, cert, abi::KernelAbi::WaveGeneric, 64);
+        check(unit.has_value(), "ExecutableUnit::load(smooth_act_fwd_grad)");
+        alignas(32) std::array<float, 16> x{}, dy{}, dx{};
+        for (size_t i = 0; i < 16; ++i) {
+            x[i] = -2.0f + 0.25f * float(i);
+            dy[i] = 0.5f + 0.1f * float(i);
+        }
+        const GenericArg aargs[] = {
+            GenericArg::u64(16),
+            GenericArg::region(x.data(), 16, 32),
+            GenericArg::region(dy.data(), 16, 32),
+            GenericArg::region_mut(dx.data(), 16, 32),
+        };
+        auto ar = ffi_call_wave_generic(*unit, irv.contract, aargs);
+        check(ar.has_value() && ar->gpr_bits == 0, "ffi_call_wave_generic(smooth_act_fwd_grad)");
+        float max_gerr = 0.0f;
+        for (size_t i = 0; i < 16; ++i) {
+            const double xi = x[i];
+            const double sq = std::sqrt(1.0 + xi * xi);
+            const double den = 1.0 + sq;
+            const double dact = (1.0 / den) - (xi * xi) / (den * den * sq) + 0.5 * xi;
+            const float expect = float(double(dy[i]) * dact);
+            max_gerr = std::max(max_gerr, std::fabs(dx[i] - expect));
+        }
+        check(max_gerr < 1e-4f, std::format("autodiff smooth_act gradient max_err={} >= 1e-4", max_gerr));
+        ++passed;
+    }
+
+    std::printf("[6.7/v0.1.4] %d passed, 0 failed (PTX Tensor Core BF16 MMA + SPIR-V 1.3 TCB + @cap.grant(gpu) + Verified Reverse Autodiff)\n", passed);
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -1343,6 +1659,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(71, "v0.1.3 Real Bare-Metal jot OS on QEMU: Hardware Ring-3 iretq/syscall/sysret & PCIe VirtIO-blk/gpu", [] {
         test_phase_6_6_v013();
+    });
+    suite(72, "v0.1.4 Zero-Trust GPU Rendering & AI: PTX Tensor Core, SPIR-V 1.3 TCB, @cap.grant(gpu) & Reverse Autodiff", [] {
+        test_phase_6_7_v014();
     });
 }
 

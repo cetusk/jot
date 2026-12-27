@@ -323,6 +323,7 @@ public:
         if (R.sm.empty()) R.sm = "sm_75";
         if (R.sm != "sm_75" && R.sm != "sm_80" && R.sm != "sm_86" && R.sm != "sm_89") fail(std::format("unsupported target '{}' (sm_75 / sm_80 / sm_86 / sm_89)", R.sm));
         R.ptx_version = R.sm == "sm_89" ? "7.8" : R.sm == "sm_86" ? "7.1" : "7.0";
+        sm_ = R.sm;
         R.gpu_native = native_;
         if (native_) {
             parse_topology(R);
@@ -344,6 +345,7 @@ private:
     const UnitIR& ir_;
     const PtxBuildOptions& opt_;
     std::string unit_;
+    std::string sm_;
     bool native_ = false;
     bool fast_exp_ = false;  // fp.mode(bounded_reassoc): fexp.fast -> ex2.approx.f32
     bool cross_ = false;
@@ -1046,6 +1048,58 @@ private:
                 ins("bar.sync", {T("0")}, false);
                 return;
             }
+            if (op_name == "gpu.cp_async_commit" || op_name == "gpu.cp_async_wait_all") {
+                if (!a.empty()) fail(std::format("{}() takes no arguments", op_name));
+                if (cross_) fail(std::format("{} in a cross-ISA lowering", op_name));
+                if (sm_ == "sm_75") fail(std::format("{} requires sm_80 or newer", op_name));
+                if (op_name == "gpu.cp_async_commit") ins("cp.async.commit_group", {}, false);
+                else ins("cp.async.wait_group", {T("0")}, false);
+                return;
+            }
+            if (op_name == "gpu.mma_m16n8k16_bf16" || op_name == "gpu.mma_m16n8k16_f16") {
+                if (a.size() != 12) fail(std::format("{}(Out, base_idx, a0..a3, b0..b1, c0..c3) takes 12 arguments", op_name));
+                if (cross_) fail(std::format("{} in a cross-ISA lowering", op_name));
+                if (sm_ == "sm_75") fail(std::format("{} requires sm_80 or newer", op_name));
+                const uint64_t threads = uint64_t(block_[0]) * block_[1] * block_[2];
+                if (threads % 32 != 0) fail(std::format("{} needs whole warps (gpu.block threads {} is not a multiple of 32)", op_name, threads));
+                const int a0 = reg(get(a[2], VT::U32)), a1 = reg(get(a[3], VT::U32));
+                const int a2 = reg(get(a[4], VT::U32)), a3 = reg(get(a[5], VT::U32));
+                const int b0 = reg(get(a[6], VT::U32)), b1 = reg(get(a[7], VT::U32));
+                const int c0 = reg(get(a[8], VT::F32)), c1 = reg(get(a[9], VT::F32));
+                const int c2 = reg(get(a[10], VT::F32)), c3 = reg(get(a[11], VT::F32));
+                const int d0 = newv(RC::F), d1 = newv(RC::F), d2 = newv(RC::F), d3 = newv(RC::F);
+                const char* mma_opc = op_name == "gpu.mma_m16n8k16_bf16"
+                                          ? "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"
+                                          : "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32";
+                ins(mma_opc, {V(d0), V(d1), V(d2), V(d3), V(a0), V(a1), V(a2), V(a3), V(b0), V(b1), V(c0), V(c1), V(c2), V(c3)}, false);
+                const int ds[4] = {d0, d1, d2, d3};
+                if (tiles_.contains(a[0])) {
+                    const Tile& t = tiles_.at(a[0]);
+                    if (t.ty != VT::F32) fail(std::format("{} output shared tile {} must be f32", op_name, a[0]));
+                    const Value iv = get(a[1], VT::U64);
+                    if (!iv.r.known || iv.r.hi + 3 >= t.count) {
+                        fail(std::format("gpu.shared_bounds: {}({}, {}): base_idx + 3 is not provably < {}", op_name, a[0], a[1], t.count));
+                    }
+                    POp base = shared_addr(a[0], a[1], VT::F32, op_name);
+                    for (int k = 0; k < 4; ++k) {
+                        POp dst = base;
+                        dst.off += int64_t(k) * 4;
+                        ins("st.shared.f32", {dst, V(ds[k])}, false);
+                    }
+                } else {
+                    VT elem;
+                    POp base = global_addr(a[0], a[1], elem);
+                    if (params_[a[0]].kind != PtxParamInfo::Kind::RegionMut || elem != VT::F32) {
+                        fail(std::format("{} output region {} must be region_mut<f32>", op_name, a[0]));
+                    }
+                    for (int k = 0; k < 4; ++k) {
+                        POp dst = base;
+                        dst.off += int64_t(k) * 4;
+                        ins("st.global.f32", {dst, V(ds[k])}, false);
+                    }
+                }
+                return;
+            }
             if (op_name == "store.scalar" || (cross_ && (op_name == "store.vec<8>" || op_name == "store.vec_nt<8>"))) {
                 if (a.size() < 3) fail(std::format("{}(R, idx, val)", op_name));
                 if (op_name != "store.scalar" && a.size() > 4) fail(std::format("malformed '{}'", head));
@@ -1302,10 +1356,12 @@ private:
             static constexpr CastRule kC[] = {
                 {"cast.trunc<i32>", VT::U64, VT::I32, "cvt.u32.u64"},  {"cast.trunc<u32>", VT::U64, VT::U32, "cvt.u32.u64"},
                 {"cast.zext<u64>", VT::U32, VT::U64, "cvt.u64.u32"},   {"cast.sext<i64>", VT::I32, VT::I64, "cvt.s64.s32"},
-                {"cast.i32_to_f32", VT::I32, VT::F32, "cvt.rn.f32.s32"}, {"cast.i32_to_f64", VT::I32, VT::F64, "cvt.rn.f64.s32"},
+                {"cast.i32_to_f32", VT::I32, VT::F32, "cvt.rn.f32.s32"}, {"cast.u32_to_f32", VT::U32, VT::F32, "cvt.rn.f32.u32"},
+                {"cast.u64_to_f32", VT::U64, VT::F32, "cvt.rn.f32.u64"}, {"cast.i32_to_f64", VT::I32, VT::F64, "cvt.rn.f64.s32"},
                 {"cast.i64_to_f64", VT::I64, VT::F64, "cvt.rn.f64.s64"}, {"cast.f32_to_f64", VT::F32, VT::F64, "cvt.f64.f32"},
                 {"cast.f64_to_f32", VT::F64, VT::F32, "cvt.rn.f32.f64"}, {"cast.f32_to_i32_trunc", VT::F32, VT::I32, "cvt.rzi.s32.f32"},
-                {"cast.f64_to_i64_trunc", VT::F64, VT::I64, "cvt.rzi.s64.f64"}};
+                {"cast.f32_to_u32_trunc", VT::F32, VT::U32, "cvt.rzi.u32.f32"}, {"cast.f64_to_i64_trunc", VT::F64, VT::I64, "cvt.rzi.s64.f64"},
+                {"cast.bitcast_f32_to_u32", VT::F32, VT::U32, "mov.b32"}, {"cast.bitcast_u32_to_f32", VT::U32, VT::F32, "mov.b32"}};
             for (const CastRule& r : kC) {
                 if (r.name != op_name) continue;
                 want(r.to);
@@ -1684,7 +1740,15 @@ private:
             std::string line = "\t";
             if (p.guard >= 0) line += std::format("@{}{} ", p.guard_neg ? "!" : "", reg_name(p.guard));
             line += p.opc;
-            for (size_t k = 0; k < p.ops.size(); ++k) line += (k ? ", " : " ") + opnd(p.ops[k]);
+            if (p.opc.starts_with("mma.sync.") && p.ops.size() == 14) {
+                line += std::format(" {{{}, {}, {}, {}}}, {{{}, {}, {}, {}}}, {{{}, {}}}, {{{}, {}, {}, {}}}",
+                                    opnd(p.ops[0]), opnd(p.ops[1]), opnd(p.ops[2]), opnd(p.ops[3]),
+                                    opnd(p.ops[4]), opnd(p.ops[5]), opnd(p.ops[6]), opnd(p.ops[7]),
+                                    opnd(p.ops[8]), opnd(p.ops[9]),
+                                    opnd(p.ops[10]), opnd(p.ops[11]), opnd(p.ops[12]), opnd(p.ops[13]));
+            } else {
+                for (size_t k = 0; k < p.ops.size(); ++k) line += (k ? ", " : " ") + opnd(p.ops[k]);
+            }
             prov_.push_back({ln, line.substr(1), p.src});
             line += ";\n";
             out += line;

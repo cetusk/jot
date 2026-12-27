@@ -1,0 +1,85 @@
+@module app_gpu_ai_bridge_mod
+@unit app_gpu_ai_bridge
+@cap.grant(gpu)
+@axiom spec(Ptx:region<u8,ptx_len>, ptx_len:u64, BadPtx:region<u8,bad_len>, bad_len:u64, InBytes:region<u8,64>, OutBytes:region_mut<u8,64>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: InBytes -> OutBytes, oracle: spec(Ptx, 0, BadPtx, 0, InBytes, OutBytes) == 0)
+  req region.disjoint_all(Ptx, BadPtx, InBytes, OutBytes)
+  req proof.align(Ptx, 1)
+  req proof.align(BadPtx, 1)
+  req proof.align(InBytes, 1)
+  req proof.align(OutBytes, 1)
+  req proof.size(ptx_len <= 4096)
+  req proof.size(bad_len <= 4096)
+  ensures writes(OutBytes)
+}
+@topology topo(Ptx, ptx_len, BadPtx, bad_len, InBytes, OutBytes) {
+  tier.residency(Ptx, l2_stream)
+  tier.residency(BadPtx, l2_stream)
+  tier.residency(InBytes, l1_cache)
+  tier.residency(OutBytes, l1_cache)
+  layout.synthesize(Ptx, contiguous<align=1>)
+  layout.synthesize(BadPtx, contiguous<align=1>)
+  layout.synthesize(InBytes, contiguous<align=1>)
+  layout.synthesize(OutBytes, contiguous<align=1>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(Ptx, ptx_len, BadPtx, bad_len, InBytes, OutBytes) verifies_algebraic(spec) {
+  %Info:local_mut<u64, 4> = local.buf<u64, 4>()
+  %Args:local_mut<u64, 4> = local.buf<u64, 4>()
+  %c0:u64 = const.u64(0)
+  %c1:u64 = const.u64(1)
+  %c2:u64 = const.u64(2)
+  %c3:u64 = const.u64(3)
+  %c16:u64 = const.u64(16)
+  %c64:u64 = const.u64(64)
+  %fail:u64 = const.u64(18446744073709551615)
+  %has_ptx:bool = cmp.gt(ptx_len, %c0)
+  wave.if (%has_ptx) -> (%res:u64) {
+    %i_rc:u64 = cap.gpu_info(%Info)
+    %h_in:u64 = cap.gpu_alloc(%c64)
+    %h_out:u64 = cap.gpu_alloc(%c64)
+    %up:u64 = cap.gpu_upload(%h_in, %c0, InBytes, %c64)
+    store.scalar(%Args, %c0, %c1)
+    store.scalar(%Args, %c1, %h_in)
+    store.scalar(%Args, %c2, %c2)
+    store.scalar(%Args, %c3, %h_out)
+    %threads:u64 = cap.gpu_dispatch_ptx(Ptx, ptx_len, %Args, %c2, %c1, %c16)
+    %dn:u64 = cap.gpu_download(%h_out, %c0, OutBytes, %c64)
+    %bad_rc:u64 = cap.gpu_dispatch_ptx(BadPtx, bad_len, %Args, %c2, %c1, %c16)
+    %err_word:u64 = cap.last_error()
+    %f1:u64 = cap.gpu_free(%h_in)
+    %f2:u64 = cap.gpu_free(%h_out)
+    wave.for %k = 0 to 1 step 1 unroll(1) iter(%acc = %c0) -> (%chk) {
+      proof.terminates(steps = 1)
+      proof.affine_bounds(%k < 1)
+      %info0:u64 = load.scalar<u64>(%Info, %k)
+      %acc1:u64 = iadd(%acc, %info0)
+      wave.yield(%acc1)
+    }
+    %bad_denied:bool = cmp.eq(%bad_rc, %fail)
+    %err_kind:u64 = bit.shr(%err_word, 32)
+    %is_perm:bool = cmp.eq(%err_kind, %c1)
+    %s1:u64 = select.scalar(%is_perm, %threads, %c0)
+    %s2:u64 = select.scalar(%bad_denied, %s1, %c0)
+    %k0:u64 = iadd(%i_rc, %up)
+    %k1:u64 = iadd(%k0, %dn)
+    %k2:u64 = iadd(%k1, %f1)
+    %k3:u64 = iadd(%k2, %f2)
+    %k4:u64 = iadd(%k3, %chk)
+    %keep:u64 = bit.and(%k4, 0)
+    %final_v:u64 = iadd(%s2, %keep)
+    wave.yield(%final_v)
+  }
+  wave.else {
+    wave.yield(%c0)
+  }
+  wave.return(%res)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

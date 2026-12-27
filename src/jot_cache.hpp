@@ -143,6 +143,8 @@ inline Digest verifier_build_digest() {
     h.update("v012 cap-ops(72..82) hosted(win,mmap,atomic)");
     // v0.1.3: bare-metal Ring-3 hardware iretq/syscall/sysret (op 83) + PCIe/VBE HAL port allowlist.
     h.update("v013 hal(ring3_exec=83,pcie=0xcf8..0xcff,vbe=0x1ce..0x1cf)");
+    // v0.1.4: zero-trust host-to-GPU capability bridge (ops 84..89), SPIR-V 1.3 compute backend, PTX mma.sync lowering, reverse-mode autodiff.
+    h.update("v014 gpu(84..89) spirv13 mma.sync autodiff");
     return h.finish();
 }
 

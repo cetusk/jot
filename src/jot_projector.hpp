@@ -2178,6 +2178,9 @@ inline std::expected<ProjectionReport, std::string> project_unit(const UnitIR& i
                      "dimensions bounded <= 4096x4096 (<= 16M pixels), generation-tagged handles, buffer bounds re-checked on every call");
         req(kCapMmap, "mmap: zero-copy read-only OS file mapping (CreateFileMapping/MapViewOfFile or mmap PROT_READ) for multi-GB models/assets; "
                       "strictly sandbox-confined via SandboxFs (no '..', symlinks, or device names), read-only, bounds-checked slices");
+        req(kCapGpu, "gpu: zero-trust host-to-GPU capability bridge (cap.gpu_info/alloc/upload/download/free/dispatch_ptx); every dispatched PTX "
+                     "kernel is independently certified by JOT-PTX-CERT/1 before execution, handles are generation-tagged, writable buffers are "
+                     "strictly non-aliasing; refused with an ExePolicy");
         if (m.granted & kFreestandingCapsMask) {  // Phase 4.9B
             m.sandbox.push_back("freestanding: jot build --format elf-kernel only; __jot_cap_gate reaches the image's own Ring-0 __jot_hal_dispatch "
                                 "(grant bit, buffer bounds, port / MMIO allowlist re-checked on every call); pe-exe, elf-exe and jot run refuse the unit");

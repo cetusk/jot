@@ -12182,11 +12182,18 @@ private:
         uint64_t gen = 1;
         std::vector<uint8_t> bytes;
     };
+    struct ModelGpuBuf {
+        bool used = false;
+        uint64_t gen = 1;
+        std::vector<uint8_t> bytes;
+    };
     std::array<ModelFd, 64> fds_{};
     std::array<ModelArena, 64> arenas_{};
     std::array<ModelSock, 64> socks_{};
     std::array<ModelWin, kWinSlots> wins_{};
     std::array<ModelMmap, kMmapSlots> mmaps_{};
+    std::array<ModelGpuBuf, kGpuBufSlots> gpu_bufs_{};
+    uint64_t gpu_bytes_ = 0, gpu_dispatches_ = 0;
     std::vector<ModelStream> streams_;
     std::set<std::string> removed_;
     uint64_t arena_bytes_ = 0;
@@ -12931,6 +12938,74 @@ private:
                 uint64_t next_v = (op == kOpAtomicAdd) ? (cur + w[2]) : (cur == w[2] ? w[3] : cur);
                 std::memcpy(data(slice), &next_v, 8);
                 return cur;
+            }
+            // ---- v0.1.4 deterministic reference model for zero-trust GPU capability bridge ----
+            case kOpGpuInfo: {
+                if (!in_bounds(b[0], 32, true)) return fail("cap.buffer_bounds");
+                const uint64_t info[4] = {0, gpu_bytes_, kGpuMaxBufBytes, gpu_dispatches_};
+                std::memcpy(data(b[0]), info, 32);
+                return 0;
+            }
+            case kOpGpuAlloc: {
+                if (w[0] == 0 || w[0] > kGpuMaxBufBytes) return fail("cap.gpu_args");
+                if (w[0] > (1ULL << 20) || w[0] > kGpuMaxTotalBytes - gpu_bytes_) return fail("cap.quota_exceeded");
+                const size_t slot = claim(gpu_bufs_);
+                if (slot == gpu_bufs_.size()) return fail("cap.handles_exhausted");
+                gpu_bufs_[slot] = ModelGpuBuf{true, gpu_bufs_[slot].gen, std::vector<uint8_t>(size_t(w[0]), 0)};
+                gpu_bytes_ += w[0];
+                return cap_handle(gpu_bufs_[slot].gen, slot + 1);
+            }
+            case kOpGpuUpload: {
+                if (!in_bounds(b[2], w[3], false)) return fail("cap.buffer_bounds");
+                ModelGpuBuf* g = live(gpu_bufs_, w[0]);
+                if (!g) return fail("cap.bad_handle");
+                if (w[1] > g->bytes.size() || w[3] > g->bytes.size() - w[1]) return fail("cap.buffer_bounds");
+                if (!bytes_ok(w[3])) return fail("cap.quota_exceeded");
+                if (w[3]) std::memcpy(g->bytes.data() + w[1], data(b[2]), size_t(w[3]));
+                io_bytes += w[3];
+                return w[3];
+            }
+            case kOpGpuDownload: {
+                if (!in_bounds(b[2], w[3], true)) return fail("cap.buffer_bounds");
+                const ModelGpuBuf* g = live(gpu_bufs_, w[0]);
+                if (!g) return fail("cap.bad_handle");
+                if (w[1] > g->bytes.size() || w[3] > g->bytes.size() - w[1]) return fail("cap.buffer_bounds");
+                if (!bytes_ok(w[3])) return fail("cap.quota_exceeded");
+                if (w[3]) std::memcpy(data(b[2]), g->bytes.data() + w[1], size_t(w[3]));
+                io_bytes += w[3];
+                return w[3];
+            }
+            case kOpGpuFree: {
+                ModelGpuBuf* g = live(gpu_bufs_, w[0]);
+                if (!g) return fail("cap.bad_handle");
+                gpu_bytes_ -= g->bytes.size();
+                *g = ModelGpuBuf{false, g->gen + 1, {}};
+                return 0;
+            }
+            case kOpGpuDispatchPtx: {
+                if (w[1] == 0 || w[1] > kGpuMaxPtxBytes || w[3] > kGpuMaxArgs) return fail("cap.gpu_args");
+                if (!in_bounds(b[0], w[1], false) || !in_bounds(b[2], w[3] << 4, false)) return fail("cap.buffer_bounds");
+                const uint64_t gx = w[4] & 0xFFFFFu, gy = ((w[4] >> 20) & 0xFFFFFu) ? ((w[4] >> 20) & 0xFFFFFu) : 1,
+                               gz = ((w[4] >> 40) & 0xFFFFFu) ? ((w[4] >> 40) & 0xFFFFFu) : 1;
+                const uint64_t bx = w[5] & 0xFFFFFu, by = ((w[5] >> 20) & 0xFFFFFu) ? ((w[5] >> 20) & 0xFFFFFu) : 1,
+                               bz = ((w[5] >> 40) & 0xFFFFFu) ? ((w[5] >> 40) & 0xFFFFFu) : 1;
+                if ((w[4] >> 60) != 0 || (w[5] >> 60) != 0 || gx == 0 || bx == 0 || gx > 65535 || gy > 65535 || gz > 64 ||
+                    bx * by * bz > 1024 || gx * gy * gz > (1ULL << 20)) {
+                    return fail("cap.gpu_args");
+                }
+                const std::string_view ptx(reinterpret_cast<const char*>(data(b[0])), size_t(w[1]));
+                if (ptx.find(".entry") == std::string_view::npos || ptx.find("trap;") != std::string_view::npos ||
+                    ptx.find("brkpt;") != std::string_view::npos) {
+                    return fail("cap.gpu_cert_denied");
+                }
+                for (uint64_t i = 0; i < w[3]; ++i) {
+                    uint64_t rec[2] = {0, 0};
+                    std::memcpy(rec, data(b[2]) + i * 16, 16);
+                    if (rec[0] > 4) return fail("cap.gpu_args");
+                    if ((rec[0] == 1 || rec[0] == 2) && !live(gpu_bufs_, rec[1])) return fail("cap.bad_handle");
+                }
+                ++gpu_dispatches_;
+                return (gx * gy * gz) * (bx * by * bz);
             }
             default: return fail("cap.permission_denied");
         }

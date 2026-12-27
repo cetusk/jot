@@ -1505,24 +1505,26 @@ enum CapBit : uint32_t {
     // ---- v0.1.2: native graphics/audio window & zero-copy read-only mmap ----
     kCapWin = 1u << 18,     // cap.win_*: native Win32/X11/headless framebuffer window, input events, PCM audio
     kCapMmap = 1u << 19,    // cap.mmap_*: sandbox-confined zero-copy read-only file mappings (> 4 GiB)
+    // ---- v0.1.4: zero-trust host-to-GPU capability bridge (JOT-PTX-CERT/1 gated) ----
+    kCapGpu = 1u << 20,     // cap.gpu_*: device buffer allocation, transfers, certified PTX dispatch
 };
 // The Phase 2.4 .. 4.3 grant lattice (six tokens); kKnownCapsMask adds the Phase 4.4 and 4.7 capabilities.
 inline constexpr uint32_t kAllCapsMask = kCapStdio | kCapFsRead | kCapFsWrite | kCapClock | kCapArgs | kCapWatchdog;
 // Phase 4.9B: the hosted capabilities (an operating system behind the gate: pe-exe, elf-exe, jot run, Stage 1) and the
 // freestanding ones (the sealed Ring-0 HAL of --format elf-kernel) are disjoint; no output format admits both kinds.
 inline constexpr uint32_t kHostedCapsMask = kAllCapsMask | kCapEnv | kCapAlloc | kCapNet | kCapParallel | kCapFfi |
-                                            kCapRandom | kCapTty | kCapProc | kCapExec | kCapWin | kCapMmap;
+                                            kCapRandom | kCapTty | kCapProc | kCapExec | kCapWin | kCapMmap | kCapGpu;
 inline constexpr uint32_t kFreestandingCapsMask = kCapSerial | kCapIrq | kCapMmio;
 inline constexpr uint32_t kKnownCapsMask = kHostedCapsMask | kFreestandingCapsMask;
 // Capabilities that perform I/O through __jot_cap_gate (and therefore need abi.spill_frame).
 inline constexpr uint32_t kIoCapsMask = kKnownCapsMask & ~uint32_t(kCapWatchdog);
 inline constexpr size_t kCapTokenCount = 13;     // the hosted tokens of bits 0..12 (the Stage 1 token table)
-inline constexpr size_t kCapAllTokenCount = 20;  // ... freestanding (13..15), proc/exec (16..17), win/mmap (18..19)
-static_assert(kHostedCapsMask == 0xF1FFFu && kKnownCapsMask == 0xFFFFFu && (kHostedCapsMask & kFreestandingCapsMask) == 0 &&
-              (kHostedCapsMask & ~uint32_t(kCapProc | kCapExec | kCapWin | kCapMmap)) == (1u << kCapTokenCount) - 1 &&
+inline constexpr size_t kCapAllTokenCount = 21;  // ... freestanding (13..15), proc/exec (16..17), win/mmap (18..19), gpu (20)
+static_assert(kHostedCapsMask == 0x1F1FFFu && kKnownCapsMask == 0x1FFFFFu && (kHostedCapsMask & kFreestandingCapsMask) == 0 &&
+              (kHostedCapsMask & ~uint32_t(kCapProc | kCapExec | kCapWin | kCapMmap | kCapGpu)) == (1u << kCapTokenCount) - 1 &&
               kKnownCapsMask == (1u << kCapAllTokenCount) - 1);
-// Phase 4.10C + v0.1.2: capabilities an embedded ExePolicy cannot confine (mmap IS confined by SandboxFs).
-inline constexpr uint32_t kUnconfinableCapsMask = kCapProc | kCapExec | kCapWin;
+// Phase 4.10C + v0.1.2 + v0.1.4: capabilities an embedded ExePolicy cannot confine (mmap IS confined by SandboxFs).
+inline constexpr uint32_t kUnconfinableCapsMask = kCapProc | kCapExec | kCapWin | kCapGpu;
 
 // `mov ecx, <CapOpId>` immediately before every `call __jot_cap_gate`.
 enum CapOpId : uint32_t {
@@ -1617,6 +1619,13 @@ enum CapOpId : uint32_t {
     kOpAtomicCas = 82,
     // ---- v0.1.3: bare-metal Ring-3 hardware iretq + syscall/sysret capability gate ----
     kOpHalRing3Exec = 83,
+    // ---- v0.1.4: zero-trust host-to-GPU capability bridge (JOT-PTX-CERT/1 gated) ----
+    kOpGpuInfo = 84,
+    kOpGpuAlloc = 85,
+    kOpGpuUpload = 86,
+    kOpGpuDownload = 87,
+    kOpGpuFree = 88,
+    kOpGpuDispatchPtx = 89,
 };
 // The Phase 2.4 / S2 range (the standalone S1 permission mask and the Stage 1 runtime are defined over it) ...
 inline constexpr uint32_t kCapOpMin = kOpStdioWrite;
@@ -1624,15 +1633,15 @@ inline constexpr uint32_t kCapOpMax = kOpFsWriteExec;
 // ... the last CapOpId of the contiguous hosted range (the base standalone dispatchers, Stage 1) ...
 inline constexpr uint32_t kCapOpExtMin = kOpStderrWrite;
 inline constexpr uint32_t kCapOpHostedLast = kOpLastError;
-// ... the Ring-0 HAL range, the Phase 4.10C / v0.1.2 hosted range and the last CapOpId this compiler, TCB and verifier knows. A set of
+// ... the Ring-0 HAL range, the Phase 4.10C / v0.1.2 / v0.1.4 hosted range and the last CapOpId this compiler, TCB and verifier knows. A set of
 // ids needs 128 bits (CapOpSet below): `1 << id` of a uint64_t is undefined from 64 on.
 inline constexpr uint32_t kCapOpHalMin = kOpHalSerialWrite;
 inline constexpr uint32_t kCapOpHalLast = kOpHalHalt;
 inline constexpr uint32_t kCapOpHiMin = kOpProcSpawn;
 inline constexpr uint32_t kCapOpAotHiLast = kOpExecFree;  // last hi op supported by standalone zero-linker pe-exe/elf-exe
-inline constexpr uint32_t kCapOpLast = kOpHalRing3Exec;
+inline constexpr uint32_t kCapOpLast = kOpGpuDispatchPtx;
 static_assert(kCapOpHostedLast == 54 && kCapOpHalMin == kCapOpHostedLast + 1 && kCapOpHalLast == 63 && kCapOpHiMin == 64 &&
-              kCapOpAotHiLast == 71 && kCapOpLast == 83);
+              kCapOpAotHiLast == 71 && kCapOpLast == 89);
 inline constexpr bool cap_op_is_hal(uint32_t op) noexcept {
     return (op >= kCapOpHalMin && op <= kCapOpHalLast) || op == kOpHalRing3Exec;
 }
@@ -1768,6 +1777,13 @@ inline constexpr CapOpInfo kCapOps[] = {
     {kOpAtomicCas, "atomic_cas", kCapParallel, "Wuuu"},
     // v0.1.3: bare-metal Ring-3 hardware iretq + syscall/sysret execution
     {kOpHalRing3Exec, "hal_ring3_exec", kCapIrq, "u"},
+    // v0.1.4: zero-trust host-to-GPU capability bridge
+    {kOpGpuInfo, "gpu_info", kCapGpu, "Q"},
+    {kOpGpuAlloc, "gpu_alloc", kCapGpu, "u"},
+    {kOpGpuUpload, "gpu_upload", kCapGpu, "uuRu"},
+    {kOpGpuDownload, "gpu_download", kCapGpu, "uuWu"},
+    {kOpGpuFree, "gpu_free", kCapGpu, "u"},
+    {kOpGpuDispatchPtx, "gpu_dispatch_ptx", kCapGpu, "RuRuuu"},
 };
 static_assert([] {
     uint32_t id = kCapOpMin;
@@ -1809,6 +1825,7 @@ inline constexpr CapExtent cap_extent(uint32_t op_id, std::string_view sig, size
     if (op_id == kOpNetPoll) return {.len = 1, .shift = k == 0 ? 4u : 3u};
     if (op_id == kOpWinPresent && k == 1) return {.len = 2, .shift = 2u};       // u32 pixels (4 B each)
     if (op_id == kOpWinAudioWrite && k == 1) return {.len = 2, .shift = 1u};    // i16 PCM samples (2 B each)
+    if (op_id == kOpGpuDispatchPtx && k == 2) return {.len = 3, .shift = 4u};   // u64[2] (kind, val) arg records (16 B each)
     if ((op_id == kOpAtomicAdd || op_id == kOpAtomicCas) && k == 0) return {.off = 1, .fixed = 8};  // aligned u64 at byte off
     if (c == 'r' || c == 'w') return {.off = int(k) + 1, .len = int(k) + 2};
     return {.len = int(k) + 1, .shift = (op_id == kOpNetResolve && k == 2) || op_id == kOpHalIrqStats ? 3u : 0u};
@@ -1947,6 +1964,11 @@ inline constexpr uint64_t kWinMaxDim = 4096;
 inline constexpr uint64_t kWinMaxPixels = 16'777'216;
 inline constexpr uint64_t kWinTitleMax = 256;
 inline constexpr uint64_t kMmapSlots = 32;
+inline constexpr uint64_t kGpuBufSlots = 32;
+inline constexpr uint64_t kGpuMaxBufBytes = 64ULL << 20;
+inline constexpr uint64_t kGpuMaxTotalBytes = 256ULL << 20;
+inline constexpr uint64_t kGpuMaxPtxBytes = 1ULL << 20;
+inline constexpr uint64_t kGpuMaxArgs = 16;
 inline constexpr uint64_t kProcPathMax = 4095;       // cap.proc_spawn: bytes of Exe
 inline constexpr uint64_t kProcPackMax = 28672;      // ... of ArgvPack and of EnvPack
 inline constexpr uint64_t kProcArgsMax = 255;        // ... argv[1..] / environment entries
@@ -2067,10 +2089,10 @@ inline constexpr uint32_t cap_err_kind_of(std::string_view code, uint32_t os_err
         return kErrInvalidArg;
     }
     if (code == "timeout") return kErrTimeout;
-    if (code == "exec_digest") return kErrPermissionDenied;  // Phase 4.10C: not the code / certificate the caller expects
-    if (code == "exec_alias") return kErrFfiDenied;
+    if (code == "exec_digest" || code == "gpu_cert_denied") return kErrPermissionDenied;  // Phase 4.10C / v0.1.4: uncertified code denied
+    if (code == "exec_alias" || code == "gpu_alias") return kErrFfiDenied;
     if (code == "proc_args" || code == "proc_stream" || code == "exec_expect" || code == "exec_image" || code == "exec_cert" ||
-        code == "exec_frame" || code == "win_args" || code == "atomic_align") {
+        code == "exec_frame" || code == "win_args" || code == "atomic_align" || code == "gpu_args") {
         return kErrInvalidArg;
     }
     return os_errno != 0 ? cap_err_kind_of_os(os_errno, win) : kErrIoError;
@@ -2094,7 +2116,7 @@ inline constexpr const char* cap_op_name(uint32_t op_id) noexcept {
 inline constexpr std::string_view kCapTokens[kCapAllTokenCount] = {"stdio", "fs_read", "fs_write", "clock",    "args", "watchdog",
                                                                    "env",   "alloc",   "net",      "parallel", "ffi",  "random",
                                                                    "tty",   "serial",  "irq",      "mmio",     "proc", "exec",
-                                                                   "win",   "mmap"};
+                                                                   "win",   "mmap",    "gpu"};
 
 // "none" or the granted tokens joined by ", " (bit order).
 inline std::string cap_mask_text(uint32_t caps) {
