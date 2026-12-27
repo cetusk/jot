@@ -71,9 +71,21 @@ inline constexpr uint32_t kPitDivisor = 11932;              // 1193182 Hz / 1193
 inline constexpr uint32_t kMxcsr = 0x1F80;
 inline constexpr uint32_t kCr0 = 0x80010033;                // PG WP NE ET MP PE (EM = TS = 0)
 inline constexpr uint32_t kCr4 = 0x00040620;                // OSXSAVE OSXMMEXCPT OSFXSR PAE
-inline constexpr uint32_t kEfer = 0x900;                    // NXE LME
-inline constexpr uint32_t kPteP = 1, kPteRw = 2, kPteUncached = 0x18, kPteNxHi = 0x80000000u;
-inline constexpr uint16_t kSelCode = 0x08, kSelData = 0x10, kSelTss = 0x18;
+inline constexpr uint32_t kEfer = 0x901;                    // NXE LME SCE (v0.1.3: enable hardware syscall/sysret)
+inline constexpr uint32_t kPteP = 1, kPteRw = 2, kPteU = 4, kPteUncached = 0x18, kPteNxHi = 0x80000000u;
+inline constexpr uint16_t kSelCode = 0x08, kSelData = 0x10, kSelUserData = 0x1B, kSelUserCode = 0x23, kSelTss = 0x28;
+inline constexpr uint32_t kUserStubBytes = 32;              // Ring-3 user code stub copied into W^X user_code before CR0.WP
+inline constexpr std::array<uint8_t, kUserStubBytes> kUserStub = {{
+    0x57,                                   // push rdi            (writes to Ring-3 P|RW|U|NX stack)
+    0xB8, 0x01, 0x00, 0x00, 0x00,           // mov eax, 1          (SYS_RING3_PING)
+    0x0F, 0x05,                             // syscall             (traps to IA32_LSTAR -> Ring 0 -> sysretq -> Ring 3)
+    0x5F,                                   // pop rdi             (restores arg0 from Ring-3 stack)
+    0x48, 0x6B, 0xFF, 0x64,                 // imul rdi, rdi, 100  (Ring-3 computation)
+    0x48, 0x83, 0xC7, 0x07,                 // add rdi, 7
+    0xB8, 0x3C, 0x00, 0x00, 0x00,           // mov eax, 60         (SYS_RING3_EXIT)
+    0x0F, 0x05,                             // syscall             (exits Ring 3 -> Ring 0)
+    0xF4, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC
+}};
 inline constexpr uint32_t kMb2Magic = 0xE85250D6;
 inline constexpr uint32_t kNotePhys32Entry = 18;            // XEN_ELFNOTE_PHYS32_ENTRY
 
@@ -83,6 +95,7 @@ struct HalState {
     uint64_t region_count;
     uint64_t stack_min, stack_hi;                   // the verified code's stack (units with local.buf only, else empty)
     uint64_t stats[kHalStatsSlots];                 // cap.hal_irq_stats, in slot order
+    uint64_t k_rsp, user_rsp, ring3_syscalls;       // v0.1.3: Ring-0/Ring-3 syscall bridge state
 };
 enum Stat : size_t { kTicks, kSpurious, kFaults, kCr3, kWxOk, kAvxOk, kDenied, kMagic };
 inline constexpr int32_t kStateAt = int32_t(sizeof(abi::KernelCtxExt));
@@ -104,7 +117,7 @@ struct Layout {
     uint32_t ro_end = 0, boot = 0, text = 0, text_end = 0, bss = 0;
     uint32_t pml4 = 0, pdpt = 0, pd_low = 0, pd_high = 0, pt_ioapic = 0, pt_lapic = 0, pt = 0, npt = 0;
     uint32_t gdt = 0, tss = 0, idt = 0, ctx = 0, state = 0;
-    uint32_t stack = 0, stack_top = 0, fault_top = 0, end = 0;
+    uint32_t stack = 0, stack_top = 0, fault_top = 0, user_code = 0, user_stack = 0, user_stack_top = 0, end = 0;
     std::vector<Region> regions;
     std::vector<uint32_t> guards;  // pages that stay not present
     bool ok = false;
@@ -149,6 +162,11 @@ inline Layout lay_out(uint32_t ro_end, size_t text_size, const exe::ExeConfig& c
         pages(kFaultStackBytes / kPage);
         L.fault_top = uint32_t(at);
         guard();
+        L.user_code = pages(1);
+        guard();
+        L.user_stack = pages(1);
+        L.user_stack_top = uint32_t(at);
+        guard();
         for (const exe::RegionProvision& r : cfg.regions) {
             const uint64_t n = (r.bytes + kPage - 1) / kPage;
             if (at + n * kPage > kMaxImageEnd) return L;
@@ -168,11 +186,13 @@ inline Layout lay_out(uint32_t ro_end, size_t text_size, const exe::ExeConfig& c
 // Every page table entry of the image, the not-present guards included (as zero rows, so the boot check covers them).
 inline std::vector<MapRow> map_rows(const Layout& L) {
     std::vector<MapRow> r;
-    const auto table = [&](uint32_t at, uint32_t index, uint32_t to, uint32_t count = 1) { r.push_back({at + 8 * index, to | kPteP | kPteRw, 0, count}); };
-    table(L.pml4, 0, L.pdpt);
-    table(L.pdpt, 0, L.pd_low);
+    const auto table = [&](uint32_t at, uint32_t index, uint32_t to, uint32_t count = 1, uint32_t extra = 0) {
+        r.push_back({at + 8 * index, to | kPteP | kPteRw | extra, 0, count});
+    };
+    table(L.pml4, 0, L.pdpt, 1, kPteU);
+    table(L.pdpt, 0, L.pd_low, 1, kPteU);
     table(L.pdpt, 3, L.pd_high);
-    table(L.pd_low, 0, L.pt, L.npt);
+    table(L.pd_low, 0, L.pt, L.npt, kPteU);
     table(L.pd_high, 0x1F6, L.pt_ioapic);
     table(L.pd_high, 0x1F7, L.pt_lapic);
     r.push_back({L.pt_ioapic, 0xFEC00000u | kPteP | kPteRw | kPteUncached, kPteNxHi, 1});
@@ -186,7 +206,9 @@ inline std::vector<MapRow> map_rows(const Layout& L) {
     leaf(L.boot, L.bss, kPteP, 0);
     uint32_t at = L.bss;
     for (const uint32_t g : L.guards) {
-        leaf(at, g, kPteP | kPteRw, kPteNxHi);
+        if (at == L.user_code) leaf(at, g, kPteP | kPteU, 0);
+        else if (at == L.user_stack) leaf(at, g, kPteP | kPteRw | kPteU, kPteNxHi);
+        else leaf(at, g, kPteP | kPteRw, kPteNxHi);
         leaf(g, g + kPage, 0, 0);
         at = g + kPage;
     }
@@ -214,7 +236,7 @@ inline constexpr std::string_view kCpuText = "\r\n[JOT-OS] CPU lacks long mode, 
 
 // Boot tables in .rodata, behind ExeConst. Their sizes do not depend on any address.
 struct BootRo {
-    uint32_t exe_const = 0, rows = 0, nrows = 0, devices = 0, gdt = 0, gdt_ptr = 0, idt_ptr = 0, mxcsr = 0;
+    uint32_t exe_const = 0, rows = 0, nrows = 0, devices = 0, gdt = 0, gdt_ptr = 0, idt_ptr = 0, mxcsr = 0, user_stub = 0;
     uint32_t fault = 0, rip = 0, cr2 = 0, fend = 0, cpu = 0;
 };
 inline constexpr uint32_t kGdtTssBytes = 64 + 104;
@@ -226,15 +248,19 @@ inline void put_boot_ro(detail::Bytes& ro, uint32_t ro_va, const Layout& L, Boot
     };
     B.gdt = here(8);
     ro.u64(0);
-    ro.u64(0x00AF9B000000FFFFull);  // Ring-0 64-bit code
-    ro.u64(0x00CF93000000FFFFull);  // Ring-0 data
+    ro.u64(0x00AF9B000000FFFFull);  // 0x08: Ring-0 64-bit code
+    ro.u64(0x00CF93000000FFFFull);  // 0x10: Ring-0 data
+    ro.u64(0x00CFF3000000FFFFull);  // 0x18 (0x1B): Ring-3 data (SYSRET SS = (0x10 + 8) | 3)
+    ro.u64(0x00AFFB000000FFFFull);  // 0x20 (0x23): Ring-3 64-bit code (SYSRET CS = (0x10 + 16) | 3)
     ro.u64(uint64_t(103) | (uint64_t(L.tss & 0xFFFFFF) << 16) | (uint64_t(0x89) << 40) | (uint64_t(L.tss >> 24) << 56));
-    ro.zeros(32);                   // the upper half of the TSS descriptor (the TSS lies below 4 GiB) and padding
+    ro.zeros(16);                   // upper half of 16-byte TSS descriptor (0x28..0x37) + 8-byte pad to 64 B
     const size_t tss = ro.size();
     ro.zeros(104);
-    ro.put64(tss + 4, L.stack_top);   // RSP0 (never used: nothing runs outside Ring 0)
+    ro.put64(tss + 4, L.stack_top);   // RSP0 (for Ring-3 -> Ring-0 interrupts/faults)
     ro.put64(tss + 36, L.fault_top);  // IST1
     ro.put16(tss + 102, 104);         // no I/O bitmap
+    B.user_stub = here(16);
+    for (uint8_t b : kUserStub) ro.u8(b);
     B.rows = here(16);
     const std::vector<MapRow> rows = map_rows(L);
     B.nrows = uint32_t(rows.size());
@@ -249,7 +275,7 @@ inline void put_boot_ro(detail::Bytes& ro, uint32_t ro_va, const Layout& L, Boot
     B.mxcsr = here(4);
     ro.u32(kMxcsr);
     B.gdt_ptr = here(8);
-    ro.u16(5 * 8 - 1);
+    ro.u16(7 * 8 - 1);
     ro.u64(L.gdt);
     B.idt_ptr = here(8);
     ro.u16(256 * 16 - 1);
@@ -285,6 +311,8 @@ public:
         halt_ = a.label();
         putc_ = a.label();
         puts_ = a.label();
+        syscall_entry_ = a.label();
+        ring3_done_ = a.label();
         body_ = a.label();
         T.boot32 = at();
         emit_boot32();
@@ -321,7 +349,7 @@ private:
     const exe::ExeConfig& cfg_;
     uint32_t ro_va_;
     Asm a;
-    Asm::Label boot64_ = 0, stubs_ = 0, halt_ = 0, putc_ = 0, puts_ = 0, body_ = 0;
+    Asm::Label boot64_ = 0, stubs_ = 0, halt_ = 0, putc_ = 0, puts_ = 0, syscall_entry_ = 0, ring3_done_ = 0, body_ = 0;
     static constexpr size_t kStubBytes = 16, kStubs = 49;  // vectors 0..47, then one for every other vector
 
     uint32_t at() const { return uint32_t(a.b.size()); }
@@ -383,6 +411,10 @@ private:
         op32({0xBE}, B_.gdt);                    // GDT + TSS
         op32({0xBF}, L_.gdt);
         op32({0xB9}, kGdtTssBytes / 4);
+        raw({0xF3, 0xA5});                       // rep movsd
+        op32({0xBE}, B_.user_stub);              // v0.1.3: copy Ring-3 stub into user_code BEFORE paging/WP seals it RX (W^X)
+        op32({0xBF}, L_.user_code);
+        op32({0xB9}, kUserStubBytes / 4);
         raw({0xF3, 0xA5});                       // rep movsd
         op32({0x0F, 0x01, 0x15}, B_.gdt_ptr);    // lgdt [gdt_ptr]
         op32({0xB8}, kCr4);
@@ -466,6 +498,19 @@ private:
         raw({0x0F, 0x01, 0x18});                    // lidt [rax]
         a.imm(exe::rax, kSelTss);
         raw({0x0F, 0x00, 0xD8});                    // ltr ax
+        // v0.1.3: program hardware SYSCALL/SYSRET MSRs (IA32_STAR, IA32_LSTAR, IA32_FMASK)
+        a.imm(exe::rcx, 0xC0000081u);               // IA32_STAR: syscall CS=0x08/SS=0x10, sysretq CS=0x23/SS=0x1B
+        a.imm(exe::rax, 0);
+        a.imm(exe::rdx, 0x00100008u);
+        raw({0x0F, 0x30});                          // wrmsr
+        a.imm(exe::rcx, 0xC0000082u);               // IA32_LSTAR -> __jot_syscall_entry
+        a.lea(exe::rax, syscall_entry_);
+        a.imm(exe::rdx, 0);
+        raw({0x0F, 0x30});                          // wrmsr
+        a.imm(exe::rcx, 0xC0000084u);               // IA32_FMASK: clear IF on syscall
+        a.imm(exe::rax, 0x200u);
+        a.imm(exe::rdx, 0);
+        raw({0x0F, 0x30});                          // wrmsr
 
         a.imm(exe::rcx, 0);
         a.imm(exe::rdx, 0);
@@ -831,6 +876,20 @@ private:
             a.jcc(CC::B, loop);
         }
         // 2. a HAL operation whose capability the unit was granted
+        const Asm::Label ring3_exec = a.label();
+        if (granted(kOpHalRing3Exec)) {
+            a.alu(Alu::Cmp, exe::rbp, int32_t(kOpHalRing3Exec));
+            const Asm::Label not_r3 = a.label();
+            a.jcc(CC::NE, not_r3);
+            a.imm(exe::rax, B_.exe_const);
+            a.load(exe::rax, M{exe::rax, int32_t(offsetof(exe::ExeConst, allowed_ops))});
+            a.imm(exe::rcx, kOpHalTicks);           // kOpHalRing3Exec shares kCapIrq with kOpHalTicks
+            raw({0x48, 0x0F, 0xA3, 0xC8});          // bt rax, rcx
+            a.jcc(CC::AE, denied);
+            a.load(exe::r12, M{exe::rdi, abi::cap_arg_offset(0)});
+            a.jmp(ring3_exec);
+            a.bind(not_r3);
+        }
         a.lea(exe::rax, M{exe::rbp, -int32_t(kCapOpHalMin)});
         a.alu(Alu::Cmp, exe::rax, int32_t(kCapOpHalLast - kCapOpHalMin));
         a.jcc(CC::A, denied);
@@ -853,6 +912,7 @@ private:
         a.lock_xadd(stat(exe::rbx, kDenied), exe::rcx);
         a.imm(exe::rax, kHalDenied);
         a.bind(leave);
+        a.bind(ring3_done_);
         for (size_t i = std::size(kSaved); i-- > 0;) a.pop(kSaved[i]);
         a.ret();
         a.bind(denied_write);
@@ -926,6 +986,60 @@ private:
             a.bind(h[kOpHalHalt]);
             a.mov(exe::rcx, exe::r12);
             a.jmp(halt_);
+        }
+        // v0.1.3: hardware Ring-3 execution via iretq + IA32_LSTAR syscall/sysret capability gate
+        if (granted(kOpHalRing3Exec)) {
+            a.align(16);
+            a.bind(ring3_exec);
+            a.store(M{exe::rbx, int32_t(offsetof(HalState, k_rsp))}, exe::rsp);
+            a.store_imm(M{exe::rbx, int32_t(offsetof(HalState, ring3_syscalls))}, 0);
+            a.imm(exe::rax, kSelUserData);          // SS = 0x1B (Ring 3)
+            a.push(exe::rax);
+            a.imm(exe::rax, L_.user_stack_top - 16);
+            a.push(exe::rax);                       // RSP (P|RW|U|NX user stack)
+            a.imm(exe::rax, 0x0002u);               // RFLAGS (IF=0 deterministic)
+            a.push(exe::rax);
+            a.imm(exe::rax, kSelUserCode);          // CS = 0x23 (Ring 3 64-bit code)
+            a.push(exe::rax);
+            a.imm(exe::rax, L_.user_code);          // RIP (P|U RX W^X user code)
+            a.push(exe::rax);
+            a.mov(exe::rdi, exe::r12);              // arg0 -> Ring-3 rdi
+            raw({0x48, 0xCF});                      // iretq -> hardware Ring 3 (CPL=3)
+        }
+        // Hardware IA32_LSTAR entry point (always bound so _boot64 wrmsr resolves)
+        a.align(16);
+        a.bind(syscall_entry_);
+        {
+            const Asm::Label do_exit = a.label();
+            load_state(exe::r8);
+            a.store(M{exe::r8, int32_t(offsetof(HalState, user_rsp))}, exe::rsp);
+            a.load(exe::rsp, M{exe::r8, int32_t(offsetof(HalState, k_rsp))});
+            a.load(exe::r9, M{exe::r8, int32_t(offsetof(HalState, ring3_syscalls))});
+            a.inc(exe::r9);
+            a.store(M{exe::r8, int32_t(offsetof(HalState, ring3_syscalls))}, exe::r9);
+            a.alu(Alu::Cmp, exe::rax, 1);           // SYS_RING3_PING == 1 -> print "[R3]" and sysretq back to Ring 3
+            a.jcc(CC::NE, do_exit);
+            a.push(exe::rcx);                       // user RIP
+            a.push(exe::r11);                       // user RFLAGS
+            a.push(exe::r8);
+            a.push(exe::rdi);
+            for (const uint8_t ch : {'[', 'R', '3', ']'}) {
+                a.imm(exe::rax, ch);
+                a.call(putc_);
+            }
+            a.pop(exe::rdi);
+            a.pop(exe::r8);
+            a.pop(exe::r11);
+            a.pop(exe::rcx);
+            a.load(exe::rsp, M{exe::r8, int32_t(offsetof(HalState, user_rsp))});
+            a.imm(exe::rax, 1);
+            raw({0x48, 0x0F, 0x07});                // sysretq -> back to Ring 3 (CS=0x23, SS=0x1B)
+            a.bind(do_exit);
+            a.load(exe::rax, M{exe::r8, int32_t(offsetof(HalState, ring3_syscalls))});
+            a.shl(exe::rax, 32);
+            a.mov32(exe::rdi, exe::rdi);            // low 32 bits = Ring-3 exit code
+            a.alu(Alu::Or, exe::rax, exe::rdi);
+            a.jmp(ring3_done_);
         }
         if (granted(kOpHalPortIn)) {
             // jumps to `no` unless width r13 is 1, 2 or 4 and the r13 ports from r12 on lie in one allowed range

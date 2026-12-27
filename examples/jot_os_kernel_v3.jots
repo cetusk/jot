@@ -1,0 +1,175 @@
+@import "kernels/os_ring3_virtio.jots"
+@import "lib/strconv.jots"
+@module jot_os_kernel_v3_mod
+@unit jot_os_kernel_v3
+@cap.grant(serial, irq, mmio)
+@const bytes MsgV3Boot = utf8("[JOT-OS-V3] BOOT cr3=0x")
+@const bytes MsgV3Wx = utf8(" wx=")
+@const bytes MsgV3Pci = utf8(" pci=")
+@const bytes MsgV3Vblk = utf8(" vblk=")
+@const bytes MsgV3Vgpu = utf8(" vgpu=")
+@const bytes MsgV3Sys = utf8(" r3_sys=")
+@const bytes MsgV3Exit = utf8(" r3_exit=")
+@const bytes MsgV3Pass = utf8(" PASS\r\n")
+@const bytes MsgV3Fail = utf8(" FAIL\r\n")
+
+@fn v3_hex(Txt:region_mut<u8,64>, v:u64) -> u64 {
+  proof.stack_bound(1024)
+  %n:u64 = call.direct(strconv_fmt_hex_u64, Txt, 64, 0, v)
+  %w:u64 = cap.hal_serial_write(Txt, %n)
+  wave.return(%w)
+}
+
+@fn v3_dec(Txt:region_mut<u8,64>, v:u64) -> u64 {
+  proof.stack_bound(1024)
+  %n:u64 = call.direct(strconv_fmt_u64, Txt, 64, 0, v)
+  %w:u64 = cap.hal_serial_write(Txt, %n)
+  wave.return(%w)
+}
+
+@fn v3_pci_scan(Out:region_mut<u64,4>) -> u64 {
+  proof.stack_bound(512)
+  %en:u64 = const.u64(2147483648)
+  %c0:u64 = const.u64(0)
+  %b0:u64 = const.u64(0)
+  %g0:u64 = const.u64(0)
+  wave.for %dev = 0 to 32 step 1 unroll(1) iter(%cnt = %c0, %vblk = %b0, %vgpu = %g0) -> (%cnt_o, %vblk_o, %vgpu_o) {
+    proof.terminates(steps = 32)
+    proof.affine_bounds(%dev < 32)
+    %dsh:u64 = bit.shl(%dev, 11)
+    %addr:u64 = bit.or(%en, %dsh)
+    %po:u64 = cap.hal_port_out(3320, 4, %addr)
+    %vd:u64 = cap.hal_port_in(3324, 4)
+    %po0:u64 = bit.and(%po, 0)
+    %vd_u:u64 = bit.or(%vd, %po0)
+    %vend:u64 = bit.and(%vd_u, 65535)
+    %devid:u64 = bit.shr(%vd_u, 16)
+    %dev16:u64 = bit.and(%devid, 65535)
+    %present:bool = cmp.ne(%vend, 65535)
+    %inc_c:u64 = select.scalar(%present, 1, 0)
+    %nc:u64 = iadd(%cnt, %inc_c)
+    %is_vio:bool = cmp.eq(%vend, 6900)
+    %b_leg:bool = cmp.eq(%dev16, 4097)
+    %b_mod:bool = cmp.eq(%dev16, 4162)
+    %b_any:bool = bit.or(%b_leg, %b_mod)
+    %is_blk:bool = bit.and(%is_vio, %b_any)
+    %inc_b:u64 = select.scalar(%is_blk, 1, 0)
+    %nb:u64 = iadd(%vblk, %inc_b)
+    %g_id:bool = cmp.eq(%dev16, 4176)
+    %is_gpu:bool = bit.and(%is_vio, %g_id)
+    %inc_g:u64 = select.scalar(%is_gpu, 1, 0)
+    %ng:u64 = iadd(%vgpu, %inc_g)
+    wave.yield(%nc, %nb, %ng)
+  }
+  store.scalar(Out, 0, %cnt_o)
+  store.scalar(Out, 1, %vblk_o)
+  store.scalar(Out, 2, %vgpu_o)
+  %z:u64 = const.u64(0)
+  wave.return(%z)
+}
+
+@fn v3_main(Pt:region_mut<u64,64>, Vq:region_mut<u64,256>, Txt:region_mut<u8,64>) -> u64 {
+  proof.stack_bound(2048)
+  %st:local_mut<u64,8> = local.buf<u64,8>()
+  %pci:local_mut<u64,4> = local.buf<u64,4>()
+  %n:u64 = cap.hal_irq_stats(%st, 8)
+  %cr3:u64 = load.scalar<u64>(%st, 3)
+  %wx:u64 = load.scalar<u64>(%st, 4)
+  %ps:u64 = call.direct(v3_pci_scan, %pci)
+  %pcnt:u64 = load.scalar<u64>(%pci, 0)
+  %vblk:u64 = load.scalar<u64>(%pci, 1)
+  %vgpu:u64 = load.scalar<u64>(%pci, 2)
+  %vga_val:u64 = const.u64(1998290762)
+  %vw:u64 = cap.hal_mmio_write32(753664, %vga_val)
+  %vr:u64 = cap.hal_mmio_read32(753664)
+  %r3:u64 = cap.hal_ring3_exec(42)
+  %r3_sys:u64 = bit.shr(%r3, 32)
+  %r3_exit:u64 = bit.and(%r3, 4294967295)
+  %dig:u64 = call.direct(os_ring3_virtio_selftest, Pt, Vq)
+  %w0:u64 = cap.hal_serial_write(MsgV3Boot, 23)
+  %x0:u64 = call.direct(v3_hex, Txt, %cr3)
+  %w1:u64 = cap.hal_serial_write(MsgV3Wx, 4)
+  %x1:u64 = call.direct(v3_dec, Txt, %wx)
+  %w2:u64 = cap.hal_serial_write(MsgV3Pci, 5)
+  %x2:u64 = call.direct(v3_dec, Txt, %pcnt)
+  %w3:u64 = cap.hal_serial_write(MsgV3Vblk, 6)
+  %x3:u64 = call.direct(v3_dec, Txt, %vblk)
+  %w4:u64 = cap.hal_serial_write(MsgV3Vgpu, 6)
+  %x4:u64 = call.direct(v3_dec, Txt, %vgpu)
+  %w5:u64 = cap.hal_serial_write(MsgV3Sys, 8)
+  %x5:u64 = call.direct(v3_dec, Txt, %r3_sys)
+  %w6:u64 = cap.hal_serial_write(MsgV3Exit, 9)
+  %x6:u64 = call.direct(v3_dec, Txt, %r3_exit)
+  %want:u64 = const.u64(5945759555377438774)
+  %ok0:bool = cmp.eq(%wx, 1)
+  %ok1:bool = cmp.eq(%dig, %want)
+  %ok2:bool = cmp.eq(%r3_sys, 2)
+  %ok3:bool = cmp.eq(%r3_exit, 4207)
+  %ok4:bool = cmp.eq(%vr, %vga_val)
+  %ok01:bool = bit.and(%ok0, %ok1)
+  %ok23:bool = bit.and(%ok2, %ok3)
+  %ok03:bool = bit.and(%ok01, %ok23)
+  %ok:bool = bit.and(%ok03, %ok4)
+  wave.if (%ok) -> (%rc:u64) {
+    %wp:u64 = cap.hal_serial_write(MsgV3Pass, 7)
+    %k0:u64 = bit.and(%n, 0)
+    %k1:u64 = bit.and(%ps, 0)
+    %k2:u64 = bit.and(%vw, 0)
+    %k3:u64 = bit.and(%wp, 0)
+    %z0:u64 = iadd(%k0, %k1)
+    %z1:u64 = iadd(%k2, %k3)
+    %z:u64 = iadd(%z0, %z1)
+    wave.yield(%z)
+  }
+  wave.else {
+    %wf:u64 = cap.hal_serial_write(MsgV3Fail, 7)
+    %e0:u64 = bit.and(%wf, 0)
+    %e:u64 = iadd(1, %e0)
+    wave.yield(%e)
+  }
+  wave.return(%rc)
+}
+
+@axiom spec(Pt:region_mut<u64,64>, Vq:region_mut<u64,256>, Txt:region_mut<u8,64>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: Pt -> Vq -> Txt -> status, map: jot_os_kernel_v3(), oracle: spec(Pt, Vq, Txt) == 0)
+  req region.disjoint_all(Pt, Vq, Txt)
+  req proof.align(Pt, 64)
+  req proof.align(Vq, 64)
+  req proof.align(Txt, 64)
+  req proof.borrow(Pt, exclusive)
+  req proof.borrow(Vq, exclusive)
+  req proof.borrow(Txt, exclusive)
+  req proof.zero_alloc()
+  ensures writes(Pt, Vq, Txt)
+}
+
+@topology topo(Pt, Vq, Txt) {
+  tier.residency(Pt, l1_hot)
+  tier.residency(Vq, l1_hot)
+  tier.residency(Txt, l1_hot)
+  layout.synthesize(Pt, contiguous<align=64>)
+  layout.synthesize(Vq, contiguous<align=64>)
+  layout.synthesize(Txt, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}
+
+@wave pipe<W=1>(Pt, Vq, Txt) verifies_algebraic(spec) {
+  %z0:u64 = const.u64(0)
+  wave.for %i = 0 to 64 step 1 unroll(1) {
+    proof.terminates(steps = 64)
+    proof.affine_bounds(%i < 64)
+    store.scalar(Pt, %i, %z0)
+  }
+  %rc:u64 = call.direct(v3_main, Pt, Vq, Txt)
+  wave.return(%rc)
+}
+
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(Pt=>rcx, Vq=>rdx, Txt=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=2048)
+  abi.call_graph(max_depth=12, max_stack_bytes=8192, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

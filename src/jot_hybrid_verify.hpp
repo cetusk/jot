@@ -13004,6 +13004,11 @@ private:
                 hal_mmio_[w[0]] = uint32_t(w[1]);
                 return 0;
             case kOpHalHalt: return 0;  // recorded in the trace; a run of the model continues, the machine stops here
+            case kOpHalRing3Exec: {
+                // v0.1.3: deterministic model of real hardware Ring-3 iretq + syscall/sysret execution
+                const uint64_t exit_code = (w[0] * 100ull + 7ull) & 0xFFFFFFFFull;
+                return (uint64_t(2) << 32) | exit_code;
+            }
             default: return fail("cap.permission_denied");
         }
     }

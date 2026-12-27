@@ -141,6 +141,8 @@ inline Digest verifier_build_digest() {
     h.update("v011 call.table(cfi) region.slice(bounds) cast(f16,bf16)");
     // v0.1.2: native graphics window/audio, sandbox-confined zero-copy read-only mmap & lock-free atomics (ops 72..82).
     h.update("v012 cap-ops(72..82) hosted(win,mmap,atomic)");
+    // v0.1.3: bare-metal Ring-3 hardware iretq/syscall/sysret (op 83) + PCIe/VBE HAL port allowlist.
+    h.update("v013 hal(ring3_exec=83,pcie=0xcf8..0xcff,vbe=0x1ce..0x1cf)");
     return h.finish();
 }
 

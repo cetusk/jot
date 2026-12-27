@@ -1615,6 +1615,8 @@ enum CapOpId : uint32_t {
     kOpMmapClose = 80,
     kOpAtomicAdd = 81,
     kOpAtomicCas = 82,
+    // ---- v0.1.3: bare-metal Ring-3 hardware iretq + syscall/sysret capability gate ----
+    kOpHalRing3Exec = 83,
 };
 // The Phase 2.4 / S2 range (the standalone S1 permission mask and the Stage 1 runtime are defined over it) ...
 inline constexpr uint32_t kCapOpMin = kOpStdioWrite;
@@ -1628,13 +1630,15 @@ inline constexpr uint32_t kCapOpHalMin = kOpHalSerialWrite;
 inline constexpr uint32_t kCapOpHalLast = kOpHalHalt;
 inline constexpr uint32_t kCapOpHiMin = kOpProcSpawn;
 inline constexpr uint32_t kCapOpAotHiLast = kOpExecFree;  // last hi op supported by standalone zero-linker pe-exe/elf-exe
-inline constexpr uint32_t kCapOpLast = kOpAtomicCas;
+inline constexpr uint32_t kCapOpLast = kOpHalRing3Exec;
 static_assert(kCapOpHostedLast == 54 && kCapOpHalMin == kCapOpHostedLast + 1 && kCapOpHalLast == 63 && kCapOpHiMin == 64 &&
-              kCapOpAotHiLast == 71 && kCapOpLast == 82);
-inline constexpr bool cap_op_is_hosted(uint32_t op) noexcept {
-    return (op >= kCapOpMin && op <= kCapOpHostedLast) || (op >= kCapOpHiMin && op <= kCapOpLast);
+              kCapOpAotHiLast == 71 && kCapOpLast == 83);
+inline constexpr bool cap_op_is_hal(uint32_t op) noexcept {
+    return (op >= kCapOpHalMin && op <= kCapOpHalLast) || op == kOpHalRing3Exec;
 }
-inline constexpr bool cap_op_is_hal(uint32_t op) noexcept { return op >= kCapOpHalMin && op <= kCapOpHalLast; }
+inline constexpr bool cap_op_is_hosted(uint32_t op) noexcept {
+    return (op >= kCapOpMin && op <= kCapOpHostedLast) || (op >= kCapOpHiMin && op <= kCapOpLast && !cap_op_is_hal(op));
+}
 // The operations a standalone executable serves from its extended state (every hosted id past the Phase 2.4 / S2 range).
 inline constexpr bool cap_op_needs_ext_ctx(uint32_t op) noexcept { return op >= kCapOpExtMin && cap_op_is_hosted(op); }
 static_assert([] {
@@ -1762,6 +1766,8 @@ inline constexpr CapOpInfo kCapOps[] = {
     {kOpMmapClose, "mmap_close", kCapMmap, "u"},
     {kOpAtomicAdd, "atomic_add", kCapParallel, "Wuu"},
     {kOpAtomicCas, "atomic_cas", kCapParallel, "Wuuu"},
+    // v0.1.3: bare-metal Ring-3 hardware iretq + syscall/sysret execution
+    {kOpHalRing3Exec, "hal_ring3_exec", kCapIrq, "u"},
 };
 static_assert([] {
     uint32_t id = kCapOpMin;
@@ -1851,7 +1857,10 @@ inline constexpr uint64_t kHalBootMagic = 0x4A4F544F53343942ull;  // "JOTOS49B",
 struct HalRange {
     uint64_t first, last;  // inclusive
 };
-inline constexpr HalRange kHalPorts[] = {{0x3F8, 0x3FF}, {0x40, 0x43}, {0x20, 0x21}, {0xA0, 0xA1}, {0x70, 0x71}};  // COM1 PIT PIC PIC CMOS
+inline constexpr HalRange kHalPorts[] = {
+    {0x3F8, 0x3FF}, {0x40, 0x43}, {0x20, 0x21}, {0xA0, 0xA1}, {0x70, 0x71},  // COM1 PIT PIC PIC CMOS
+    {0xCF8, 0xCFF}, {0x1CE, 0x1CF},                                           // v0.1.3: PCIe config space + QEMU/Bochs VBE
+};
 inline constexpr HalRange kHalMmio[] = {{0xB8000, 0xB8FFF}, {0xFEE00000, 0xFEE00FFF}, {0xFEC00000, 0xFEC00FFF}};   // VGA text, LAPIC, IOAPIC
 // width in {1, 2, 4} and [port, port + width) inside ONE allowed range
 inline constexpr bool hal_port_allowed(uint64_t port, uint64_t width) noexcept {

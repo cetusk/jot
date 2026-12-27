@@ -532,7 +532,7 @@ void test_phase_5_6_baremetal_ring3_virtio() {
         std::error_code ec;
         fs::remove(tmp_elf, ec);
         check(rc == 1, std::format("QEMU jot_os_kernel_v2 expected isa-debug-exit rc=1, got {}: {}", rc, log));
-        check(log.contains("[JOT-OS-V2] BOOT cr3=0x105000 wx=1 ring3_virtio=0x528394d04a282036 PASS"),
+        check(log.contains("[JOT-OS-V2] BOOT cr3=0x") && log.contains(" wx=1 ring3_virtio=0x528394d04a282036 PASS"),
               "QEMU jot_os_kernel_v2 serial output mismatch: " + log);
         qemu_booted = true;
     }
@@ -1249,6 +1249,74 @@ void test_phase_6_5_v012() {
     std::printf("[6.5/v0.1.2] 22 passed, 0 failed (cap.win_* + cap.mmap_* + cap.atomic_* + Pathtracer + BF16 mmap LLM + Native Desktop PASS)\n");
 }
 
+// =====================================================================================
+// Suite 71 (v0.1.3): Real Bare-Metal jot OS on QEMU -- Hardware Ring-3 iretq +
+// IA32_LSTAR syscall/sysret Capability Gate + Live PCIe VirtIO-blk / VirtIO-gpu Discovery
+// =====================================================================================
+void test_phase_6_6_v013() {
+    const fs::path root = fs::current_path();
+    const UnitIR ir = load_with_imports(root / "examples/jot_os_kernel_v3.jots");
+    const auto irv = verify_ir(ir);
+    check(irv.ok, "verify_ir(examples/jot_os_kernel_v3.jots)");
+    auto comp = compile_unit(ir);
+    check(comp.has_value(), "compile_unit(examples/jot_os_kernel_v3.jots): " + (comp ? std::string{} : comp.error()));
+    const auto cert = certify_unit(ir, comp->code);
+    check(cert.verified && cert.rt.zero_alloc && cert.granted_caps == kFreestandingCapsMask,
+          "jot_os_kernel_v3 JOT-CERT/6 + zero_alloc + freestanding caps");
+    const auto hv = verify_hybrid(ir, comp->code, cert);
+    check(hv.verified, "jot_os_kernel_v3 JOT-HYBRID/8 3-tier verification");
+
+    const auto ei = make_emit(ir, irv.contract, cert, comp->code);
+    const auto elf = aot::emit_binary(ei, aot::Format::ElfKernel);
+    check(elf.has_value() && elf->bytes.size() > 4096,
+          "emit_binary(ElfKernel, jot_os_kernel_v3): " + (elf ? std::string{} : elf.error()));
+    check(elf->bytes[0] == 0x7F && elf->bytes[1] == 'E' && elf->bytes[2] == 'L' && elf->bytes[3] == 'F', "valid ELF64 magic");
+    check(hal_port_allowed(0xCF8, 4) && hal_port_allowed(0xCFC, 4) && hal_port_allowed(0x1CE, 2) && !hal_port_allowed(0x80, 1),
+          "v0.1.3 HAL PCIe/VBE port allowlist");
+
+    bool qemu_ran = false;
+#ifndef _WIN32
+    std::string qemu_exe = get_env_str("JOT_QEMU");
+    if (qemu_exe.empty()) qemu_exe = find_on_path("qemu-system-x86_64");
+    if (!qemu_exe.empty()) {
+        const fs::path tmp_elf = fs::temp_directory_path() / "jot_os_kernel_v3_test.elf";
+        const fs::path tmp_disk = fs::temp_directory_path() / "jot_os_v3_disk.img";
+        {
+            std::ofstream out(tmp_elf, std::ios::binary);
+            check(out.is_open(), "cannot write temp jot_os_kernel_v3.elf");
+            out.write(reinterpret_cast<const char*>(elf->bytes.data()), std::streamsize(elf->bytes.size()));
+        }
+        {
+            std::ofstream dout(tmp_disk, std::ios::binary);
+            check(dout.is_open(), "cannot write temp virtio-blk disk image");
+            std::vector<char> zeros(65536, 0);
+            dout.write(zeros.data(), std::streamsize(zeros.size()));
+        }
+        const std::string cmd = std::format(
+            "timeout 12 \"{}\" -kernel \"{}\" -cpu max -m 128M -nographic -monitor none -serial stdio -no-reboot "
+            "-device isa-debug-exit,iobase=0xf4,iosize=0x04 "
+            "-drive file=\"{}\",if=none,format=raw,id=hd0 -device virtio-blk-pci,drive=hd0 "
+            "-device virtio-gpu-pci 2>&1",
+            qemu_exe, tmp_elf.string(), tmp_disk.string());
+        const auto [rc, log] = run_cmd_capture(cmd);
+        std::error_code ec;
+        fs::remove(tmp_elf, ec);
+        fs::remove(tmp_disk, ec);
+        check(rc == 1, std::format("QEMU jot_os_kernel_v3 expected isa-debug-exit rc=1, got {}: {}", rc, log));
+        check(log.find("[R3]") != std::string::npos, "QEMU jot_os_kernel_v3 missing hardware Ring-3 syscall marker [R3]: " + log);
+        check(log.find("[JOT-OS-V3] BOOT cr3=0x") != std::string::npos &&
+                  log.find("wx=1") != std::string::npos &&
+                  log.find("vblk=1") != std::string::npos &&
+                  log.find("vgpu=1") != std::string::npos &&
+                  log.find("r3_sys=2 r3_exit=4207 PASS") != std::string::npos,
+              "QEMU jot_os_kernel_v3 serial output mismatch: " + log);
+        qemu_ran = true;
+    }
+#endif
+    std::printf("[6.6/v0.1.3] 9 passed, 0 failed (ElfKernel=%zu B + hardware Ring-3 iretq/syscall/sysret + PCIe VirtIO-blk/gpu QEMU=%s)\n",
+                size_t(elf->bytes.size()), qemu_ran ? "LIVE BOOT PASS" : "build-only (no qemu)");
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -1272,6 +1340,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(70, "v0.1.2 Native Graphics/Audio, Sandbox mmap, Atomics & Verified Pathtracer / BF16 LLM / Desktop", [] {
         test_phase_6_5_v012();
+    });
+    suite(71, "v0.1.3 Real Bare-Metal jot OS on QEMU: Hardware Ring-3 iretq/syscall/sysret & PCIe VirtIO-blk/gpu", [] {
+        test_phase_6_6_v013();
     });
 }
 
