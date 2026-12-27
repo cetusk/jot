@@ -3,6 +3,7 @@
 #include "jot_aot_emit.hpp"
 #include "jot_autodiff.hpp"
 #include "jot_compositional.hpp"
+#include "jot_wave_superopt.hpp"
 #include "jot_cuda_runtime.hpp"
 #include "jot_hybrid_verify.hpp"
 #include "jot_ir.hpp"
@@ -1934,6 +1935,167 @@ void test_phase_7_2_v016() {
                 passed, pe->bytes.size(), elf->bytes.size());
 }
 
+// =====================================================================================
+// Suite 75 (v0.1.7): AI-Driven Proof-Carrying @wave Superoptimizer (JOT-SUPEROPT/1)
+// =====================================================================================
+void test_phase_7_3_v017() {
+    const fs::path root = fs::current_path();
+    int passed = 0;
+
+    // 1. Superoptimize examples/opt_redundant_dsp.jots (bounded_reassoc + redundant algebra + CSE + DCE + FMA)
+    const UnitIR dsp_ir = load_with_imports(root / "examples/opt_redundant_dsp.jots");
+    waveopt::OptConfig cfg;
+    cfg.bench_n = 1024;
+    cfg.bench_rounds = 24;
+    const waveopt::SuperoptResult R = waveopt::superoptimize_unit(dsp_ir, cfg);
+    check(R.ok, "superoptimize_unit(opt_redundant_dsp): " + R.error);
+    check(R.candidates_generated >= 4 && R.candidates_verified >= 2, "superopt generated & verified multiple candidates");
+    const auto& base = R.candidates[size_t(R.baseline_index)];
+    const auto& win = R.candidates[size_t(R.winner_index)];
+    check(win.verified && win.axiom_ok && win.ir_ok && win.tcb_ok && win.hybrid_ok, "winner passed all 4 zero-trust gates");
+    check(win.axiom_digest == R.base_axiom_digest, "winner preserved L0 @axiom digest bit-identically");
+    check(win.diff_checked && win.diff_ok, "winner passed live W^X differential equivalence check");
+    check(win.wave_stmts < base.wave_stmts,
+          std::format("winner reduced wave statements: {} -> {}", base.wave_stmts, win.wave_stmts));
+    // Verify that the non-unrolled e-graph candidate strictly shrinks insts & code bytes,
+    // and that the timing-selected winner is either smaller or genuinely faster on live silicon.
+    bool found_smaller_egraph = false;
+    for (const auto& c : R.candidates) {
+        if (c.verified && (c.name == "egraph_full" || c.name == "egraph_fma") && c.wave_stmts < base.wave_stmts &&
+            c.inst_count < base.inst_count && c.code_bytes < base.code_bytes) {
+            found_smaller_egraph = true;
+        }
+    }
+    check(found_smaller_egraph, "e-graph saturation strictly reduced wave stmts, x86-64 insts, and code bytes");
+    check(win.inst_count < base.inst_count || win.measured_ns < base.measured_ns,
+          std::format("winner improved over baseline (insts {}->{}, ns {:.1f}->{:.1f})", base.inst_count, win.inst_count,
+                      base.measured_ns, win.measured_ns));
+    // Re-verify serialized canonical .jots independently from scratch
+    {
+        auto reparsed = parse_jots(win.canonical_text);
+        check(reparsed.has_value(), "winner canonical .jots re-parses cleanly");
+        const auto irv = verify_ir(*reparsed);
+        check(irv.ok, "winner re-verify_ir OK");
+        auto cu = compile_wave_unit(*reparsed);
+        check(cu.has_value(), "winner re-compile OK");
+        const auto cert = certify_unit(*reparsed, cu->kernel.code, cu->fn_spans);
+        check(cert.verified && verify_hybrid(*reparsed, cu->kernel.code, cert).verified, "winner independent re-certification OK");
+    }
+    ++passed;
+
+    // 2. Strict-IEEE kernel: sound e-graph algebraic/CSE rewrites pass with exact 0.0 diff (FMA contraction NOT applied)
+    const char* strict_src = R"JOTS(@module opt_strict_ieee_mod
+@unit opt_strict_ieee
+@cap.grant(none)
+@axiom spec(N:u64, X:region<f32,N>, Y:region_mut<f32,N>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: X -> Y, oracle: spec(0, X, Y) == 0)
+  req region.disjoint(X, Y)
+  req proof.align(X, 32)
+  req proof.align(Y, 32)
+  req proof.size(N <= 4096)
+  req proof.zero_alloc()
+  ensures writes(Y)
+}
+@topology topo(N, X, Y) {
+  tier.residency(X, l2_stream)
+  tier.residency(Y, l2_stream)
+  layout.synthesize(X, contiguous<align=32>)
+  layout.synthesize(Y, contiguous<align=32>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(N, X, Y) verifies_algebraic(spec) {
+  %a:f32 = const.f32(2.0)
+  %b:f32 = const.f32(0.5)
+  %z:u64 = const.u64(0)
+  %dead:u64 = imul(%z, 16)
+  wave.for %i = 0 to N step 1 unroll(1) {
+    proof.terminates(steps = N)
+    proof.affine_bounds(%i < N)
+    %x:f32 = load.scalar<f32>(X, %i)
+    %p1:f32 = fmul(%x, %a)
+    %p2:f32 = fmul(%x, %a)
+    %s1:f32 = fadd(%p1, %p2)
+    %s:f32 = fadd(%s1, %b)
+    %unused:f32 = fadd(%p2, %b)
+    store.scalar(Y, %i, %s)
+  }
+  %k0:u64 = iadd(%z, 0)
+  wave.return(%k0)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(N=>rcx, X=>rdx, Y=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)JOTS";
+    auto strict_ir = parse_jots(strict_src);
+    check(strict_ir.has_value(), "parse strict_ieee test unit");
+    const waveopt::SuperoptResult RS = waveopt::superoptimize_unit(*strict_ir, cfg);
+    check(RS.ok && RS.candidates[size_t(RS.winner_index)].verified, "strict_ieee superopt verified");
+    check(RS.candidates[size_t(RS.winner_index)].diff_ok && RS.candidates[size_t(RS.winner_index)].max_abs_diff == 0.0,
+          "strict_ieee winner matches baseline bit-exactly (0.0 diff)");
+    bool strict_shrunk = false;
+    for (const auto& c : RS.candidates) {
+        if (c.verified && c.name == "egraph_full" && c.wave_stmts < RS.candidates[0].wave_stmts &&
+            c.inst_count < RS.candidates[0].inst_count) {
+            strict_shrunk = true;
+        }
+    }
+    check(strict_shrunk, "strict_ieee egraph_full reduced redundant CSE/DCE stmts and insts");
+    ++passed;
+
+    // 3. Adversarial Sabotage 1: L0 @axiom mutation -> rejected by opt.axiom_drift
+    {
+        waveopt::OptConfig sc = cfg;
+        sc.sabotage = waveopt::SabotageKind::AxiomMutation;
+        const auto sr = waveopt::superoptimize_unit(dsp_ir, sc);
+        check(sr.ok && sr.candidates.size() == 2 && !sr.candidates[1].verified && sr.candidates[1].reject_code == "opt.axiom_drift",
+              "sabotage AxiomMutation rejected with opt.axiom_drift (got '" +
+                  (sr.candidates.size() > 1 ? sr.candidates[1].reject_code : std::string("none")) + "')");
+        ++passed;
+    }
+
+    // 4. Adversarial Sabotage 2: Unsound FMA contraction under strict_ieee -> rejected by JOT-HYBRID/8 Tier 1
+    {
+        waveopt::OptConfig sc = cfg;
+        sc.sabotage = waveopt::SabotageKind::UnsoundFmaStrictIeee;
+        const auto sr = waveopt::superoptimize_unit(*strict_ir, sc);
+        check(sr.ok && sr.candidates.size() == 2 && !sr.candidates[1].verified && sr.candidates[1].reject_code == "opt.hybrid_rejected",
+              "sabotage UnsoundFmaStrictIeee rejected with opt.hybrid_rejected (got '" +
+                  (sr.candidates.size() > 1 ? sr.candidates[1].reject_code : std::string("none")) + "')");
+        ++passed;
+    }
+
+    // 5. Adversarial Sabotage 3: Dropping proof.affine_bounds -> rejected by verify_ir / JOT-HYBRID/8
+    {
+        waveopt::OptConfig sc = cfg;
+        sc.sabotage = waveopt::SabotageKind::DropBoundsProof;
+        const auto sr = waveopt::superoptimize_unit(dsp_ir, sc);
+        check(sr.ok && sr.candidates.size() == 2 && !sr.candidates[1].verified &&
+                  (sr.candidates[1].reject_code == "opt.ir_rejected" || sr.candidates[1].reject_code == "opt.hybrid_rejected"),
+              "sabotage DropBoundsProof rejected (got '" +
+                  (sr.candidates.size() > 1 ? sr.candidates[1].reject_code : std::string("none")) + "')");
+        ++passed;
+    }
+
+    // 6. Adversarial Sabotage 4: Wrong algebraic constant rewrite (memory-safe, wrong math) -> caught by live W^X diff oracle!
+    {
+        waveopt::OptConfig sc = cfg;
+        sc.sabotage = waveopt::SabotageKind::WrongAlgebraicRewrite;
+        const auto sr = waveopt::superoptimize_unit(dsp_ir, sc);
+        check(sr.ok && sr.candidates.size() == 2 && !sr.candidates[1].verified && sr.candidates[1].reject_code == "opt.diff_mismatch",
+              "sabotage WrongAlgebraicRewrite caught by live differential oracle opt.diff_mismatch (got '" +
+                  (sr.candidates.size() > 1 ? sr.candidates[1].reject_code : std::string("none")) + "')");
+        ++passed;
+    }
+
+    std::printf("[7.3/v0.1.7] %d passed, 0 failed (JOT-SUPEROPT/1: stmts %u->%u, insts %u->%u, code %u->%u B, speedup=%.2fx + 4/4 sabotage rejections)\n",
+                passed, base.wave_stmts, win.wave_stmts, base.inst_count, win.inst_count, base.code_bytes, win.code_bytes, R.speedup);
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -1969,6 +2131,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(74, "v0.1.6 Standalone Zero-Libc AOT (pe-exe + elf-exe): Native mmap, Lock-Free Atomics & Parallel BF16", [] {
         test_phase_7_2_v016();
+    });
+    suite(75, "v0.1.7 AI-Driven Proof-Carrying @wave Superoptimizer (JOT-SUPEROPT/1) & 4/4 Sabotage Rejection", [] {
+        test_phase_7_3_v017();
     });
 }
 

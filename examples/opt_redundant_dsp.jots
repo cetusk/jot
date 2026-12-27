@@ -1,0 +1,67 @@
+@module opt_redundant_dsp_mod
+@unit opt_redundant_dsp
+@cap.grant(none)
+
+@axiom spec(N:u64, X:region<f32,N>, Y:region_mut<f32,N>) -> u64 {
+  fp.mode(bounded_reassoc, ftz_daz=off)
+  axiom.grounding(dim: X -> Y, oracle: spec(0, X, Y) == 0)
+  req region.disjoint(X, Y)
+  req proof.align(X, 32)
+  req proof.align(Y, 32)
+  req proof.size(N <= 65536)
+  req proof.zero_alloc()
+  ensures writes(Y)
+  ensures forall(i in 0..N: abs(real(Y'[i]) - real(Y_exact[i])) <= gamma_f32(16) * (abs(real(X[i])) + 1))
+}
+
+@topology topo(N, X, Y) {
+  tier.residency(X, l2_stream)
+  tier.residency(Y, l2_stream)
+  layout.synthesize(X, contiguous<align=32>)
+  layout.synthesize(Y, contiguous<align=32>)
+  core.pin(pcore, efficiency_class > 0)
+}
+
+@wave pipe<W=1>(N, X, Y) verifies_algebraic(spec) {
+  %c0:u64 = const.u64(0)
+  %c1:u64 = const.u64(1)
+  %c4:u64 = const.u64(4)
+  %c8:u64 = const.u64(8)
+  %z0:u64 = iadd(%c0, 0)
+  %one_fold:u64 = imul(%c1, 1)
+  %dead_k:u64 = imul(%c4, %c8)
+  %f0:f32 = const.f32(0.0)
+  %f1:f32 = const.f32(1.0)
+  %gain_a:f32 = const.f32(1.5)
+  %gain_b:f32 = const.f32(2.0)
+  %gain:f32 = fmul(%gain_a, %gain_b)
+  %bias:f32 = const.f32(0.25)
+  wave.for %i = 0 to N step 1 unroll(1) {
+    proof.terminates(steps = N)
+    proof.affine_bounds(%i < N)
+    %x:f32 = load.scalar<f32>(X, %i)
+    %x_id1:f32 = fmul(%x, %f1)
+    %x_id2:f32 = fadd(%x_id1, %f0)
+    %prod1:f32 = fmul(%x_id2, %gain)
+    %prod2:f32 = fmul(%x_id2, %gain)
+    %dead_f:f32 = fadd(%prod2, %bias)
+    %mac:f32 = fadd(%prod1, %bias)
+    %sq:f32 = fmul(%mac, %mac)
+    %out:f32 = fadd(%sq, %bias)
+    store.scalar(Y, %i, %out)
+  }
+  %idx_mul:u64 = imul(N, 8)
+  %idx_shr:u64 = bit.shr(%idx_mul, 3)
+  %idx_zero:u64 = isub(%idx_shr, %idx_shr)
+  %r0:u64 = iadd(%z0, %idx_zero)
+  %r1:u64 = imul(%r0, %one_fold)
+  wave.return(%r1)
+}
+
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(N=>rcx, X=>rdx, Y=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

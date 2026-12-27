@@ -22,6 +22,7 @@
 #include "jot_silicon_probe.hpp"
 #include "jot_stdlib.hpp"
 #include "jot_superopt.hpp"
+#include "jot_wave_superopt.hpp"
 #include "jot_tcb.hpp"
 #include "jot_x64_encoder.hpp"
 

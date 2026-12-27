@@ -823,6 +823,10 @@ void print_usage(FILE* f) {
     jot_io::println(f, "           Phase 4.9A: static baseline vs live-morphing (kernels/morph: StreamFilter, CacheTriad, RealTimeWave2D) + 5 live sabotage attempts");
     jot_io::println(f, "       jot morph --demo [--port <0..65535> (8765)] [--duration-sec <N>]");
     jot_io::println(f, "           live comparison dashboard on 127.0.0.1 only; --port 0: any free port (see the printed URL); ends on POST /api/shutdown or after N s");
+    jot_io::println(f, "       jot link <manifest.jotg> [--json] [--cache-dir <dir>] [--no-cache]");
+    jot_io::println(f, "           v0.1.5 JOT-COMP-CERT/1 compositional Merkle DAG proof linker with O(delta) incremental verification");
+    jot_io::println(f, "       jot opt <file.jots> [--write <out.jots>] [--iters <N>] [--bench-n <N>] [--no-unroll] [--no-fma] [--no-bench] [--json]");
+    jot_io::println(f, "           v0.1.7 AI-driven proof-carrying @wave superoptimizer (untrusted L1..L3 e-graph + JOT-CERT/6 + JOT-HYBRID/8 + live W^X diff)");
     jot_io::println(f, "       jot probe [--json]");
     jot_io::println(f, "           Live Silicon Physics Auto-Prober (CPUID topology, FMA latency / throughput, GEMM blocking)");
 }
@@ -2299,6 +2303,127 @@ int cmd_link(const std::string& manifest_path, bool json, const CacheOptions& co
     return c.verified ? 0 : 2;
 }
 
+// =====================================================================================
+// v0.1.7: Proof-Carrying @wave Superoptimizer (`jot opt <file.jots>`)
+// =====================================================================================
+int cmd_opt(const std::vector<std::string>& args, bool json) {
+    std::string file, write_path;
+    waveopt::OptConfig cfg;
+    for (size_t i = 1; i < args.size(); ++i) {
+        const std::string& a = args[i];
+        if ((a == "--write" || a == "-o" || a == "--iters" || a == "--bench-n") && i + 1 < args.size()) {
+            const std::string& v = args[++i];
+            if (a == "--write" || a == "-o") {
+                write_path = v;
+            } else if (a == "--iters") {
+                if (auto n = tcb_detail::parse_uint(v); n && *n >= 1 && *n <= 64) cfg.max_iters = uint32_t(*n);
+                else {
+                    jot_io::println(stderr, "jot opt: --iters expects 1..64");
+                    return 1;
+                }
+            } else if (a == "--bench-n") {
+                if (auto n = tcb_detail::parse_uint(v); n && *n >= 16 && *n <= 65536) cfg.bench_n = *n;
+                else {
+                    jot_io::println(stderr, "jot opt: --bench-n expects 16..65536");
+                    return 1;
+                }
+            }
+        } else if (a == "--no-unroll") {
+            cfg.allow_unroll = false;
+        } else if (a == "--no-fma") {
+            cfg.allow_fma = false;
+        } else if (a == "--no-bench") {
+            cfg.run_live_bench = false;
+        } else if (!a.starts_with("-") && file.empty()) {
+            file = a;
+        } else {
+            jot_io::println(stderr, "jot opt: unknown option '{}'", a);
+            print_usage(stderr);
+            return 1;
+        }
+    }
+    if (file.empty()) {
+        print_usage(stderr);
+        return 1;
+    }
+    auto ir = load_jots_with_imports(file);
+    if (!ir) {
+        note_parse_error(ir.error(), file);
+        if (json) jot_io::println("{}", JObj().add("result", jstr("ERROR")).add("error", jstr(ir.error().str())).str());
+        else jot_io::println(stderr, "jot opt: {}", ir.error().str());
+        return 1;
+    }
+    const waveopt::SuperoptResult R = waveopt::superoptimize_unit(*ir, cfg);
+    if (!R.ok) {
+        if (json) jot_io::println("{}", JObj().add("result", jstr("FAILED")).add("error", jstr(R.error)).str());
+        else jot_io::println(stderr, "jot opt: {}", R.error);
+        return 2;
+    }
+    const waveopt::OptCandidate& base = R.candidates[size_t(R.baseline_index)];
+    const waveopt::OptCandidate& win = R.candidates[size_t(R.winner_index)];
+    if (!write_path.empty()) {
+        const auto wr = write_files_atomically({{write_path, win.canonical_text}});
+        if (!wr) {
+            if (json) jot_io::println("{}", JObj().add("result", jstr("ERROR")).add("error", jstr(wr.error())).str());
+            else jot_io::println(stderr, "jot opt: {}", wr.error());
+            return 1;
+        }
+    }
+    if (json) {
+        JArr carr;
+        for (const auto& c : R.candidates) {
+            carr.add(JObj()
+                         .add("name", jstr(c.name))
+                         .add("passes", jstr(c.passes))
+                         .add("verified", c.verified ? "true" : "false")
+                         .add("wave_stmts", std::to_string(c.wave_stmts))
+                         .add("inst_count", std::to_string(c.inst_count))
+                         .add("code_bytes", std::to_string(c.code_bytes))
+                         .add("measured_ns", std::format("{:.2f}", c.measured_ns))
+                         .add("diff_ok", c.diff_ok ? "true" : "false")
+                         .add("reject_code", jstr(c.reject_code))
+                         .str());
+        }
+        jot_io::println("{}", JObj()
+                                  .add("schema", jstr(R.schema))
+                                  .add("unit", jstr(R.unit))
+                                  .add("axiom_digest", jstr(to_hex(R.base_axiom_digest)))
+                                  .add("winner", jstr(win.name))
+                                  .add("baseline_stmts", std::to_string(base.wave_stmts))
+                                  .add("winner_stmts", std::to_string(win.wave_stmts))
+                                  .add("baseline_insts", std::to_string(base.inst_count))
+                                  .add("winner_insts", std::to_string(win.inst_count))
+                                  .add("baseline_bytes", std::to_string(base.code_bytes))
+                                  .add("winner_bytes", std::to_string(win.code_bytes))
+                                  .add("speedup", std::format("{:.3f}", R.speedup))
+                                  .add("candidates_verified", std::to_string(R.candidates_verified))
+                                  .add("candidates_rejected", std::to_string(R.candidates_rejected))
+                                  .add("elapsed_ms", std::format("{:.2f}", R.total_ms))
+                                  .add("candidates", carr.str())
+                                  .add("result", jstr("VERIFIED"))
+                                  .str());
+        return 0;
+    }
+    jot_io::println("jot opt {}  ({})", file, R.schema);
+    jot_io::println("  unit={}  axiom_digest={}  elapsed={:.2f} ms", R.unit, to_hex(R.base_axiom_digest), R.total_ms);
+    for (size_t i = 0; i < R.candidates.size(); ++i) {
+        const auto& c = R.candidates[i];
+        const char* mark = (int(i) == R.winner_index) ? "*" : " ";
+        if (c.verified) {
+            jot_io::println("  {} {:16} stmts={:3} insts={:3} code={:4} B  time={:7.1f} ns  diff={}  [VERIFIED]",
+                            mark, c.name, c.wave_stmts, c.inst_count, c.code_bytes, c.measured_ns,
+                            c.diff_checked ? (c.diff_ok ? "OK" : "FAIL") : "n/a");
+        } else {
+            jot_io::println("    {:16} REJECTED ({}: {})", c.name, c.reject_code, c.reject_msg);
+        }
+    }
+    jot_io::println("  winner={}  stmts: {} -> {}  insts: {} -> {}  code: {} -> {} B  speedup={:.2f}x",
+                    win.name, base.wave_stmts, win.wave_stmts, base.inst_count, win.inst_count, base.code_bytes, win.code_bytes, R.speedup);
+    if (!write_path.empty()) jot_io::println("  wrote certified .jots -> {}", write_path);
+    jot_io::println("RESULT: VERIFIED  ({})", R.unit);
+    return 0;
+}
+
 std::filesystem::path find_examples() {
     namespace fs = std::filesystem;
     if (fs::exists(fs::path("examples") / "dot_f32.jots")) return "examples";
@@ -2400,6 +2525,7 @@ int main(int argc, char** argv) {
         }
         if (!bad_opt && args.size() == 2 && args[0] == "fmt") return cmd_fmt(args[1], json);
         if (!bad_opt && args.size() == 2 && args[0] == "link") return cmd_link(args[1], json, copt);
+        if (!bad_opt && !args.empty() && args[0] == "opt") return cmd_opt(args, json);
         if (!bad_opt && !args.empty() && args[0] == "view") return cmd_view(args, json);
         if (!bad_opt && !args.empty() && args[0] == "run") return cmd_run(args, json, copt);
         if (!bad_opt && !args.empty() && args[0] == "build") return cmd_build(args, json, copt);

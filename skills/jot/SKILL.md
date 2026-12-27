@@ -144,6 +144,8 @@ Top-level directives appear in canonical order: `@import` → `@module` → `@un
   - `jot::autodiff::synthesize_reverse_grad_jots(fwd_ir)` transforms pure differentiable `f32` `@wave` loops into standalone reverse-mode adjoint `.jots` units verified end-to-end by `verify_ir` + `JOT-CERT/6` + `JOT-HYBRID/8`.
 - **Compositional Merkle proof linking (`src/jot_compositional.hpp`, `jot link`)**:
   - Multi-unit `.jotg` manifests (`@graph`, `@node <id> <path>`, `@edge <from> -> <to> calls <k> [expect_axiom <hex>]`, `@budget wcet=<N> stack=<S> zero_alloc=<0|1> allow_caps=<csv>`) verify units in parallel behind HMAC-authenticated Merkle proof certificates (`JOT-COMP-CERT/1`), enforcing contract digest pinning, DAG acyclicity, capability attenuation, transitive `zero_alloc`, compositional WCET sum, and max stack depth with $O(\Delta)$ incremental re-verification on `L1..L3` rewrites. See `examples/comp_rt_pipeline.jotg`.
+- **Proof-carrying `@wave` superoptimizer (`src/jot_wave_superopt.hpp`, `jot opt`)**:
+  - `jot opt <file.jots> [--write <out.jots>] [--json]` runs an untrusted multi-pass E-graph / algebraic / CSE / DCE / FMA / loop-unroll / cache-residency re-synthesizer (`JOT-SUPEROPT/1`) gated by bit-identical `compute_axiom_digest`, `verify_ir`, `JOT-CERT/6`, `JOT-HYBRID/8`, and live W^X differential equivalence + interleaved host timing. See `examples/opt_redundant_dsp.jots`.
 
 ## Real TCB / Verifier Diagnostics Reference
 

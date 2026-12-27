@@ -6,6 +6,22 @@
 
 ---
 
+## [v0.1.7] - 2026-12-28 — AI 駆動・証明付き `@wave` 超最適化器 (`JOT-SUPEROPT/1` / `jot opt`)
+
+`v0.1.7` では、`jot` の設計原則である「**最適化を TCB から完全分離し、いつでも破棄・再合成できる構造（Removable Optimization by Construction）**」を任意の `.jots` ユニットに対して実用化しました。E-graph 代数簡約・FMA 縮約・ループ展開／キャッシュ階層探索を行う超最適化器そのものを完全に「信頼しない生成器（Untrusted Generator）」として扱い、`L0 @axiom` の暗号ダイジェスト保持・`verify_ir`・`JOT-CERT/6`・`JOT-HYBRID/8`・実機 W^X 差分等価検証をすべて突破し、かつ実シリコン計測で優位な候補のみを昇格させます。
+
+### 主な変更点
+
+- **非信頼 E-graph & スケジュール再合成エンジン (`JOT-SUPEROPT/1`)**（`src/jot_wave_superopt.hpp`）:
+  `jot::waveopt::superoptimize_unit` を実装しました。スコープ跨ぎ定数畳み込み（`u64`/`f32`/`f64`）、代数恒等式（`+0`・`*1`・`*0`・`x-x`）、2 べき強度低減（`imul`/`udiv.checked`/`urem.checked` → `bit.shl`/`bit.shr`/`bit.and`）、局所 SSA CSE・コピー伝播・死コード除去、`fp.mode(bounded_reassoc)` 許可下の `fmul`+`fadd` → `ffma` 縮約、ループ展開探索（`unroll(2)` / `unroll(4)`）、`tier.residency` スケジュール変異を反復飽和させます。
+- **4 段階ゼロトラスト証明ゲート＋実機 W^X 差分等価オラクル**:
+  合成された全候補を正規化 `.jots` テキストから再パースした上で、(1) `compute_axiom_digest` による `L0` 契約のビット一致固定（`opt.axiom_drift`）、(2) `verify_ir` 静的契約検証、(3) `JOT-CERT/6` 機械語 TCB 認証、(4) `JOT-HYBRID/8` 3 層ハイブリッド検証、(5) W^X RX 実機ロード後の差分等価検証（`strict_ieee`/整数はビット完全一致 `0.0`、`bounded_reassoc` は厳格な相対誤差上限、不一致は `opt.diff_mismatch`）およびインターリーブ計測を独立に実行します。
+- **`jot opt` CLI & 実証 DSP カーネル**（`src/jot_main.cpp`, `examples/opt_redundant_dsp.jots`）:
+  `jot opt <file.jots> [--write <out.jots>] [--iters N] [--bench-n N] [--no-unroll] [--no-fma] [--no-bench] [--json]` を追加しました。`examples/opt_redundant_dsp.jots` に対して 100 ms 未満で文数を `32 -> 11`（非展開 x86-64 機械語を `41 -> 23` 命令・`196 -> 106 B`）へ圧縮しつつ、独立検証済みの 4 倍展開 FMA スケジュールにより Windows / Linux 実機で **約 1.38〜1.39 倍の実測高速化** を達成しています。
+- **検証**: 敵対的テスト **Suite 75**（`6/6 PASS`、Windows MSVC `/W4 /WX` & Linux GCC `-Wall -Wextra -Werror` 警告 0）を追加し、`bounded_reassoc` および `strict_ieee`（誤差 `0.0` 完全一致）の両方での最適化実証と、**4 種のサボタージュ攻撃の 4/4 完全拒否**（`@axiom` 改変 → `opt.axiom_drift`、`strict_ieee` への不正 FMA 縮約 → `opt.hybrid_rejected`、境界証明の削除 → `opt.ir_rejected`/`opt.hybrid_rejected`、メモリ安全だが演算が誤った定数改変 → `opt.diff_mismatch`）を実証しました。
+
+---
+
 ## [v0.1.6] - 2026-12-28 — スタンドアロン・ゼロ libc AOT 機能拡張（`mmap`・ロックフリー原子命令・並列 BF16）
 
 `v0.1.6` では、読み取り専用メモリマップ I/O（`cap.mmap_*`）およびハードウェア・ロックフリー原子演算（`cap.atomic_*`）を、`jot` のリンカ不要・ゼロ libc スタンドアロン実行ファイル（Windows `pe-exe` / Linux 静的 PIE `elf-exe`）へネイティブ統合しました。これにより、形式検証済みの純粋 `.jots` AI・システムアプリが C++ ホストも `libc` も一切使わない約 12〜13 KiB の単一バイナリとして動作し、大容量重みファイルの `mmap` 読み込み・OS ワーカースレッド並列 BF16 展開（`cap.parallel_for`）・`lock xadd`/`lock cmpxchg` 同期を完結できます。既存の Stage 1 不動点バイナリには 1 バイトの影響も与えません。

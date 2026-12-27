@@ -6,6 +6,22 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.1.7] - 2026-12-28 — AI-Driven Proof-Carrying `@wave` Superoptimizer (`JOT-SUPEROPT/1` / `jot opt`)
+
+`v0.1.7` operationalizes `jot`'s **Removable Optimization by Construction** architecture across arbitrary `.jots` units. Instead of trusting complex compiler optimization passes inside a monolithic TCB, `jot opt` treats its entire E-graph algebraic rewriter, FMA contractor, and loop/cache schedule explorer as completely untrusted—promoting a re-synthesized `L1..L3` candidate only after it preserves the cryptographic `L0 @axiom` digest, passes independent `verify_ir` + `JOT-CERT/6` + `JOT-HYBRID/8` verification, matches the baseline under live W^X differential execution, and beats the baseline on real host silicon timing.
+
+### Highlights
+
+- **Untrusted E-Graph & Schedule Re-Synthesizer (`JOT-SUPEROPT/1`)** (`src/jot_wave_superopt.hpp`):
+  Added `jot::waveopt::superoptimize_unit`, an iterative multi-pass `L1..L3` re-synthesizer supporting cross-scope constant folding (`u64`/`f32`/`f64`), algebraic identities (`+0`, `*1`, `*0`, `x-x`), power-of-2 strength reduction (`imul`/`udiv.checked`/`urem.checked` → `bit.shl`/`bit.shr`/`bit.and`), local SSA common subexpression elimination, copy propagation, dead SSA elimination, `fp.mode(bounded_reassoc)`-gated `fmul`+`fadd` → `ffma` contraction, loop unroll search (`unroll(2)` / `unroll(4)`), and `tier.residency` schedule exploration.
+- **Zero-Trust 4-Stage Proof Gate + Live W^X Differential Oracle**:
+  Every synthesized candidate is re-parsed from its canonical `.jots` text and audited through (1) bit-identical `compute_axiom_digest` L0 contract pinning (`opt.axiom_drift`), (2) `verify_ir` static bounds/aliasing checks, (3) `JOT-CERT/6` machine-code TCB certification, (4) `JOT-HYBRID/8` 3-tier verification, and (5) live W^X RX differential equivalence (`opt.diff_mismatch`, exact bitwise equality under `strict_ieee` / integer ops, tight relative bound under `bounded_reassoc`) plus interleaved `steady_clock` host benchmarking.
+- **`jot opt` CLI & Flagship DSP Benchmark Unit** (`src/jot_main.cpp`, `examples/opt_redundant_dsp.jots`):
+  Added `jot opt <file.jots> [--write <out.jots>] [--iters N] [--bench-n N] [--no-unroll] [--no-fma] [--no-bench] [--json]`. On `examples/opt_redundant_dsp.jots`, `jot opt` compresses statements `32 -> 11` (and non-unrolled x86-64 code `41 -> 23` instructions, `196 -> 106 B`) while discovering an independently verified 4x-unrolled FMA schedule delivering **~1.38–1.39× measured speedup** on both Windows and Linux in `< 100 ms`.
+- **Verification**: Added adversarial **Suite 75** (`6/6 PASS` on Windows MSVC `/W4 /WX` and Linux GCC `-Wall -Wextra -Werror`), confirming end-to-end optimization on both `bounded_reassoc` and `strict_ieee` kernels (exact `0.0` diff) plus **4/4 fail-closed sabotage rejections** (`AxiomMutation` → `opt.axiom_drift`, `UnsoundFmaStrictIeee` → `opt.hybrid_rejected`, `DropBoundsProof` → `opt.ir_rejected`/`opt.hybrid_rejected`, and memory-safe `WrongAlgebraicRewrite` → `opt.diff_mismatch`).
+
+---
+
 ## [v0.1.6] - 2026-12-28 — Standalone Zero-Libc AOT Parity (`mmap`, Lock-Free Atomics & Parallel BF16)
 
 `v0.1.6` brings read-only memory-mapped file I/O (`cap.mmap_*`) and hardware lock-free atomics (`cap.atomic_*`) directly into `jot`'s zero-linker, zero-libc standalone executables (`--format pe-exe` on Windows and static PIE `--format elf-exe` on Linux). Certified pure-`.jots` AI and systems applications can now map large read-only weight or asset files, decode BF16 tensors across OS worker threads via `cap.parallel_for`, and coordinate shared counters with hardware `lock xadd`/`lock cmpxchg` inside self-contained ~12–13 KiB binaries with no C++ host, no `libc`, and zero byte perturbation to existing Stage 1 fixed-point binaries.
