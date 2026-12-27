@@ -9,6 +9,9 @@
   const $ = id => typeof document !== 'undefined' ? document.getElementById(id) : null;
   const enc = new TextEncoder(), dec = new TextDecoder();
   const sys = () => window.jotOsSys;
+  const icApp = (id, sz = 24) => (window.jotIcons ? window.jotIcons.app(id, sz) : '◇');
+  const icUi = (name, sz = 14) => (window.jotIcons ? window.jotIcons.ui(name, sz) : '');
+  const icFile = (name, sz = 15) => (window.jotIcons ? window.jotIcons.file(name, sz) : '▤');
 
   const DCMD = {
     NOOP: 0, BOOT: 1, SLOT_SET: 2, TICK: 3, IPC_GRANT: 4, IPC_SEND: 5,
@@ -560,7 +563,8 @@
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'ctx-item' + (it.danger ? ' danger' : '');
-      b.innerHTML = '<span>' + (it.icon || '') + ' ' + it.label + '</span>' + (it.hint ? '<kbd>' + it.hint + '</kbd>' : '');
+      const icHtml = it.uiIcon ? icUi(it.uiIcon, 14) : (it.icon ? '<span class="ctx-glyph">' + it.icon + '</span>' : '');
+      b.innerHTML = '<span class="ctx-lbl">' + icHtml + '<span>' + it.label + '</span></span>' + (it.hint ? '<kbd>' + it.hint + '</kbd>' : '');
       b.onclick = e => { e.stopPropagation(); hideContextMenu(); if (it.action) it.action(); };
       return b;
     }));
@@ -574,20 +578,20 @@
 
   function desktopContextItems() {
     return [
-      { icon: '▤', label: 'New Note', action: () => { const p = vfsWrite('/home/Documents/Note_' + (Object.keys(vfs).length + 1) + '.txt', ''); openNotesWindow(p); } },
-      { icon: '◫', label: 'New Folder', action: () => { vfsMkdir(vfsCwd + '/Folder_' + (vfsDirs().length + 1)); openFilesWindow(); } },
-      { icon: '↓', label: 'Import File from Local PC…', action: () => importLocalFilesToVfs(vfsCwd) },
+      { uiIcon: 'file-md', label: 'New Note', action: () => { const p = vfsWrite('/home/Documents/Note_' + (Object.keys(vfs).length + 1) + '.md', '# New Note\n\n'); openNotesWindow(p); } },
+      { uiIcon: 'folder-plus', label: 'New Folder', action: () => { vfsMkdir(vfsCwd + '/Folder_' + (vfsDirs().length + 1)); openFilesWindow(); } },
+      { uiIcon: 'download', label: 'Import File from Local PC…', action: () => importLocalFilesToVfs(vfsCwd) },
       { sep: true },
-      { icon: '>_', label: 'Open Terminal', hint: 'Shell', action: () => openApp('terminal') },
-      { icon: '✦', label: 'AI Hub · Scan & Create App', action: () => openApp('ai') },
-      { icon: '◈', label: 'Resource Monitor', action: () => openApp('monitor') },
-      { icon: '⏣', label: 'Devices & Interfaces', action: () => openApp('devices') },
+      { uiIcon: 'terminal', label: 'Open Terminal', hint: 'Shell', action: () => openApp('terminal') },
+      { uiIcon: 'sparkles', label: 'AI Assistant · Chat & Build', action: () => openApp('ai') },
+      { uiIcon: 'activity', label: 'Resource Monitor', action: () => openApp('monitor') },
+      { uiIcon: 'cpu', label: 'Devices & Interfaces', action: () => openApp('devices') },
       { sep: true },
-      { icon: '⊞', label: 'Arrange Windows (Grid)', action: () => arrangeWindows('grid') },
-      { icon: '❐', label: 'Cascade Windows', action: () => arrangeWindows('cascade') },
-      { icon: '◐', label: 'Next Theme (' + currentTheme + ')', action: () => { const next = THEMES[(THEMES.indexOf(currentTheme) + 1) % THEMES.length]; setTheme(next); notify('Theme: ' + next, 'ok'); } },
+      { uiIcon: 'grid', label: 'Arrange Windows (Grid)', action: () => arrangeWindows('grid') },
+      { uiIcon: 'layers', label: 'Cascade Windows', action: () => arrangeWindows('cascade') },
+      { uiIcon: 'sun', label: 'Next Theme (' + currentTheme + ')', action: () => { const next = THEMES[(THEMES.indexOf(currentTheme) + 1) % THEMES.length]; setTheme(next); notify('Theme: ' + next, 'ok'); } },
       { sep: true },
-      { icon: '🔒', label: 'Seal & Save Workspace', action: () => saveVault(false) },
+      { uiIcon: 'lock', label: 'Seal & Save Workspace', action: () => saveVault(false) },
     ];
   }
 
@@ -675,16 +679,16 @@
     el.style.zIndex = String(++topZ);
 
     const safeTag = opts.kind === 'wasm'
-      ? '<button type="button" class="win-safe-tag" title="Mathematically verified safe & crash-proof. Click to auto-optimize with AI.">🔒 Proven Safe</button>'
+      ? '<button type="button" class="win-safe-tag" title="Mathematically verified safe & crash-proof. Click to auto-optimize with AI.">' + icUi('shield-ok', 11) + '<span>Proven Safe</span></button>'
       : '';
 
     el.innerHTML =
       '<div class="jot-win-bar">' +
-        '<div class="jot-win-id"><span class="win-glyph">' + (opts.icon || '◇') + '</span><b class="win-name"></b>' + safeTag + '</div>' +
+        '<div class="jot-win-id"><span class="win-glyph">' + icApp(opts.appId || opts.id, 17) + '</span><b class="win-name"></b>' + safeTag + '</div>' +
         '<div class="jot-win-ctrls">' +
-          '<button type="button" class="wc" data-w="min" title="Minimize">−</button>' +
-          '<button type="button" class="wc" data-w="max" title="Maximize / Restore">▢</button>' +
-          '<button type="button" class="wc wc-x" data-w="close" title="Close">×</button>' +
+          '<button type="button" class="wc" data-w="min" title="Minimize">' + icUi('min', 12) + '</button>' +
+          '<button type="button" class="wc" data-w="max" title="Maximize / Restore">' + icUi('max', 11) + '</button>' +
+          '<button type="button" class="wc wc-x" data-w="close" title="Close">' + icUi('close', 12) + '</button>' +
         '</div>' +
       '</div>' +
       '<div class="jot-win-body"></div>' +
@@ -913,12 +917,12 @@
           '<div class="wasm-win-foot">' +
             '<span id="desk-win-meta-' + slotIdx + '" class="dim wasm-win-meta">60 FPS · 1 us</span>' +
             '<div class="wasm-foot-btns">' +
-              '<button type="button" class="xs wasm-gpu-pill" data-act="gpu" title="Toggle Hardware WebGL2 GPU HDR Renderer vs Raw CPU Software Framebuffer">⚡ GPU</button>' +
-              '<button type="button" class="ghost xs" data-act="controls" title="Show Keyboard / Mouse / Gamepad controls">🎮</button>' +
-              '<button type="button" class="ghost xs" data-act="source" title="Inspect & edit verified .jots source in Editor">&lt;/&gt;</button>' +
-              '<button type="button" class="ghost xs" data-act="restart" title="Restart app from initial state">↺</button>' +
-              '<button type="button" class="ghost xs" data-act="pause">Pause</button>' +
-              '<button type="button" class="xs" data-act="opt" title="Ask connected AI to optimize this running app">⚡</button>' +
+              '<button type="button" class="xs wasm-gpu-pill ic-btn" data-act="gpu" title="Toggle Hardware WebGL2 GPU HDR Renderer vs Raw CPU Software Framebuffer">' + icUi('zap', 12) + '<span>GPU</span></button>' +
+              '<button type="button" class="ghost xs ic-btn" data-act="controls" title="Show Keyboard / Mouse / Gamepad controls">' + icUi('gamepad', 13) + '</button>' +
+              '<button type="button" class="ghost xs ic-btn" data-act="source" title="Inspect & edit verified .jots source in Editor">' + icUi('code', 13) + '</button>' +
+              '<button type="button" class="ghost xs ic-btn" data-act="restart" title="Restart app from initial state">' + icUi('rotate-ccw', 12) + '</button>' +
+              '<button type="button" class="ghost xs ic-btn" data-act="pause">' + icUi('pause', 11) + '<span>Pause</span></button>' +
+              '<button type="button" class="xs ic-btn" data-act="opt" title="Ask connected AI to optimize this running app">' + icUi('sparkles', 12) + '</button>' +
             '</div>' +
           '</div>' +
         '</div>';
@@ -936,7 +940,7 @@
         hudCv.hidden = !useGpu;
         cv.hidden = useGpu;
         if (gpuBtn) {
-          gpuBtn.textContent = useGpu ? '⚡ GPU' : 'CPU';
+          gpuBtn.innerHTML = useGpu ? (icUi('zap', 12) + '<span>GPU</span>') : '<span>CPU</span>';
           gpuBtn.classList.toggle('cpu-mode', !useGpu);
         }
       };
@@ -1121,7 +1125,7 @@
     if (w) {
       w.el.classList.toggle('paused-win', s.state === 2);
       const b = w.bodyEl.querySelector('[data-act="pause"]');
-      if (b) b.textContent = s.state === 2 ? 'Resume' : 'Pause';
+      if (b) b.innerHTML = s.state === 2 ? (icUi('play', 11) + '<span>Resume</span>') : (icUi('pause', 11) + '<span>Pause</span>');
       const ov = $('desk-pause-ov-' + slotIdx);
       if (ov) ov.hidden = s.state !== 2;
     }
@@ -1226,13 +1230,13 @@
       win.bodyEl.dataset.wired = '1';
       win.bodyEl.innerHTML =
         '<div class="app-toolbar">' +
-          '<button type="button" class="ghost xs" id="fl-up">↑ Up</button>' +
+          '<button type="button" class="ghost xs ic-btn" id="fl-up">' + icUi('arrow-up', 12) + '<span>Up</span></button>' +
           '<div id="fl-cwd" class="fl-crumbs"></div>' +
           '<input id="fl-filter" class="os-sel fl-filter" type="search" placeholder="Filter files…">' +
-          '<button type="button" class="xs" id="fl-new-txt">+ Note</button>' +
-          '<button type="button" class="xs" id="fl-new-jots">+ .jots App</button>' +
-          '<button type="button" class="xs" id="fl-new-dir">+ Folder</button>' +
-          '<button type="button" class="primary xs" id="fl-import">↓ Import PC</button>' +
+          '<button type="button" class="xs ic-btn" id="fl-new-txt">' + icUi('file-md', 12) + '<span>Note</span></button>' +
+          '<button type="button" class="xs ic-btn" id="fl-new-jots">' + icUi('zap', 12) + '<span>.jots</span></button>' +
+          '<button type="button" class="xs ic-btn" id="fl-new-dir">' + icUi('folder-plus', 12) + '<span>Folder</span></button>' +
+          '<button type="button" class="primary xs ic-btn" id="fl-import">' + icUi('download', 12) + '<span>Import PC</span></button>' +
         '</div>' +
         '<div class="fl-split">' +
           '<aside class="fl-side" id="fl-dirs"></aside>' +
@@ -1278,7 +1282,7 @@
     const pv = $('fl-preview');
     if (!pv) return;
     if (!filePath) {
-      pv.innerHTML = '<div class="fl-pv-empty"><div class="fl-pv-glyph">◫</div><b>No file selected</b><p class="dim xs-note">Click any file to inspect its contents, verify .jots code, rename, or download to your PC.</p></div>';
+      pv.innerHTML = '<div class="fl-pv-empty"><div class="fl-pv-glyph">' + icApp('files', 36) + '</div><b>No file selected</b><p class="dim xs-note">Click any file to inspect its contents, verify .jots code, rename, or download to your PC.</p></div>';
       return;
     }
     const ro = isReadOnlyPath(filePath);
@@ -1297,34 +1301,35 @@
       '<div class="fl-pv-actions" id="fl-pv-acts"></div>' +
       '<div class="fl-pv-rename" id="fl-pv-ren" hidden><input id="fl-pv-ren-in" class="os-sel" type="text"><button type="button" class="primary xs" id="fl-pv-ren-ok">Save</button><button type="button" class="ghost xs" id="fl-pv-ren-no">Cancel</button></div>' +
       '<pre class="fl-pv-code" id="fl-pv-code"></pre>';
-    pv.querySelector('.fl-pv-ic').textContent = fileIconForName(name);
+    pv.querySelector('.fl-pv-ic').innerHTML = icFile(name, 16);
     pv.querySelector('#fl-pv-name').textContent = name;
     pv.querySelector('#fl-pv-meta').textContent = filePath + ' · ' + txt.length + ' B · ' + lines + ' lines' + (ro ? ' · Read-Only System' : ' · SHA-256 Vault');
     pv.querySelector('#fl-pv-code').textContent = txt.slice(0, 3200) + (txt.length > 3200 ? '\n… (' + (txt.length - 3200) + ' more chars)' : '');
 
     const acts = pv.querySelector('#fl-pv-acts');
-    const addBtn = (label, cls, fn) => {
+    const addBtn = (iconName, label, cls, fn) => {
       const b = document.createElement('button');
-      b.type = 'button'; b.className = cls; b.textContent = label;
+      b.type = 'button'; b.className = cls + ' ic-btn';
+      b.innerHTML = (iconName ? icUi(iconName, 12) : '') + '<span>' + label + '</span>';
       b.onclick = fn;
       acts.appendChild(b);
     };
-    addBtn('▤ Open in Editor', 'primary xs', () => openNotesWindow(filePath));
+    addBtn('edit', 'Open in Editor', 'primary xs', () => openNotesWindow(filePath));
     if (name.toLowerCase().endsWith('.jots')) {
-      addBtn('▶ Verify & Run', 'good xs', () => runJotsFromPath(filePath, txt));
+      addBtn('play', 'Verify & Run', 'good xs', () => runJotsFromPath(filePath, txt));
     }
     if (/\.(html?|md)$/i.test(name) && !ro) {
-      addBtn('🌐 Browser', 'xs', () => openBrowserWindow('jot://vfs' + filePath));
+      addBtn('globe', 'Browser', 'xs', () => openBrowserWindow('jot://vfs' + filePath));
     }
     if (!ro) {
-      addBtn('✎ Rename', 'ghost xs', () => {
+      addBtn('edit', 'Rename', 'ghost xs', () => {
         const box = pv.querySelector('#fl-pv-ren'), inp = pv.querySelector('#fl-pv-ren-in');
         box.hidden = false; inp.value = name; inp.focus(); inp.select();
       });
     }
-    addBtn('↑ Download', 'ghost xs', () => { if (sys()) sys().downloadLocalFile(name, txt); notify('Downloaded ' + name, 'ok'); });
+    addBtn('upload', 'Download', 'ghost xs', () => { if (sys()) sys().downloadLocalFile(name, txt); notify('Downloaded ' + name, 'ok'); });
     if (!ro) {
-      addBtn('× Delete', 'ghost xs', () => {
+      addBtn('trash', 'Delete', 'ghost xs', () => {
         vfsDelete(filePath);
         filesSelectedPath = '';
         saveVault(true);
@@ -1371,16 +1376,18 @@
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'fl-dir-btn' + (d === vfsCwd ? ' on' : '');
-      b.textContent = '📁 ' + d.replace(/^\/home\/?/, 'home/');
+      b.innerHTML = icUi('folder', 13) + '<span></span>';
+      b.querySelector('span').textContent = d.replace(/^\/home\/?/, 'home/');
       b.onclick = () => { vfsCwd = d; filesSelectedPath = ''; renderFilesWindow(); };
       sideNodes.push(b);
     }
     sideNodes.push(mkHdr('SYSTEM (READ-ONLY)'));
-    for (const [d, lbl] of [['/apps', '📦 /apps (Built-in .jots)'], ['/lib', '📚 /lib (Verified Stdlib)']]) {
+    for (const [d, ic, lbl] of [['/apps', 'package', '/apps (Built-in .jots)'], ['/lib', 'book', '/lib (Verified Stdlib)']]) {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'fl-dir-btn' + (d === vfsCwd ? ' on' : '');
-      b.textContent = lbl;
+      b.innerHTML = icUi(ic, 13) + '<span></span>';
+      b.querySelector('span').textContent = lbl;
       b.onclick = () => { vfsCwd = d; filesSelectedPath = ''; renderFilesWindow(); };
       sideNodes.push(b);
     }
@@ -1405,7 +1412,7 @@
       if (q && !d.toLowerCase().includes(q)) continue;
       const row = document.createElement('div');
       row.className = 'fl-row';
-      row.innerHTML = '<span>📁 <b></b></span><span class="dim">folder</span>';
+      row.innerHTML = '<span class="fl-row-l">' + icUi('folder', 15, 'ic-jots') + '<b></b></span><span class="dim">folder</span>';
       row.querySelector('b').textContent = d;
       row.onclick = () => { vfsCwd = normPath(vfsCwd + '/' + d, '/home'); filesSelectedPath = ''; renderFilesWindow(); };
       rows.push(row);
@@ -1415,7 +1422,9 @@
       const row = document.createElement('div');
       row.className = 'fl-row' + (filesSelectedPath === f.path ? ' sel' : '');
       const left = document.createElement('span');
-      left.textContent = fileIconForName(f.name) + ' ' + f.name;
+      left.className = 'fl-row-l';
+      left.innerHTML = icFile(f.name, 15) + '<span></span>';
+      left.querySelector('span').textContent = f.name;
       const right = document.createElement('span');
       right.className = 'dim';
       right.textContent = f.bytes ? (f.bytes + ' B') : (f.tag || 'jots');
@@ -1498,8 +1507,9 @@
         const b = document.createElement('div');
         b.className = 'nt-tab' + (t.path === activeNotePath ? ' on' : '');
         const lbl = document.createElement('span');
-        lbl.className = 'nt-tab-lbl';
-        lbl.textContent = fileIconForName(t.path) + ' ' + t.path.split('/').pop() + (dirty ? ' ●' : '');
+        lbl.className = 'nt-tab-lbl ic-btn';
+        lbl.innerHTML = icFile(t.path, 13) + '<span></span>';
+        lbl.querySelector('span').textContent = t.path.split('/').pop() + (dirty ? ' ●' : '');
         const xb = document.createElement('button');
         xb.type = 'button'; xb.className = 'nt-tab-x'; xb.textContent = '×';
         xb.title = 'Close tab';
@@ -1558,17 +1568,17 @@
           '</select>' +
         '</div>' +
         '<div class="app-toolbar nt-toolbar">' +
-          '<button type="button" class="primary xs" id="nt-save" title="Save to SHA-256 Vault (Ctrl+S)">💾 Save</button>' +
-          '<button type="button" class="primary xs" id="nt-fork" hidden title="Copy read-only system file into /home/Apps to edit">⧉ Fork to /home</button>' +
-          '<button type="button" class="xs" id="nt-verify" hidden title="Run jotverify + jotc_wasm + JOT-WASM-CERT/1">🛡 Verify</button>' +
-          '<button type="button" class="good xs" id="nt-run" hidden title="Compile, prove safe & launch as a live Wasm window">▶ Build &amp; Run</button>' +
-          '<button type="button" class="xs" id="nt-md-btn" hidden title="Toggle side-by-side Markdown preview">👁 Preview</button>' +
-          '<button type="button" class="xs" id="nt-br-btn" hidden title="Open in jot Browser">🌐 Browser</button>' +
+          '<button type="button" class="primary xs ic-btn" id="nt-save" title="Save to SHA-256 Vault (Ctrl+S)">' + icUi('save', 12) + '<span>Save</span></button>' +
+          '<button type="button" class="primary xs ic-btn" id="nt-fork" hidden title="Copy read-only system file into /home/Apps to edit">' + icUi('fork', 12) + '<span>Fork to /home</span></button>' +
+          '<button type="button" class="xs ic-btn" id="nt-verify" hidden title="Run jotverify + jotc_wasm + JOT-WASM-CERT/1">' + icUi('shield-ok', 12) + '<span>Verify</span></button>' +
+          '<button type="button" class="good xs ic-btn" id="nt-run" hidden title="Compile, prove safe & launch as a live Wasm window">' + icUi('play', 11) + '<span>Build &amp; Run</span></button>' +
+          '<button type="button" class="xs ic-btn" id="nt-md-btn" hidden title="Toggle side-by-side Markdown preview">' + icUi('eye', 12) + '<span>Preview</span></button>' +
+          '<button type="button" class="xs ic-btn" id="nt-br-btn" hidden title="Open in jot Browser">' + icUi('globe', 12) + '<span>Browser</span></button>' +
           '<span class="spacer"></span>' +
-          '<button type="button" class="ghost xs" id="nt-find-btn" title="Find & Replace (Ctrl+F)">🔍 Find</button>' +
-          '<button type="button" class="ghost xs" id="nt-copy" title="Copy to Local PC Clipboard">Copy</button>' +
-          '<button type="button" class="ghost xs" id="nt-paste" title="Paste from Local PC Clipboard">Paste</button>' +
-          '<button type="button" class="ghost xs" id="nt-dl" title="Download file to Local PC">Export</button>' +
+          '<button type="button" class="ghost xs ic-btn" id="nt-find-btn" title="Find & Replace (Ctrl+F)">' + icUi('search', 12) + '<span>Find</span></button>' +
+          '<button type="button" class="ghost xs ic-btn" id="nt-copy" title="Copy to Local PC Clipboard">' + icUi('copy', 12) + '<span>Copy</span></button>' +
+          '<button type="button" class="ghost xs ic-btn" id="nt-paste" title="Paste from Local PC Clipboard">' + icUi('paste', 12) + '<span>Paste</span></button>' +
+          '<button type="button" class="ghost xs ic-btn" id="nt-dl" title="Download file to Local PC">' + icUi('upload', 12) + '<span>Export</span></button>' +
         '</div>' +
         '<div id="nt-findbar" class="nt-findbar" hidden>' +
           '<input id="nt-find-q" class="os-sel" type="text" placeholder="Find…">' +
@@ -2091,10 +2101,10 @@
       let tmFontPx = 12.5;
       win.bodyEl.innerHTML =
         '<div class="app-toolbar tm-toolbar">' +
-          '<button type="button" class="ghost xs" id="tm-copy" title="Copy selected text (or full output if nothing selected)">📋 Copy</button>' +
-          '<button type="button" class="ghost xs" id="tm-paste" title="Paste clipboard into command line">📥 Paste</button>' +
-          '<button type="button" class="ghost xs" id="tm-save" title="Save terminal log to /home/Documents">💾 Save Log</button>' +
-          '<button type="button" class="ghost xs" id="tm-clear" title="Clear terminal (Ctrl+L)">🧹 Clear</button>' +
+          '<button type="button" class="ghost xs ic-btn" id="tm-copy" title="Copy selected text (or full output if nothing selected)">' + icUi('copy', 12) + '<span>Copy</span></button>' +
+          '<button type="button" class="ghost xs ic-btn" id="tm-paste" title="Paste clipboard into command line">' + icUi('paste', 12) + '<span>Paste</span></button>' +
+          '<button type="button" class="ghost xs ic-btn" id="tm-save" title="Save terminal log to /home/Documents">' + icUi('save', 12) + '<span>Save Log</span></button>' +
+          '<button type="button" class="ghost xs ic-btn" id="tm-clear" title="Clear terminal (Ctrl+L)">' + icUi('trash', 12) + '<span>Clear</span></button>' +
           '<span class="spacer"></span>' +
           '<span class="dim xs-note" id="tm-hint">Select + Ctrl+C to copy</span>' +
           '<button type="button" class="ghost xs" id="tm-fm" title="Smaller font">A−</button>' +
@@ -2741,7 +2751,7 @@
     if (!chatHistory.length) {
       feed.innerHTML =
         '<div class="chat-empty">' +
-          '<div class="chat-empty-glyph">✦</div>' +
+          '<div class="chat-empty-glyph">' + icApp('ai', 44) + '</div>' +
           '<b>jot OS AI Assistant</b>' +
           '<p class="dim xs-note">普段の会話や操作相談から、「テトリスを作って」「電卓を入れて」といったアプリの作成・インストールまで、このままチャットで完結できます。</p>' +
         '</div>';
@@ -2812,7 +2822,8 @@
     instEl.replaceChildren(...(installed.length ? installed.map(p => {
       const card = document.createElement('div');
       card.className = 'pkg-card installed';
-      card.innerHTML = '<div class="pkg-top"><b>' + p.icon + ' ' + p.label + '</b><span class="ai-chip-st">● INSTALLED</span></div><div class="dim xs-note"></div><div class="pkg-btns"></div>';
+      card.innerHTML = '<div class="pkg-top"><b class="ic-btn">' + icApp(p.id, 22) + '<span></span></b><span class="ai-chip-st">● INSTALLED</span></div><div class="dim xs-note"></div><div class="pkg-btns"></div>';
+      card.querySelector('.pkg-top span').textContent = p.label;
       card.querySelector('.xs-note').textContent = p.desc;
       const btns = card.querySelector('.pkg-btns');
       const runB = document.createElement('button'); runB.type = 'button'; runB.className = 'primary xs'; runB.textContent = '▶ Launch';
@@ -2827,7 +2838,8 @@
     catEl.replaceChildren(...(catalog.length ? catalog.map(p => {
       const card = document.createElement('div');
       card.className = 'pkg-card';
-      card.innerHTML = '<div class="pkg-top"><b>' + p.icon + ' ' + p.label + '</b><span class="dim xs-note">Verified</span></div><div class="dim xs-note"></div><div class="pkg-btns"></div>';
+      card.innerHTML = '<div class="pkg-top"><b class="ic-btn">' + icApp(p.id, 22) + '<span></span></b><span class="dim xs-note">Verified</span></div><div class="dim xs-note"></div><div class="pkg-btns"></div>';
+      card.querySelector('.pkg-top span').textContent = p.label;
       card.querySelectorAll('.xs-note')[1].textContent = p.desc;
       const insB = document.createElement('button'); insB.type = 'button'; insB.className = 'xs'; insB.textContent = '+ Install & Launch';
       insB.onclick = () => installPackage(p.id, true);
@@ -2843,9 +2855,9 @@
       win.bodyEl.innerHTML =
         '<div class="ai-shell">' +
           '<div class="ai-tabs">' +
-            '<button type="button" class="ai-tab on" id="ai-tab-chat">💬 Chat &amp; Build</button>' +
-            '<button type="button" class="ai-tab" id="ai-tab-packages">📦 Apps &amp; Packages</button>' +
-            '<button type="button" class="ai-tab" id="ai-tab-engines">⚙ AI Engines</button>' +
+            '<button type="button" class="ai-tab ic-btn on" id="ai-tab-chat">' + icUi('chat', 13) + '<span>Chat &amp; Build</span></button>' +
+            '<button type="button" class="ai-tab ic-btn" id="ai-tab-packages">' + icUi('package', 13) + '<span>Apps &amp; Games</span></button>' +
+            '<button type="button" class="ai-tab ic-btn" id="ai-tab-engines">' + icUi('sliders', 13) + '<span>AI Engines</span></button>' +
             '<span class="spacer"></span>' +
             '<span id="ai-active-lbl" class="dim xs-note">Active: scanning…</span>' +
           '</div>' +
@@ -2855,9 +2867,9 @@
               '<input id="ai-hub-model-custom" class="os-sel" type="text" placeholder="Custom model ID…" hidden>' +
               '<label>Effort <select id="ai-hub-effort" class="os-sel"></select></label>' +
               '<span class="spacer"></span>' +
-              '<button type="button" class="ghost xs" id="ai-ctx-ed" title="Attach active Editor file to your next message">+ ▤ Editor</button>' +
-              '<button type="button" class="ghost xs" id="ai-ctx-tm" title="Attach recent Terminal output to your next message">+ &gt;_ Term</button>' +
-              '<button type="button" class="ghost xs" id="ai-chat-save" title="Save chat transcript as Markdown in /home/Documents">💾 Save</button>' +
+              '<button type="button" class="ghost xs ic-btn" id="ai-ctx-ed" title="Attach active Editor file to your next message">' + icUi('file-code', 12) + '<span>Editor</span></button>' +
+              '<button type="button" class="ghost xs ic-btn" id="ai-ctx-tm" title="Attach recent Terminal output to your next message">' + icUi('terminal', 12) + '<span>Term</span></button>' +
+              '<button type="button" class="ghost xs ic-btn" id="ai-chat-save" title="Save chat transcript as Markdown in /home/Documents">' + icUi('save', 12) + '<span>Save</span></button>' +
               '<button type="button" class="ghost xs" id="ai-chat-clear">New Chat</button>' +
             '</div>' +
             '<div id="ai-chat-feed" class="ai-chat-feed"></div>' +
@@ -4747,15 +4759,15 @@
         '<div class="br-shell">' +
           '<div id="br-tabbar" class="br-tabbar"></div>' +
           '<div class="br-nav">' +
-            '<button type="button" class="br-nav-btn" id="br-back" title="Back">←</button>' +
-            '<button type="button" class="br-nav-btn" id="br-fwd" title="Forward">→</button>' +
-            '<button type="button" class="br-nav-btn" id="br-reload" title="Reload">↻</button>' +
-            '<button type="button" class="br-nav-btn" id="br-home" title="Start Page">⌂</button>' +
+            '<button type="button" class="br-nav-btn ic-btn" id="br-back" title="Back">' + icUi('arrow-left', 13) + '</button>' +
+            '<button type="button" class="br-nav-btn ic-btn" id="br-fwd" title="Forward">' + icUi('arrow-right', 13) + '</button>' +
+            '<button type="button" class="br-nav-btn ic-btn" id="br-reload" title="Reload">' + icUi('refresh', 13) + '</button>' +
+            '<button type="button" class="br-nav-btn ic-btn" id="br-home" title="Start Page">' + icUi('home', 13) + '</button>' +
             '<form id="br-addr-form" class="br-addr-form"><input id="br-url" class="br-addr" type="text" autocomplete="off" spellcheck="false" placeholder="https://… , jot://home , or search…"></form>' +
-            '<button type="button" class="br-nav-btn" id="br-bm-add" title="Toggle Bookmark">★</button>' +
-            '<button type="button" class="br-nav-btn on" id="br-mode-shield" title="Fast Wasm-Shielded Reader">🛡 Shield</button>' +
-            '<button type="button" class="br-nav-btn" id="br-mode-live" title="Sandboxed Live Frame">🌐 Live</button>' +
-            '<button type="button" class="br-shield-pill" id="br-shield-pill" title="Open Wasm Shield Lab">🛡 Verified</button>' +
+            '<button type="button" class="br-nav-btn ic-btn" id="br-bm-add" title="Toggle Bookmark">' + icUi('star', 13) + '</button>' +
+            '<button type="button" class="br-nav-btn ic-btn on" id="br-mode-shield" title="Fast Wasm-Shielded Reader">' + icUi('shield-ok', 13) + '<span>Shield</span></button>' +
+            '<button type="button" class="br-nav-btn ic-btn" id="br-mode-live" title="Sandboxed Live Frame">' + icUi('globe', 13) + '<span>Live</span></button>' +
+            '<button type="button" class="br-shield-pill ic-btn" id="br-shield-pill" title="Open Wasm Shield Lab">' + icUi('shield-ok', 12) + '<span>Verified</span></button>' +
           '</div>' +
           '<div id="br-bmarks" class="br-bmarks"></div>' +
           '<div id="br-view" class="br-view"></div>' +
@@ -4839,6 +4851,38 @@
     return items;
   }
 
+  function renderDesktopIcons() {
+    const el = $('os-desk-icons');
+    if (!el) return;
+    const pinned = ['browser', 'files', 'notes', 'terminal', 'ai', 'starfighter', 'breakout', 'music'];
+    const all = railItems();
+    const list = pinned.map(id => all.find(x => x.id === id)).filter(Boolean);
+    for (const a of all) {
+      if (!pinned.includes(a.id) && !NATIVE_APPS.some(n => n.id === a.id)) list.push(a);
+    }
+    el.replaceChildren(...list.map(item => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'desk-icon';
+      b.title = item.label + ' — ' + item.desc + ' (Double-click to open)';
+      b.innerHTML = icApp(item.id, 38) + '<span class="desk-icon-lbl"></span>';
+      b.querySelector('.desk-icon-lbl').textContent = item.label;
+      b.onclick = ev => {
+        ev.stopPropagation();
+        el.querySelectorAll('.desk-icon.sel').forEach(n => n.classList.remove('sel'));
+        b.classList.add('sel');
+      };
+      b.ondblclick = ev => { ev.stopPropagation(); openApp(item.id); };
+      b.oncontextmenu = ev => {
+        ev.preventDefault(); ev.stopPropagation();
+        showContextMenu(ev.clientX, ev.clientY, [
+          { uiIcon: 'play', label: 'Open ' + item.label, action: () => openApp(item.id) },
+        ]);
+      };
+      return b;
+    }));
+  }
+
   function renderRail() {
     const el = $('os-rail');
     if (!el) return;
@@ -4848,11 +4892,12 @@
       b.type = 'button';
       b.className = 'rail-btn' + (runningIds.has(item.id) ? ' running' : '') + (recentlyInstalledId === item.id ? ' just-installed' : '');
       b.title = item.label + ' — ' + item.desc;
-      b.innerHTML = '<span class="rail-glyph">' + item.icon + '</span><span class="rail-lbl"></span>';
+      b.innerHTML = '<span class="rail-glyph">' + icApp(item.id, 26) + '</span><span class="rail-lbl"></span>';
       b.querySelector('.rail-lbl').textContent = item.label.split(' ')[0];
       b.onclick = () => openApp(item.id);
       return b;
     }));
+    renderDesktopIcons();
   }
 
   function renderTaskStrip() {
@@ -4862,7 +4907,8 @@
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'task-chip' + (w.id === focusedWinId && !w.minimized ? ' on' : '') + (w.minimized ? ' min' : '');
-      b.textContent = w.icon + ' ' + w.title;
+      b.innerHTML = icApp(w.appId || w.id, 15) + '<span></span>';
+      b.querySelector('span').textContent = w.title;
       b.onclick = () => {
         if (w.minimized) { w.minimized = false; w.el.hidden = false; focusWindow(w.id); }
         else if (w.id === focusedWinId) minimizeWindow(w.id);
@@ -4871,9 +4917,9 @@
       b.oncontextmenu = ev => {
         ev.preventDefault(); ev.stopPropagation();
         showContextMenu(ev.clientX, ev.clientY, [
-          { icon: '◧', label: 'Snap Left', action: () => snapWindow(w.id, 'left') },
-          { icon: '◨', label: 'Snap Right', action: () => snapWindow(w.id, 'right') },
-          { icon: '×', label: 'Close', danger: true, action: () => closeWindow(w.id) },
+          { uiIcon: 'grid', label: 'Snap Left', action: () => snapWindow(w.id, 'left') },
+          { uiIcon: 'grid', label: 'Snap Right', action: () => snapWindow(w.id, 'right') },
+          { uiIcon: 'close', label: 'Close', danger: true, action: () => closeWindow(w.id) },
         ]);
       };
       return b;
@@ -4885,7 +4931,7 @@
     const a = sys().getAudioState();
     const btn = $('os-bar-sound');
     if (btn) {
-      btn.textContent = a.muted ? '🔇 Muted' : '🔊 ' + a.volume + '%';
+      btn.innerHTML = icUi(a.muted ? 'volume-mute' : 'volume-on', 13) + '<span>' + (a.muted ? 'Muted' : a.volume + '%') + '</span>';
       btn.classList.toggle('active-pill', !a.muted);
     }
     if ($('vol-range')) $('vol-range').value = String(a.volume);
@@ -4902,13 +4948,14 @@
 
   function renderStatusBarPills() {
     if ($('os-bar-vault')) {
-      $('os-bar-vault').textContent = lastVaultInfo.verified ? '🔒 ' + lastVaultInfo.sha256.slice(0, 8) : '🔒 Save';
+      $('os-bar-vault').innerHTML = icUi('lock', 12) + '<span>' + (lastVaultInfo.verified ? lastVaultInfo.sha256.slice(0, 8) : 'Save') + '</span>';
       $('os-bar-vault').classList.toggle('active-pill', lastVaultInfo.verified);
     }
     const aiPill = $('os-bar-ai');
     if (aiPill) {
       const avail = lastAiScan.discovered.filter(d => d.available && d.provider !== 'browser').length;
-      aiPill.textContent = activeAiChoice.model ? '✦ ' + activeAiChoice.model.replace(/^cli:/, '') : (avail ? '✦ ' + avail + ' AI' : '✦ AI Hub');
+      const lbl = activeAiChoice.model ? activeAiChoice.model.replace(/^cli:/, '') : (avail ? (avail + ' AI') : 'AI Hub');
+      aiPill.innerHTML = icUi('sparkles', 12) + '<span>' + lbl + '</span>';
       aiPill.classList.toggle('active-pill', !!activeAiChoice.model);
     }
   }
@@ -4929,7 +4976,9 @@
     list.replaceChildren(...matches.map(item => {
       const b = document.createElement('button');
       b.type = 'button'; b.className = 'spot-row';
-      b.innerHTML = '<span>' + item.icon + ' <b>' + item.label + '</b></span><span class="dim">' + item.desc + '</span>';
+      b.innerHTML = '<span class="ic-btn">' + icApp(item.id, 20) + '<b></b></span><span class="dim"></span>';
+      b.querySelector('b').textContent = item.label;
+      b.querySelector('.dim').textContent = item.desc;
       b.onclick = () => { toggleSpotlight(false); openApp(item.id); };
       return b;
     }));
@@ -5242,7 +5291,7 @@
       const rep = window.jotOpt.feedLiveWorkload(tel);
       if (rep && rep.speedup) extra = ' · ' + (rep.speedup / 100).toFixed(2) + 'x';
     }
-    if (pill) pill.textContent = '◈ ' + (REGIME_NAMES[tel.regime] || 'Balanced') + extra;
+    if (pill) pill.innerHTML = icUi('activity', 12) + '<span>' + (REGIME_NAMES[tel.regime] || 'Balanced') + extra + '</span>';
   }
 
   function updateClock() {
@@ -5286,6 +5335,7 @@
       hideContextMenu();
       const m = $('os-menu-pop'); if (m) m.hidden = true;
       const vp = $('os-vol-pop'); if (vp) vp.hidden = true;
+      document.querySelectorAll('.desk-icon.sel').forEach(n => n.classList.remove('sel'));
     });
 
     // Right-click on desktop wallpaper + Drag-and-Drop files from real Local PC!
