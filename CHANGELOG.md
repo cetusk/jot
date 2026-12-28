@@ -6,6 +6,20 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.2.9] - 2026-12-28 — Unified Pure-`.jots` `jot` CLI Driver (`link`, `opt`, `--arch rv64`)
+
+`v0.2.9` wires the three pure-`.jots` next-generation tools (`jotlink`, `jotopt`, `jotc_rv64`) directly into the zero-C++ unified pure-`.jots` `jot` CLI driver (`tools/jot.jots` + `tools/run/proclib.jots`), so the standalone zero-C++ release binary (`jot` / `jot.exe`) now dispatches `jot link`, `jot opt`, `jot verify --arch rv64`, and `jot build --arch rv64` natively with zero C++ toolchain involvement.
+
+### Highlights
+
+- **Zero-Offset-Shift Process Table Extension (`tools/run/proclib.jots`)**:
+  Added `@const bytes PL_EXT_TOOLS = utf8("jotlink|jotopt|jotc_rv64")` (`tool id 13, 14, 15`) without shifting any byte offset in `PL_TEXT`, preserving full compatibility across `jotrun`, `jotmorph`, `jottest`, and `jot` (`jothybrid` verified).
+- **Unified Pure-`.jots` Driver Dispatch (`tools/jot.jots`)**:
+  Added `jo_ext_eq` over `@const bytes JO_EXT = utf8("link|opt|rv64")`, routing `jot link` → `jotlink`, `jot opt` → `jotopt`, and `jot verify|build --arch rv64` → `jotc_rv64` while preserving all existing subcommands and `JOT-S1-CERT/1` + `jothybrid` verification (`jot pe-exe = 67,584 B`, `elf-exe = 68,080 B`).
+- **Verification**: Added adversarial **Suite 87** (`kTotalSuites = 87`), verified on Windows MSVC `/W4 /WX` (Suite 87 + Suite 58 + `bootstrap_pure.ps1`, 0 warnings) and Linux GCC 14.3.0 `-Wall -Wextra -Werror` (Suite 87 + `bootstrap_pure.sh`, 0 warnings).
+
+---
+
 ## [v0.2.8] - 2026-12-28 — Zero-Libc Kernel Async I/O Rings (`cap.io_ring_*`: Linux `io_uring` / Windows `IOCP`)
 
 `v0.2.8` closes the remaining async I/O limitation in `jot`'s hosted runtime by introducing capability-gated, zero-dependency **kernel asynchronous I/O rings (`cap.io_ring_*`)**—backed directly by **Linux kernel `io_uring`** (raw syscalls `SYS_io_uring_setup 425` / `SYS_io_uring_enter 426` + `mmap` SQ/CQ/SQE rings with zero `liburing` dependency) and **Windows `IOCP`** (`CreateIoCompletionPort` + `ReOpenFile(..., FILE_FLAG_OVERLAPPED)` + `GetQueuedCompletionStatusEx`)—fully certified under `JOT-CERT/6` + `JOT-HYBRID/8`.

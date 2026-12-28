@@ -6,6 +6,20 @@
 
 ---
 
+## [v0.2.9] - 2026-12-28 — 純粋 `.jots` 統一 `jot` CLI ドライバー拡張（`link`・`opt`・`--arch rv64`）
+
+`v0.2.9` では、`v0.2.7` で純粋 `.jots` 化した次世代ツール 3 本（`jotlink`・`jotopt`・`jotc_rv64`）をゼロ C++ 統一 CLI ドライバー（`tools/jot.jots` + `tools/run/proclib.jots`）へ直接統合し、公式リリース配布の純粋 `.jots` `jot` / `jot.exe` 単体から `jot link`・`jot opt`・`jot verify --arch rv64`・`jot build --arch rv64` を実行可能にしました。
+
+### 主な変更点
+
+- **ゼロオフセット影響のプロセス解決テーブル拡張（`tools/run/proclib.jots`）**:
+  `PL_TEXT` の既存オフセットを 1 バイトも動かさずに `@const bytes PL_EXT_TOOLS = utf8("jotlink|jotopt|jotc_rv64")`（ツール ID `13, 14, 15`）を追加し、`jotrun` / `jotmorph` / `jottest` / `jot` 全体の無回帰と `jothybrid` 検証を維持しました。
+- **統一ドライバーコマンドルーティング（`tools/jot.jots`）**:
+  `@const bytes JO_EXT = utf8("link|opt|rv64")` と `jo_ext_eq` を追加し、`jot link` → `jotlink`、`jot opt` → `jotopt`、`jot verify|build --arch rv64` → `jotc_rv64` へ透過ディスパッチします（`jot pe-exe = 67,584 B`, `elf-exe = 68,080 B`、`jothybrid` 検証通過）。
+- **検証**: 敵対的テスト **Suite 87**（全 87 スイート）を追加し、Windows MSVC `/W4 /WX`（Suite 87 + Suite 58 + `bootstrap_pure.ps1`、警告 0）および Linux GCC 14.3.0 `-Wall -Wextra -Werror`（Suite 87 + `bootstrap_pure.sh`、警告 0）双方で合格しました。
+
+---
+
 ## [v0.2.8] - 2026-12-28 — ゼロ libc カーネル非同期 I/O リング（`cap.io_ring_*`：Linux `io_uring` / Windows `IOCP`）
 
 `v0.2.8` では、ホステッド実行基盤に残っていた非同期 I/O の制約を解消し、外部ライブラリ一切不要のケイパビリティゲート付き **カーネル非同期 I/O リング（`cap.io_ring_*`）** を実装しました。Linux では生システムコール `SYS_io_uring_setup (425)` / `SYS_io_uring_enter (426)` + `mmap` による実機 **`io_uring`**（`liburing` 非依存）、Windows ではネイティブ **`IOCP`**（`CreateIoCompletionPort` + `ReOpenFile(..., FILE_FLAG_OVERLAPPED)` + `GetQueuedCompletionStatusEx`）を直接駆動し、`JOT-CERT/6` + `JOT-HYBRID/8` 全 3 層で形式検証します。

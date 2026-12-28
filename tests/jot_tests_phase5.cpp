@@ -4778,6 +4778,160 @@ void test_phase_7_14_v028() {
                 passed, bname);
 }
 
+// ---- Suite 87 (v0.2.9): Unified Pure-.jots `jot` CLI Driver Dispatch (jot link / jot opt / jot verify|build --arch rv64) ----
+void test_phase_7_15_v029() {
+    using namespace jot;
+    const fs::path root = repo_root();
+    const fs::path tmp = fs::temp_directory_path() / "jot_v029_pure_driver";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() { std::error_code e; fs::remove_all(dir, e); }
+    } cleanup{tmp};
+
+    int passed = 0;
+
+    auto write_bytes = [](const fs::path& p, const std::vector<uint8_t>& b) {
+        std::ofstream f(p, std::ios::binary);
+        check(f.is_open(), "cannot write " + p.string());
+        f.write(reinterpret_cast<const char*>(b.data()), std::streamsize(b.size()));
+    };
+    auto quote_run = [](const std::string& exe, const std::vector<std::string>& args) -> std::pair<int, std::string> {
+        std::string cmd;
+#ifdef _WIN32
+        cmd = "\"\"" + exe + "\"";
+        for (const auto& a : args) cmd += " \"" + a + "\"";
+        cmd += "\"";
+#else
+        cmd = "\"" + exe + "\"";
+        for (const auto& a : args) cmd += " \"" + a + "\"";
+#endif
+        return run_cmd_capture(cmd);
+    };
+    auto make_exec = [&](const fs::path& p) {
+#ifndef _WIN32
+        fs::permissions(p, fs::perms::owner_all | fs::perms::group_exec | fs::perms::others_exec, ec);
+#else
+        (void)p;
+#endif
+    };
+
+#ifdef _WIN32
+    const std::string native_fmt = "pe-exe";
+    const std::string ext = ".exe";
+#else
+    const std::string native_fmt = "elf-exe";
+    const std::string ext = "";
+#endif
+
+    // 1. Bootstrap pure-.jots jotc2 -> build jotbuild + jotlink + jotopt + jotc_rv64 + unified pure-.jots jot driver
+    const fs::path jotc1 = tmp / ("jotc1" + ext);
+    const fs::path jotc2 = tmp / ("jotc2" + ext);
+    const fs::path tools_dir = tmp / "tools";
+    fs::create_directories(tools_dir, ec);
+    const fs::path jotbuild_bin = tools_dir / ("jotbuild" + ext);
+    const fs::path jotlink_bin = tools_dir / ("jotlink" + ext);
+    const fs::path jotopt_bin = tools_dir / ("jotopt" + ext);
+    const fs::path jotc_rv64_bin = tools_dir / ("jotc_rv64" + ext);
+    const fs::path jot_bin = tools_dir / ("jot" + ext);
+    {
+        const UnitIR s1_ir = load_with_imports(root / "stage1/jotc.jots");
+        const auto s1_irv = verify_ir(s1_ir);
+        check(s1_irv.ok, "verify_ir(stage1/jotc.jots)");
+        auto s1_comp = compile_unit(s1_ir);
+        check(s1_comp.has_value(), "compile_unit(stage1/jotc.jots)");
+        const auto s1_cert = certify_unit(s1_ir, s1_comp->code);
+        check(s1_cert.verified, "JOT-CERT/6(stage1/jotc.jots)");
+        auto ei = make_emit(s1_ir, s1_irv.contract, s1_cert, s1_comp->code);
+#ifdef _WIN32
+        auto img = aot::emit_binary(ei, aot::Format::PeExe);
+#else
+        auto img = aot::emit_binary(ei, aot::Format::ElfExe);
+#endif
+        check(img.has_value(), "emit jotc1 failed");
+        write_bytes(jotc1, img->bytes);
+        make_exec(jotc1);
+
+        auto [r1, o1] = quote_run(jotc1.string(), {(root / "stage1/jotc.jots").string(), jotc2.string(), native_fmt});
+        check(r1 == 0 && o1.contains("BUILT "), "jotc1 -> jotc2 failed: " + o1);
+        make_exec(jotc2);
+
+        for (const auto& [src_rel, dst] : std::array<std::pair<const char*, fs::path>, 4>{{
+                 {"tools/jotbuild.jots", jotbuild_bin},
+                 {"tools/jotlink.jots", jotlink_bin},
+                 {"tools/jotopt.jots", jotopt_bin},
+                 {"tools/jotc_rv64.jots", jotc_rv64_bin},
+             }}) {
+            auto [rb, ob] = quote_run(jotc2.string(), {(root / src_rel).string(), dst.string(), native_fmt});
+            check(rb == 0 && ob.contains("BUILT "), std::string("jotc2 failed to build ") + src_rel + ": " + ob);
+            make_exec(dst);
+        }
+        auto [rj, oj] = quote_run(jotbuild_bin.string(),
+                                  {(root / "tools/jot.jots").string(), "-o", jot_bin.string(), "--format", native_fmt, "--diag"});
+        check(rj == 0 && oj.contains("BUILT "), "jotbuild failed to build tools/jot.jots: " + oj);
+        make_exec(jot_bin);
+        ++passed;
+    }
+
+    // 2. Stage 0 full 3-tier verification of modified tools/jot.jots
+    {
+        const UnitIR j_ir = load_with_imports(root / "tools/jot.jots");
+        const auto j_irv = verify_ir(j_ir);
+        check(j_irv.ok, "verify_ir(tools/jot.jots)");
+        auto j_cu = compile_wave_unit(j_ir);
+        check(j_cu.has_value(), "compile_wave_unit(tools/jot.jots)");
+        const auto j_cert = certify_unit(j_ir, j_cu->kernel.code, j_cu->fn_spans);
+        check(j_cert.verified, "JOT-CERT/6(tools/jot.jots)");
+        ++passed;
+    }
+
+    // 3. Unified pure-.jots `jot link`
+    {
+        auto [r, o] = quote_run(jot_bin.string(),
+                                {"link", (root / "examples/comp_rt_pipeline.jotg").string(), "--json", "--tools-dir", tools_dir.string()});
+        check(r == 0 && o.contains("\"schema\":\"JOT-COMP-CERT/1\"") && o.contains("\"toolchain\":\"pure-jots\"") &&
+                  o.contains("\"verdict\":\"VERIFIED\"") && o.contains("\"nodes\":3"),
+              "pure jot link failed: " + o);
+        ++passed;
+    }
+
+    // 4. Unified pure-.jots `jot opt`
+    {
+        const fs::path opt_out = tmp / "opt_via_driver.jots";
+        auto [r, o] = quote_run(jot_bin.string(),
+                                {"opt", (root / "examples/opt_redundant_dsp.jots").string(), "--write", opt_out.string(),
+                                 "--json", "--tools-dir", tools_dir.string()});
+        check(r == 0 && o.contains("\"schema\":\"JOT-SUPEROPT/1\"") && o.contains("\"toolchain\":\"pure-jots\"") &&
+                  o.contains("\"verdict\":\"VERIFIED\"") && o.contains("\"eliminated\":5"),
+              "pure jot opt failed: " + o);
+        check(fs::exists(opt_out) && fs::file_size(opt_out) > 100, "pure jot opt did not write output file");
+        ++passed;
+    }
+
+    // 5. Unified pure-.jots `jot verify --arch rv64` and `jot build --arch rv64 -o <out.o>`
+    {
+        auto [rv, ov] = quote_run(jot_bin.string(),
+                                  {"verify", (root / "examples/axpy_f32.jots").string(), "--arch", "rv64", "--json",
+                                   "--tools-dir", tools_dir.string()});
+        check(rv == 0 && ov.contains("\"schema\":\"JOT-RV64-CERT/1\"") && ov.contains("\"toolchain\":\"pure-jots\"") &&
+                  ov.contains("\"verdict\":\"VERIFIED\"") && ov.contains("\"rvv_insts\":5"),
+              "pure jot verify --arch rv64 failed: " + ov);
+
+        const fs::path rv_obj = tmp / "axpy_via_driver.o";
+        auto [rb, ob] = quote_run(jot_bin.string(),
+                                  {"build", (root / "examples/axpy_f32.jots").string(), "--arch", "rv64", "-o",
+                                   rv_obj.string(), "--json", "--tools-dir", tools_dir.string()});
+        check(rb == 0 && ob.contains("\"schema\":\"JOT-RV64-CERT/1\"") && ob.contains("\"verdict\":\"VERIFIED\""),
+              "pure jot build --arch rv64 failed: " + ob);
+        check(fs::exists(rv_obj) && fs::file_size(rv_obj) == 672, "pure jot build --arch rv64 object size mismatch");
+        ++passed;
+    }
+
+    std::printf("[7.15/v0.2.9] %d passed, 0 failed (Unified Pure-.jots `jot` Driver: link + opt + verify/build --arch rv64 PASS)\n", passed);
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -4849,6 +5003,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(86, "v0.2.8 Zero-Libc Kernel Async I/O Ring (Linux io_uring / Windows IOCP) + 16-Op Scatter/Gather", [] {
         test_phase_7_14_v028();
+    });
+    suite(87, "v0.2.9 Unified Pure-.jots `jot` Driver: link, opt & verify/build --arch rv64", [] {
+        test_phase_7_15_v029();
     });
 }
 
