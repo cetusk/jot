@@ -6,6 +6,20 @@
 
 ---
 
+## [v0.2.2] - 2026-12-28 — 純粋 `.jots` RFC 5280 X.509 v3 PKI ルート CA 証明書チェーン完全検証 ＆ 認証付き RFC 8446 TLS 1.3 クライアント
+
+`v0.2.2` では、`jot` のゼロ libc ネットワークスタックに残っていた X.509 PKI 認証の制約を解消しました。OpenSSL・BoringSSL・libc を一切リンクせず、純粋 `.jots` の検証済みコードのみで **RFC 5280 準拠 X.509 v3 ルート CA 証明書チェーン検証**（Leaf → 中間 CA → 固定トラストアンカー Root CA の ECDSA P-256 署名連鎖・Issuer/Subject DN 連鎖・`BasicConstraints` `cA=TRUE`・`pathLenConstraint`・`UTCTime`/`GeneralizedTime` 有効期限・RFC 6125 `SubjectAltName` 完全一致／ワイルドカード／SAN 優先規約／CN フォールバック）および **RFC 8446 §4.4.2–4.4.3 TLS 1.3 `Certificate` / `CertificateVerify`（`ecdsa_secp256r1_sha256` / `0x0403`）認証**を実装し、実機 OpenSSL 3 HTTPS サーバとの 3 層 PKI 相互接続・MITM 遮断を実証しました。
+
+### 主な変更点
+
+- **純粋 `.jots` RFC 5280 X.509 v3 チェーン検証 ＆ RFC 8446 `CertificateVerify` 検証器**（`lib/x509.jots`）:
+  既存の `x509_verify_cert_p256` との後方互換を維持しつつ、`x509_parse_time_unix`（厳格 DER `UTCTime` / `GeneralizedTime` → グレゴリオ暦 Unix 秒変換）、`x509_parse_extensions`（`BasicConstraints` OID `2.5.29.19` の `cA` / `pathLenConstraint` および `SubjectAltName` OID `2.5.29.17` 抽出）、`x509_parse_der_p256_at` / `x509_parse_der_p256_full`（外殻・TBS 双方の `ecdsa-with-SHA256` OID `1.2.840.10045.4.3.2` 検査付き）、`x509_match_dns_label` / `x509_match_hostname`（大文字小文字非区別・左端単一ラベルワイルドカード `*.domain.tld`・SAN 存在時の CN フォールバック禁止・SAN 非存在時の CN フォールバック）、`x509_verify_chain_p256`（最大 4 枚のトップダウン検証・Root CA 自己署名検査・SHA-256 ルート重複スキップ・DN 連鎖・時刻有効性・`cA=TRUE`・RFC 5280 §6.1.4 `pathLenConstraint`）、および `x509_verify_tls13_cert_verify_p256`（RFC 8446 §4.4.3 の 130 バイト署名対象 `64×0x20 || "TLS 1.3, server CertificateVerify" || 0x00 || TranscriptHash` の ECDSA P-256 検証）を追加しました。
+- **RFC 8446 TLS 1.3 ハンドシェイクパーサ ＆ 認証付き PKI HTTPS クライアント**（`lib/tls13.jots`, `examples/x509_verify_chain.jots`, `examples/cli_tls13_pki_client.jots`）:
+  `lib/tls13.jots` に `tls13_parse_cert_chain`（タイプ `11`）と `tls13_find_cert_verify`（タイプ `15`）を追加しました。純粋ゼロアロケーション検証ユニット `examples/x509_verify_chain.jots`（`@cap.grant(none)`, `proof.zero_alloc()`）と、固定 Root CA DER をディスクから読み込み `cap.clock_wall_ns()` による実時刻有効期限・3 層 PKI チェーン・`CertificateVerify`・`Finished` HMAC をすべて検証してから暗号化 HTTP/1.1 通信を行う `examples/cli_tls13_pki_client.jots` を新設しました。
+- **検証**: 敵対的テスト **Suite 80**（全 80 スイート）を追加し、`JOT-CERT/6`（`proof.zero_alloc()`）、ワイルドカード SAN・SAN 優先規約・CN フォールバック、**8/8** のオフライン敵対的拒否（偽 Root CA・期限切れ／未発効・非 CA 中間証明書 `cA=FALSE`・`pathLenConstraint=0` 違反・中間／リーフ／`CertificateVerify` 1 ビット改ざん）、および **4/4** の実機 OpenSSL 3 TLS 1.3 3 層 PKI ライブ接続＆MITM 拒否（正常通信 PASS、偽 Root CA・不一致ホスト名・期限切れリーフのライブ `TLS13_PKI FAIL_CHAIN` 拒否）を Windows MSVC `/W4 /WX`・Linux GCC 13 `-Wall -Wextra -Werror` 双方（警告 0）で実証しました。
+
+---
+
 ## [v0.2.1] - 2026-12-28 — ゼロ LLVM RISC-V 64（`RV64GC` + `RVV 1.0`）バックエンド・`JOT-RV64-CERT/1` Minimal TCB・ゼロリンカ `EM_RISCV` ELF64
 
 `v0.2.1` では、外部アセンブラ・リンカ・LLVM を一切使わない **RISC-V 64（`RV64GC` + `RVV 1.0` ベクトル拡張）ネイティブバックエンド**を新設し、`jot` を **6 ターゲット・ゼロ LLVM コンパイラ**（**x86-64 AVX2** / **ARM64 NEON** / **RISC-V 64 RVV** / **NVIDIA PTX** / **Vulkan SPIR-V 1.3** / **WebAssembly 1.0**）へ拡張しました。既存の純粋 `L0 @axiom / L2 @wave` ユニット（SIMD ベクトル計算・スカラ制御フロー・ハードリアルタイム `proof.wcet_cycles` / `proof.zero_alloc()` カーネル）をそのまま RV64IMFD + RVV 1.0（`VLEN=256`）機械語へ直接コンパイルし、独立 Minimal TCB `JOT-RV64-CERT/1` でゼロトラスト認証したうえで、決定論エミュレータによるビット一致検証および W^X `EM_RISCV` ELF64 バイナリ出力を実現しています。

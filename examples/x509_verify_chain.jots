@@ -1,0 +1,66 @@
+@import "lib/x509.jots"
+@module v022_x509_chain_mod
+@unit v022_x509_chain
+@cap.grant(none)
+
+@axiom spec(ChainBuf:region<u8, 8192>, ChainMeta:region<u64, 16>, RootCert:region<u8, 2048>, Host:region<u8, 256>, CvHash:region<u8, 32>, CvSig:region<u8, 128>, CvSigLen:u64, LeafPubOut:region_mut<u8, 64>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: ChainBuf -> LeafPubOut, oracle: spec(ChainBuf, ChainMeta, RootCert, Host, CvHash, CvSig, 0, LeafPubOut) == 0)
+  req region.disjoint_all(ChainBuf, ChainMeta, RootCert, Host, CvHash, CvSig, LeafPubOut)
+  req proof.align(ChainBuf, 8)
+  req proof.align(ChainMeta, 8)
+  req proof.align(RootCert, 8)
+  req proof.align(Host, 8)
+  req proof.align(CvHash, 8)
+  req proof.align(CvSig, 8)
+  req proof.align(LeafPubOut, 8)
+  req proof.zero_alloc()
+  ensures writes(LeafPubOut)
+}
+
+@topology topo(ChainBuf, ChainMeta, RootCert, Host, CvHash, CvSig, CvSigLen, LeafPubOut) {
+  tier.residency(ChainBuf, l2_stream)
+  tier.residency(RootCert, l2_stream)
+  layout.synthesize(ChainBuf, contiguous<align=8>)
+  layout.synthesize(RootCert, contiguous<align=8>)
+  core.pin(pcore, efficiency_class > 0)
+}
+
+@wave pipe<W=1>(ChainBuf, ChainMeta, RootCert, Host, CvHash, CvSig, CvSigLen, LeafPubOut) verifies_algebraic(spec) {
+  %k0:u64 = const.u64(0)
+  %z8:u8 = const.u8(0)
+  wave.for %i = 0 to 1 step 1 unroll(1) {
+    proof.terminates(steps = 1)
+    proof.affine_bounds(%i < 1)
+    store.scalar(LeafPubOut, %i, %z8)
+  }
+  %chain_ok:u64 = call.direct(x509_verify_chain_p256, ChainBuf, 8192, ChainMeta, RootCert, 2048, Host, 256, LeafPubOut)
+  %c_ok:bool = cmp.eq(%chain_ok, 1)
+  wave.if (%c_ok) -> (%ret:u64) {
+    %do_cv:bool = cmp.gt(CvSigLen, 0)
+    wave.if (%do_cv) -> (%r2:u64) {
+      %cv_ok:u64 = call.direct(x509_verify_tls13_cert_verify_p256, CvHash, LeafPubOut, CvSig, 128, 0, CvSigLen)
+      %is_cv:bool = cmp.eq(%cv_ok, 1)
+      %rv:u64 = select.scalar(%is_cv, 2, 0)
+      wave.yield(%rv)
+    }
+    wave.else {
+      %one:u64 = const.u64(1)
+      wave.yield(%one)
+    }
+    wave.yield(%r2)
+  }
+  wave.else {
+    wave.yield(%k0)
+  }
+  wave.return(%ret)
+}
+
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=4096)
+  abi.call_graph(max_depth=12, max_stack_bytes=16384, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

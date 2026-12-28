@@ -2927,6 +2927,423 @@ void test_phase_7_7_v021() {
     std::printf("[7.7/v0.2.1] %d passed, 0 failed (RV64GC+RVV 1.0 Backend + JOT-RV64-CERT/1 + 6/6 Sabotage + EM_RISCV ELF64)\n", passed);
 }
 
+// =====================================================================================
+// Suite 80 (v0.2.2): Pure-.jots RFC 5280 X.509 v3 PKI Root-CA Chain Validation &
+// Authenticated RFC 8446 TLS 1.3 Client (Certificate + CertificateVerify vs OpenSSL 3)
+// =====================================================================================
+void test_phase_7_8_v022() {
+    const fs::path root = repo_root();
+    int passed = 0;
+
+    // 1. Verify & compile examples/x509_verify_chain.jots (pure zero_alloc zero-cap)
+    const UnitIR chain_ir = load_with_imports(root / "examples/x509_verify_chain.jots");
+    const auto chain_irv = verify_ir(chain_ir);
+    check(chain_irv.ok, "verify_ir(examples/x509_verify_chain.jots)");
+    auto chain_comp = compile_unit(chain_ir);
+    check(chain_comp.has_value(), "compile_unit(examples/x509_verify_chain.jots): " + (chain_comp ? std::string{} : chain_comp.error()));
+    const auto chain_cert = certify_unit(chain_ir, chain_comp->code);
+    check(chain_cert.verified && chain_cert.rt.zero_alloc && chain_cert.granted_caps == 0,
+          "JOT-CERT/6 + zero_alloc + zero-cap on examples/x509_verify_chain.jots");
+    auto chain_unit = ExecutableUnit::load(chain_comp->code, chain_cert, abi::KernelAbi::WaveGeneric, 64);
+    check(chain_unit.has_value(), "load(examples/x509_verify_chain.jots)");
+    ++passed;
+
+    // 2. Verify & compile examples/cli_tls13_pki_client.jots
+    const UnitIR pki_ir = load_with_imports(root / "examples/cli_tls13_pki_client.jots");
+    const auto pki_irv = verify_ir(pki_ir);
+    check(pki_irv.ok, "verify_ir(examples/cli_tls13_pki_client.jots)");
+    auto pki_comp = compile_unit(pki_ir);
+    check(pki_comp.has_value(), "compile_unit(examples/cli_tls13_pki_client.jots): " + (pki_comp ? std::string{} : pki_comp.error()));
+    const auto pki_cert = certify_unit(pki_ir, pki_comp->code);
+    check(pki_cert.verified && pki_cert.inst_count > 6000, "JOT-CERT/6 on examples/cli_tls13_pki_client.jots");
+    auto pki_unit = ExecutableUnit::load(pki_comp->code, pki_cert, abi::KernelAbi::WaveGeneric, 64);
+    check(pki_unit.has_value(), "load(examples/cli_tls13_pki_client.jots)");
+    ++passed;
+
+#ifdef _WIN32
+    const std::string node_exe = find_on_path("node.exe");
+#else
+    const std::string node_exe = find_on_path("node");
+#endif
+    bool live_pki_ok = false;
+    if (!node_exe.empty()) {
+        std::error_code ec;
+        auto hex_decode = [](std::string_view hex) -> std::vector<uint8_t> {
+            while (!hex.empty() && (hex.back() == '\n' || hex.back() == '\r' || hex.back() == ' ')) hex.remove_suffix(1);
+            check(hex.size() % 2 == 0, "hex string must have even length");
+            auto hv = [](char c) -> uint8_t {
+                if (c >= '0' && c <= '9') return uint8_t(c - '0');
+                if (c >= 'a' && c <= 'f') return uint8_t(10 + c - 'a');
+                return uint8_t(10 + c - 'A');
+            };
+            std::vector<uint8_t> out(hex.size() / 2);
+            for (size_t i = 0; i < out.size(); ++i) out[i] = uint8_t((hv(hex[2 * i]) << 4) | hv(hex[2 * i + 1]));
+            return out;
+        };
+
+        // 3. Generate a complete OpenSSL 3 PKI test fixture (3-tier chain + adversarial variants + CertificateVerify sig)
+        const fs::path gen_js = fs::temp_directory_path() / "jot_v022_gen_pki.cjs";
+        {
+            std::ofstream out(gen_js, std::ios::binary);
+            check(out.is_open(), "cannot write temp PKI fixture generator");
+            out << R"js(
+const crypto = require('crypto');
+const dl = n => n < 128 ? Buffer.from([n]) : n < 256 ? Buffer.from([0x81, n]) : Buffer.from([0x82, n >> 8, n & 255]);
+const dt = (t, b) => Buffer.concat([Buffer.from([t]), dl(b.length), b]);
+const dsq = (...xs) => dt(0x30, Buffer.concat(xs));
+const dst = (...xs) => dt(0x31, Buffer.concat(xs));
+const din = b => dt(0x02, (b[0] & 0x80) ? Buffer.concat([Buffer.from([0]), b]) : b);
+const dbi = b => dt(0x03, Buffer.concat([Buffer.from([0]), b]));
+const dos = b => dt(0x04, b);
+const dbool = v => dt(0x01, Buffer.from([v ? 0xff : 0x00]));
+const doi = ns => { const o = [ns[0]*40+ns[1]]; for (let i=2;i<ns.length;i++){ let v=ns[i], p=[v&0x7f]; while((v>>=7)>0) p.unshift((v&0x7f)|0x80); o.push(...p);} return dt(0x06, Buffer.from(o)); };
+const alg = dsq(doi([1,2,840,10045,4,3,2]));
+const mkDn = cn => dsq(dst(dsq(doi([2,5,4,3]), dt(0x13, Buffer.from(cn)))));
+const mkExt = (oidNums, crit, valBuf) => dsq(doi(oidNums), ...(crit ? [dbool(true)] : []), dos(valBuf));
+const mkBc = (isCa, pathLen) => {
+  const parts = [];
+  if (isCa) parts.push(dbool(true));
+  if (pathLen !== null && pathLen !== undefined) parts.push(din(Buffer.from([pathLen])));
+  return mkExt([2,5,29,19], true, dsq(...parts));
+};
+const mkSan = names => mkExt([2,5,29,17], false, dsq(...names.map(s => dt(0x82, Buffer.from(s)))));
+const mkCert = (serial, issCn, subjCn, nb, na, pubKey, signKey, exts) => {
+  const val = dsq(dt(0x17, Buffer.from(nb)), dt(0x17, Buffer.from(na)));
+  const fields = [dt(0xa0, din(Buffer.from([2]))), din(Buffer.from([serial])), alg, mkDn(issCn), val, mkDn(subjCn), pubKey.export({type:'spki',format:'der'})];
+  if (exts && exts.length > 0) fields.push(dt(0xa3, dsq(...exts)));
+  const tbs = dsq(...fields);
+  return dsq(tbs, alg, dbi(crypto.sign('sha256', tbs, signKey)));
+};
+
+const rootK = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const rogueK = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const interK = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const leafK = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+
+const rootCert = mkCert(1, 'Jot Root CA', 'Jot Root CA', '240101000000Z', '351231235959Z', rootK.publicKey, rootK.privateKey, [mkBc(true, 1)]);
+const rootPl0 = mkCert(2, 'Jot Root CA', 'Jot Root CA', '240101000000Z', '351231235959Z', rootK.publicKey, rootK.privateKey, [mkBc(true, 0)]);
+const rogueRoot = mkCert(3, 'Jot Root CA', 'Jot Root CA', '240101000000Z', '351231235959Z', rogueK.publicKey, rogueK.privateKey, [mkBc(true, 1)]);
+const interCert = mkCert(10, 'Jot Root CA', 'Jot Inter CA', '240101000000Z', '351231235959Z', interK.publicKey, rootK.privateKey, [mkBc(true, 0)]);
+const interNonCa = mkCert(11, 'Jot Root CA', 'Jot Inter CA', '240101000000Z', '351231235959Z', interK.publicKey, rootK.privateKey, [mkBc(false, null)]);
+const leafCert = mkCert(20, 'Jot Inter CA', 'cn-only.local', '240101000000Z', '351231235959Z', leafK.publicKey, interK.privateKey, [mkBc(false, null), mkSan(['api.jot.local', '*.jot.local'])]);
+const leafNoSan = mkCert(21, 'Jot Inter CA', 'legacy.jot.local', '240101000000Z', '351231235959Z', leafK.publicKey, interK.privateKey, [mkBc(false, null)]);
+const leafExpired = mkCert(22, 'Jot Inter CA', 'api.jot.local', '200101000000Z', '210101000000Z', leafK.publicKey, interK.privateKey, [mkBc(false, null), mkSan(['api.jot.local'])]);
+
+const th = crypto.createHash('sha256').update('jot-v022-transcript').digest();
+const cvContent = Buffer.concat([Buffer.alloc(64, 0x20), Buffer.from('TLS 1.3, server CertificateVerify'), Buffer.from([0]), th]);
+const cvSig = crypto.sign('sha256', cvContent, leafK.privateKey);
+
+const out = [
+  'ROOT=' + rootCert.toString('hex'),
+  'ROOT_PL0=' + rootPl0.toString('hex'),
+  'ROGUE=' + rogueRoot.toString('hex'),
+  'INTER=' + interCert.toString('hex'),
+  'INTER_NONCA=' + interNonCa.toString('hex'),
+  'LEAF=' + leafCert.toString('hex'),
+  'LEAF_NOSAN=' + leafNoSan.toString('hex'),
+  'LEAF_EXP=' + leafExpired.toString('hex'),
+  'TH=' + th.toString('hex'),
+  'CVSIG=' + cvSig.toString('hex'),
+];
+process.stdout.write(out.join('\n') + '\n');
+)js";
+        }
+#ifdef _WIN32
+        const std::string gen_cmd = std::format("\"\"{}\" \"{}\"\"", node_exe, gen_js.string());
+#else
+        const std::string gen_cmd = std::format("\"{}\" \"{}\"", node_exe, gen_js.string());
+#endif
+        const auto [gen_rc, gen_out] = run_cmd_capture(gen_cmd);
+        fs::remove(gen_js, ec);
+        check(gen_rc == 0, "PKI fixture generator failed");
+
+        std::map<std::string, std::vector<uint8_t>> fx;
+        {
+            std::istringstream iss(gen_out);
+            std::string line;
+            while (std::getline(iss, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                const auto eq = line.find('=');
+                if (eq != std::string::npos) fx[line.substr(0, eq)] = hex_decode(line.substr(eq + 1));
+            }
+        }
+        for (const char* k : {"ROOT", "ROOT_PL0", "ROGUE", "INTER", "INTER_NONCA", "LEAF", "LEAF_NOSAN", "LEAF_EXP", "TH", "CVSIG"}) {
+            check(fx.contains(k) && !fx[k].empty(), std::string("missing PKI fixture ") + k);
+        }
+
+        auto run_chain = [&](const std::vector<std::vector<uint8_t>>& certs, const std::vector<uint8_t>& root_der,
+                             uint64_t now_unix, std::string_view host, const std::vector<uint8_t>& th,
+                             const std::vector<uint8_t>& cv_sig) -> uint64_t {
+            alignas(64) std::array<uint8_t, 8192> chain_buf{};
+            alignas(64) std::array<uint64_t, 16> meta{};
+            alignas(64) std::array<uint8_t, 2048> root_buf{};
+            alignas(64) std::array<uint8_t, 256> host_buf{};
+            alignas(64) std::array<uint8_t, 32> th_buf{};
+            alignas(64) std::array<uint8_t, 128> sig_buf{};
+            alignas(64) std::array<uint8_t, 64> pub_out{};
+
+            size_t off = 0;
+            meta[0] = certs.size();
+            meta[1] = now_unix;
+            meta[2] = root_der.size();
+            meta[3] = host.size();
+            for (size_t i = 0; i < certs.size(); ++i) {
+                check(off + certs[i].size() <= chain_buf.size(), "chain_buf overflow");
+                std::memcpy(chain_buf.data() + off, certs[i].data(), certs[i].size());
+                meta[4 + i] = off;
+                meta[8 + i] = certs[i].size();
+                off += certs[i].size();
+            }
+            check(root_der.size() <= root_buf.size() && host.size() <= host_buf.size() && cv_sig.size() <= sig_buf.size(), "buf fit");
+            std::memcpy(root_buf.data(), root_der.data(), root_der.size());
+            if (!host.empty()) std::memcpy(host_buf.data(), host.data(), host.size());
+            if (th.size() == 32) std::memcpy(th_buf.data(), th.data(), 32);
+            if (!cv_sig.empty()) std::memcpy(sig_buf.data(), cv_sig.data(), cv_sig.size());
+
+            const GenericArg args[] = {
+                GenericArg::region(chain_buf.data(), chain_buf.size(), 64),
+                GenericArg::region(meta.data(), meta.size(), 64),
+                GenericArg::region(root_buf.data(), root_buf.size(), 64),
+                GenericArg::region(host_buf.data(), host_buf.size(), 64),
+                GenericArg::region(th_buf.data(), th_buf.size(), 64),
+                GenericArg::region(sig_buf.data(), sig_buf.size(), 64),
+                GenericArg::u64(cv_sig.size()),
+                GenericArg::region_mut(pub_out.data(), pub_out.size(), 64),
+            };
+            auto r = ffi_call_wave_generic(*chain_unit, chain_irv.contract, args);
+            check(r.has_value(), "exec x509_verify_chain");
+            return r->gpr_bits;
+        };
+
+        const uint64_t kNow2026 = 1798000000ULL;  // late 2026 (within 2024..2035)
+        const std::vector<uint8_t> no_sig{};
+
+        // 3a. Valid 3-tier chain (Leaf -> Inter -> Root) + exact SAN + TLS 1.3 CertificateVerify
+        check(run_chain({fx["LEAF"], fx["INTER"]}, fx["ROOT"], kNow2026, "api.jot.local", fx["TH"], fx["CVSIG"]) == 2,
+              "valid 3-tier chain + SAN + CertificateVerify must return 2");
+        // 3b. Valid 3-tier chain with Root included in wire chain + case-insensitive wildcard SAN
+        check(run_chain({fx["LEAF"], fx["INTER"], fx["ROOT"]}, fx["ROOT"], kNow2026, "SUB.JOT.LOCAL", fx["TH"], no_sig) == 1,
+              "valid 3-tier chain with wildcard SAN *.jot.local must return 1");
+        // 3c. Wildcard SAN must reject bare apex, multi-label subdomain, and wrong domain
+        check(run_chain({fx["LEAF"], fx["INTER"]}, fx["ROOT"], kNow2026, "jot.local", fx["TH"], no_sig) == 0,
+              "wildcard *.jot.local must reject bare apex jot.local");
+        check(run_chain({fx["LEAF"], fx["INTER"]}, fx["ROOT"], kNow2026, "a.b.jot.local", fx["TH"], no_sig) == 0,
+              "wildcard *.jot.local must reject multi-label a.b.jot.local");
+        check(run_chain({fx["LEAF"], fx["INTER"]}, fx["ROOT"], kNow2026, "evil.com", fx["TH"], no_sig) == 0,
+              "wrong hostname must be rejected");
+        // 3d. RFC 6125 SAN-overrides-CN rule
+        check(run_chain({fx["LEAF"], fx["INTER"]}, fx["ROOT"], kNow2026, "cn-only.local", fx["TH"], no_sig) == 0,
+              "CN must NOT match when SAN dNSName is present");
+        // 3e. CN fallback when no SAN extension is present
+        check(run_chain({fx["LEAF_NOSAN"], fx["INTER"]}, fx["ROOT"], kNow2026, "LEGACY.JOT.LOCAL", fx["TH"], no_sig) == 1,
+              "CN fallback without SAN must match legacy.jot.local");
+        check(run_chain({fx["LEAF_NOSAN"], fx["INTER"]}, fx["ROOT"], kNow2026, "other.jot.local", fx["TH"], no_sig) == 0,
+              "CN fallback without SAN must reject other.jot.local");
+        ++passed;
+
+        // 4. Adversarial RFC 5280 & RFC 8446 rejection checks (8/8 fail-closed)
+        // 4a. Untrusted rogue Root CA
+        check(run_chain({fx["LEAF"], fx["INTER"]}, fx["ROGUE"], kNow2026, "api.jot.local", fx["TH"], no_sig) == 0,
+              "untrusted rogue Root CA must be rejected");
+        // 4b. Expired & not-yet-valid certificates
+        check(run_chain({fx["LEAF_EXP"], fx["INTER"]}, fx["ROOT"], kNow2026, "api.jot.local", fx["TH"], no_sig) == 0,
+              "expired leaf certificate must be rejected");
+        check(run_chain({fx["LEAF"], fx["INTER"]}, fx["ROOT"], 1600000000ULL, "api.jot.local", fx["TH"], no_sig) == 0,
+              "not-yet-valid certificate chain must be rejected");
+        // 4c. Non-CA intermediate (BasicConstraints cA=FALSE)
+        check(run_chain({fx["LEAF"], fx["INTER_NONCA"]}, fx["ROOT"], kNow2026, "api.jot.local", fx["TH"], no_sig) == 0,
+              "non-CA intermediate cert must be rejected");
+        // 4d. pathLenConstraint=0 violation on Root CA
+        check(run_chain({fx["LEAF"], fx["INTER"]}, fx["ROOT_PL0"], kNow2026, "api.jot.local", fx["TH"], no_sig) == 0,
+              "pathLenConstraint=0 violation must be rejected");
+        // 4e. 1-bit tampered Intermediate cert
+        {
+            auto bad_inter = fx["INTER"];
+            bad_inter[30] ^= 0x01u;
+            check(run_chain({fx["LEAF"], bad_inter}, fx["ROOT"], kNow2026, "api.jot.local", fx["TH"], no_sig) == 0,
+                  "1-bit tampered intermediate cert must be rejected");
+        }
+        // 4f. 1-bit tampered Leaf cert
+        {
+            auto bad_leaf = fx["LEAF"];
+            bad_leaf[30] ^= 0x01u;
+            check(run_chain({bad_leaf, fx["INTER"]}, fx["ROOT"], kNow2026, "api.jot.local", fx["TH"], no_sig) == 0,
+                  "1-bit tampered leaf cert must be rejected");
+        }
+        // 4g. 1-bit tampered TLS 1.3 CertificateVerify signature
+        {
+            auto bad_cv = fx["CVSIG"];
+            bad_cv[bad_cv.size() - 3] ^= 0x01u;
+            check(run_chain({fx["LEAF"], fx["INTER"]}, fx["ROOT"], kNow2026, "api.jot.local", fx["TH"], bad_cv) == 0,
+                  "1-bit tampered CertificateVerify signature must be rejected");
+        }
+        ++passed;
+
+        // 5. Live RFC 8446 TLS 1.3 + Full X.509 3-Tier PKI + CertificateVerify Interop against real OpenSSL 3 HTTPS server
+        const fs::path srv_js = fs::temp_directory_path() / "jot_v022_tls13_pki_srv.cjs";
+        const fs::path root_der_path = fs::temp_directory_path() / "jot_v022_root_ca.der";
+        const fs::path rogue_der_path = fs::temp_directory_path() / "jot_v022_rogue_ca.der";
+        {
+            std::ofstream out(srv_js, std::ios::binary);
+            check(out.is_open(), "cannot write temp TLS 1.3 PKI server script");
+            out << R"js(
+const crypto = require('crypto'), https = require('https'), fs = require('fs');
+const rootOut = process.argv[2], rogueOut = process.argv[3], expiredMode = process.argv[4] === 'expired';
+const dl = n => n < 128 ? Buffer.from([n]) : n < 256 ? Buffer.from([0x81, n]) : Buffer.from([0x82, n >> 8, n & 255]);
+const dt = (t, b) => Buffer.concat([Buffer.from([t]), dl(b.length), b]);
+const dsq = (...xs) => dt(0x30, Buffer.concat(xs));
+const dst = (...xs) => dt(0x31, Buffer.concat(xs));
+const din = b => dt(0x02, (b[0] & 0x80) ? Buffer.concat([Buffer.from([0]), b]) : b);
+const dbi = b => dt(0x03, Buffer.concat([Buffer.from([0]), b]));
+const dos = b => dt(0x04, b);
+const dbool = v => dt(0x01, Buffer.from([v ? 0xff : 0x00]));
+const doi = ns => { const o = [ns[0]*40+ns[1]]; for (let i=2;i<ns.length;i++){ let v=ns[i], p=[v&0x7f]; while((v>>=7)>0) p.unshift((v&0x7f)|0x80); o.push(...p);} return dt(0x06, Buffer.from(o)); };
+const toPem = der => '-----BEGIN CERTIFICATE-----\n' + der.toString('base64').match(/.{1,64}/g).join('\n') + '\n-----END CERTIFICATE-----\n';
+const alg = dsq(doi([1,2,840,10045,4,3,2]));
+const mkDn = cn => dsq(dst(dsq(doi([2,5,4,3]), dt(0x13, Buffer.from(cn)))));
+const mkExt = (oidNums, crit, valBuf) => dsq(doi(oidNums), ...(crit ? [dbool(true)] : []), dos(valBuf));
+const mkBc = (isCa, pathLen) => {
+  const parts = [];
+  if (isCa) parts.push(dbool(true));
+  if (pathLen !== null && pathLen !== undefined) parts.push(din(Buffer.from([pathLen])));
+  return mkExt([2,5,29,19], true, dsq(...parts));
+};
+const mkSan = names => mkExt([2,5,29,17], false, dsq(...names.map(s => dt(0x82, Buffer.from(s)))));
+const mkCert = (serial, issCn, subjCn, nb, na, pubKey, signKey, exts) => {
+  const val = dsq(dt(0x17, Buffer.from(nb)), dt(0x17, Buffer.from(na)));
+  const fields = [dt(0xa0, din(Buffer.from([2]))), din(Buffer.from([serial])), alg, mkDn(issCn), val, mkDn(subjCn), pubKey.export({type:'spki',format:'der'})];
+  if (exts && exts.length > 0) fields.push(dt(0xa3, dsq(...exts)));
+  const tbs = dsq(...fields);
+  return dsq(tbs, alg, dbi(crypto.sign('sha256', tbs, signKey)));
+};
+
+const rootK = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const rogueK = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const interK = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const leafK = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+
+const rootDer = mkCert(1, 'Jot Live Root CA', 'Jot Live Root CA', '240101000000Z', '351231235959Z', rootK.publicKey, rootK.privateKey, [mkBc(true, 1)]);
+const rogueDer = mkCert(2, 'Jot Live Root CA', 'Jot Live Root CA', '240101000000Z', '351231235959Z', rogueK.publicKey, rogueK.privateKey, [mkBc(true, 1)]);
+const interDer = mkCert(10, 'Jot Live Root CA', 'Jot Live Inter CA', '240101000000Z', '351231235959Z', interK.publicKey, rootK.privateKey, [mkBc(true, 0)]);
+const leafDer = mkCert(20, 'Jot Live Inter CA', 'api.jot.local', expiredMode ? '200101000000Z' : '240101000000Z', expiredMode ? '210101000000Z' : '351231235959Z', leafK.publicKey, interK.privateKey, [mkBc(false, null), mkSan(['api.jot.local', '*.jot.local'])]);
+
+fs.writeFileSync(rootOut, rootDer);
+fs.writeFileSync(rogueOut, rogueDer);
+const key = leafK.privateKey.export({ type: 'pkcs8', format: 'pem' });
+const cert = toPem(leafDer) + toPem(interDer);
+let served = 0;
+const maxConns = expiredMode ? 1 : 3;
+const srv = https.createServer({ key, cert, minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', ciphers: 'TLS_CHACHA20_POLY1305_SHA256' }, (req, res) => {
+  const c = req.socket.getCipher();
+  const body = 'JOT_OPENSSL_TLS13_PKI_PASS proto=' + req.socket.getProtocol() + ' cipher=' + (c ? c.name : '?') + '\n';
+  res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': Buffer.byteLength(body), 'Connection': 'close' });
+  res.end(body);
+});
+srv.on('connection', sock => {
+  sock.on('close', () => {
+    served++;
+    if (served >= maxConns) setTimeout(() => { srv.close(); process.exit(0); }, 50);
+  });
+});
+srv.on('tlsClientError', () => {});
+setTimeout(() => { srv.close(); process.exit(0); }, 10000).unref();
+srv.listen(0, '127.0.0.1', () => process.stdout.write('PORT=' + srv.address().port + '\n'));
+)js";
+        }
+
+        auto run_live_client = [&](const std::string& port_str, const fs::path& ca_path, const std::string& host) {
+            alignas(64) std::array<uint64_t, 16> watch{}, ev{};
+            alignas(64) std::array<uint8_t, 8192> tr{};
+            alignas(64) std::array<uint8_t, 4096> rec{}, scratch{}, plain{};
+            alignas(64) std::array<uint8_t, 2048> root_ca{};
+            const GenericArg args[] = {
+                GenericArg::region_mut(watch.data(), watch.size(), 64),
+                GenericArg::region_mut(ev.data(), ev.size(), 64),
+                GenericArg::region_mut(tr.data(), tr.size(), 64),
+                GenericArg::region_mut(rec.data(), rec.size(), 64),
+                GenericArg::region_mut(scratch.data(), scratch.size(), 64),
+                GenericArg::region_mut(plain.data(), plain.size(), 64),
+                GenericArg::region_mut(root_ca.data(), root_ca.size(), 64),
+            };
+            CapPolicy pol{};
+            pol.allowed_caps = kCapStdio | kCapNet | kCapArgs | kCapClock | kCapFsRead;
+            pol.cli_args = {port_str, ca_path.filename().string(), host};
+            pol.fs_sandbox_root = ca_path.parent_path();
+            pol.net_loopback_only = true;
+            pol.capture_stdio = true;
+            WatchdogConfig wd{};
+            wd.deadline_ms = 10000;
+            return ffi_call_wave_supervised(*pki_unit, pki_irv.contract, args, pol, wd);
+        };
+
+        auto launch_srv = [&](const char* mode) -> std::pair<FILE*, std::string> {
+#ifdef _WIN32
+            const std::string cmd = std::format("\"\"{}\" \"{}\" \"{}\" \"{}\" {}\"",
+                                                node_exe, srv_js.string(), root_der_path.string(), rogue_der_path.string(), mode);
+            FILE* fp = _popen(cmd.c_str(), "r");
+#else
+            const std::string cmd = std::format("\"{}\" \"{}\" \"{}\" \"{}\" {}",
+                                                node_exe, srv_js.string(), root_der_path.string(), rogue_der_path.string(), mode);
+            FILE* fp = popen(cmd.c_str(), "r");
+#endif
+            check(fp != nullptr, "failed to launch OpenSSL 3 PKI server");
+            char lbuf[128]{};
+            const bool got = std::fgets(lbuf, sizeof(lbuf), fp) != nullptr;
+            std::string pl = got ? std::string(lbuf) : std::string{};
+            while (!pl.empty() && (pl.back() == '\n' || pl.back() == '\r')) pl.pop_back();
+            check(pl.starts_with("PORT="), "TLS 1.3 PKI server did not emit PORT=: " + pl);
+            return {fp, pl.substr(5)};
+        };
+
+        // 5a. Valid 3-tier chain server: (1) Valid Root + SAN PASS, (2) Rogue Root FAIL_CHAIN, (3) Wrong Host FAIL_CHAIN
+        {
+            auto [fp, port_str] = launch_srv("valid");
+            auto r_ok = run_live_client(port_str, root_der_path, "sub.jot.local");
+            auto r_rogue = run_live_client(port_str, rogue_der_path, "api.jot.local");
+            auto r_host = run_live_client(port_str, root_der_path, "wrong.evil.local");
+#ifdef _WIN32
+            _pclose(fp);
+#else
+            pclose(fp);
+#endif
+            check(r_ok.has_value() && r_ok->value.gpr_bits == 0,
+                  "valid TLS 1.3 PKI client failed: " + (r_ok ? r_ok->io.stdout_captured : r_ok.error()));
+            check(r_ok->io.stdout_captured.contains("TLS13_PKI VERIFIED_CHAIN_AND_CERTVERIFY") &&
+                      r_ok->io.stdout_captured.contains("HTTP/1.1 200 OK") &&
+                      r_ok->io.stdout_captured.contains("JOT_OPENSSL_TLS13_PKI_PASS proto=TLSv1.3 cipher=TLS_CHACHA20_POLY1305_SHA256"),
+                  "TLS 1.3 PKI response mismatch: " + r_ok->io.stdout_captured);
+            check(r_rogue.has_value() && r_rogue->value.gpr_bits == 1 &&
+                      r_rogue->io.stdout_captured.contains("TLS13_PKI FAIL_CHAIN"),
+                  "rogue Root CA must be rejected live with FAIL_CHAIN: " + (r_rogue ? r_rogue->io.stdout_captured : r_rogue.error()));
+            check(r_host.has_value() && r_host->value.gpr_bits == 1 &&
+                      r_host->io.stdout_captured.contains("TLS13_PKI FAIL_CHAIN"),
+                  "wrong hostname must be rejected live with FAIL_CHAIN: " + (r_host ? r_host->io.stdout_captured : r_host.error()));
+        }
+        // 5b. Expired leaf cert server: rejected live via cap.clock_wall_ns()
+        {
+            auto [fp, port_str] = launch_srv("expired");
+            auto r_exp = run_live_client(port_str, root_der_path, "api.jot.local");
+#ifdef _WIN32
+            _pclose(fp);
+#else
+            pclose(fp);
+#endif
+            check(r_exp.has_value() && r_exp->value.gpr_bits == 1 &&
+                      r_exp->io.stdout_captured.contains("TLS13_PKI FAIL_CHAIN"),
+                  "expired leaf cert must be rejected live via wall clock: " + (r_exp ? r_exp->io.stdout_captured : r_exp.error()));
+        }
+
+        fs::remove(srv_js, ec);
+        fs::remove(root_der_path, ec);
+        fs::remove(rogue_der_path, ec);
+        live_pki_ok = true;
+        ++passed;
+    }
+
+    std::printf("[7.8/v0.2.2] %d passed, 0 failed (Pure-.jots X.509 v3 PKI Root-CA Chain + Wildcard SAN + RFC 8446 CertificateVerify + OpenSSL 3 Live=%s)\n",
+                passed, live_pki_ok ? "PASS" : "skipped");
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -2977,6 +3394,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(79, "v0.2.1 Zero-LLVM RISC-V 64 (RV64GC + RVV 1.0) Backend, JOT-RV64-CERT/1 TCB & EM_RISCV ELF64", [] {
         test_phase_7_7_v021();
+    });
+    suite(80, "v0.2.2 Pure-.jots X.509 v3 PKI Root-CA Chain Validation & Authenticated RFC 8446 TLS 1.3 OpenSSL 3 Interop", [] {
+        test_phase_7_8_v022();
     });
 }
 
