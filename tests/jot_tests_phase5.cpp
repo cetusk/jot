@@ -5801,6 +5801,133 @@ void test_phase_7_20_v034() {
                 passed);
 }
 
+// =================================================================================================
+// Suite 93: v0.3.5 Complete Vertical Bare-Metal jot OS v8 on Live QEMU 10.1.2
+//           Hardware W^X + Ring-3 IPC + Real VirtIO-blk DMA (UTF-8 Boot Cmd + Merkle Superblock)
+//           + Bounded-Tick Queue + Zero-JS 2D Graphical Window Compositor -> Bochs VBE LFB VRAM
+// =================================================================================================
+void test_phase_7_21_v035() {
+    using namespace jot;
+    int passed = 0;
+    const fs::path root = repo_root();
+
+    // 1. Full 3-tier verification (verify_ir + JOT-CERT/6 zero_alloc + JOT-HYBRID/8) & zero-linker ElfKernel emission
+    const UnitIR ir = load_with_imports(root / "examples/jot_os_kernel_v8.jots");
+    const auto irv = verify_ir(ir);
+    check(irv.ok, "verify_ir(examples/jot_os_kernel_v8.jots): " +
+                      (irv.diagnostics.empty() ? std::string{} : irv.diagnostics[0].message));
+    auto cu = compile_wave_unit(ir);
+    check(cu.has_value(), "compile_wave_unit(jot_os_kernel_v8): " + (cu ? std::string{} : cu.error()));
+    const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+    check(cert.verified && cert.rt.zero_alloc && cert.granted_caps == kFreestandingCapsMask,
+          "jot_os_kernel_v8 JOT-CERT/6 + zero_alloc + freestanding caps");
+    const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+    check(hv.verified, "jot_os_kernel_v8 JOT-HYBRID/8 3-tier verification");
+    ++passed;
+
+    const auto ei = make_emit(ir, irv.contract, cert, cu->kernel.code);
+    const auto elf = aot::emit_binary(ei, aot::Format::ElfKernel);
+    check(elf.has_value() && elf->bytes.size() > 30000,
+          "emit_binary(ElfKernel, jot_os_kernel_v8): " + (elf ? std::string{} : elf.error()));
+    check(elf->bytes[0] == 0x7F && elf->bytes[1] == 'E' && elf->bytes[2] == 'L' && elf->bytes[3] == 'F',
+          "jot_os_kernel_v8 valid ELF64 magic");
+    ++passed;
+
+    // 2. Live QEMU 10.1.2 bare-metal boot:
+    //    (a) Formatted VirtIO-blk boot disk with real multi-byte UTF-8 command ("JOT V8 日" = 10 B / 8 codepoints)
+    //        -> Ring-3 IPC + UTF-8 decode -> Bounded-Tick (tick_ev=8) -> Zero-JS 2D Window Compositor -> Bochs VBE VRAM
+    //        -> Merkle Superblock sector 1 host persistence check ("JOTV8OS!" + SHA-256(sec0) + tick_digest + XOR tail)
+    //    (b) Adversarial corrupted UTF-8 boot command (UTF-16 surrogate 0xED 0xA0 0x80) -> fail-closed utf8_ok=0 FAIL!
+    bool qemu_ran = false;
+#ifndef _WIN32
+    std::string qemu_exe = get_env_str("JOT_QEMU");
+    if (qemu_exe.empty()) qemu_exe = find_on_path("qemu-system-x86_64");
+    if (!qemu_exe.empty()) {
+        const fs::path tmp_elf = fs::temp_directory_path() / "jot_os_kernel_v8_test.elf";
+        const fs::path tmp_disk = fs::temp_directory_path() / "jot_os_v8_disk.img";
+        {
+            std::ofstream out(tmp_elf, std::ios::binary);
+            check(out.is_open(), "cannot write temp jot_os_kernel_v8.elf");
+            out.write(reinterpret_cast<const char*>(elf->bytes.data()), std::streamsize(elf->bytes.size()));
+        }
+        auto run_v8_qemu = [&](std::span<const uint8_t> cmd_bytes) -> std::tuple<int, std::string, std::vector<uint8_t>, Digest> {
+            std::vector<uint8_t> disk(65536, 0);
+            disk[0] = 'J'; disk[1] = 'C'; disk[2] = 'M'; disk[3] = 'D';
+            disk[4] = uint8_t(cmd_bytes.size());
+            std::memcpy(disk.data() + 5, cmd_bytes.data(), cmd_bytes.size());
+            for (size_t i = 5 + cmd_bytes.size(); i < 512; ++i) {
+                disk[i] = uint8_t((i * 41u + 17u) & 0xFFu);
+            }
+            Sha256 sec0_sha;
+            sec0_sha.update(std::span<const uint8_t>(disk.data(), 512));
+            const Digest sec0_digest = sec0_sha.finish();
+            {
+                std::ofstream dout(tmp_disk, std::ios::binary);
+                check(dout.is_open(), "cannot write temp virtio-blk v8 disk image");
+                dout.write(reinterpret_cast<const char*>(disk.data()), std::streamsize(disk.size()));
+            }
+            const std::string cmd = std::format(
+                "timeout 15 \"{}\" -kernel \"{}\" -cpu max -m 128M -display none -vga std -monitor none -serial stdio -no-reboot "
+                "-device isa-debug-exit,iobase=0xf4,iosize=0x04 "
+                "-drive file=\"{}\",if=none,format=raw,id=hd0 -device virtio-blk-pci,drive=hd0,disable-modern=on 2>&1",
+                qemu_exe, tmp_elf.string(), tmp_disk.string());
+            const auto [rc, log] = run_cmd_capture(cmd);
+            std::vector<uint8_t> after_disk(1024, 0);
+            {
+                std::ifstream din(tmp_disk, std::ios::binary);
+                check(din.is_open(), "cannot reopen temp virtio-blk v8 disk image");
+                din.read(reinterpret_cast<char*>(after_disk.data()), std::streamsize(after_disk.size()));
+                check(din.gcount() == 1024, "short read on post-QEMU virtio-blk v8 disk image");
+            }
+            return {rc, log, std::move(after_disk), sec0_digest};
+        };
+
+        // (a) Valid multi-byte UTF-8 command: "JOT V8 " (7 B) + U+65E5 (3 B: E6 97 A5) = 10 B, 8 codepoints!
+        const std::array<uint8_t, 10> valid_cmd = {'J', 'O', 'T', ' ', 'V', '8', ' ', 0xE6, 0x97, 0xA5};
+        const auto [rc_ok, log_ok, after_ok, sec0_dig] = run_v8_qemu(valid_cmd);
+        check(rc_ok == 1, std::format("QEMU jot_os_kernel_v8 expected isa-debug-exit rc=1, got {}: {}", rc_ok, log_ok));
+        check(log_ok.find("[P1][P2]") != std::string::npos, "QEMU jot_os_kernel_v8 missing Ring-3 [P1][P2]: " + log_ok);
+        check(log_ok.find("[JOT-OS-V8] BOOT cr3=0x") != std::string::npos &&
+                  log_ok.find(" wx=1 ") != std::string::npos &&
+                  log_ok.find(" utf8_ok=1 ") != std::string::npos &&
+                  log_ok.find(" tick_ev=8 ") != std::string::npos &&
+                  log_ok.find(" blk_rt=1 ") != std::string::npos &&
+                  log_ok.find(" ui_ok=1 ") != std::string::npos &&
+                  log_ok.find(" fb_ok=1 ") != std::string::npos &&
+                  log_ok.find(" p1_exit=1042 p2_ipc=966 PASS") != std::string::npos,
+              "QEMU jot_os_kernel_v8 telemetry mismatch: " + log_ok);
+
+        // Verify host disk image sector 1 Merkle Superblock persistence
+        const uint8_t* s1 = after_ok.data() + 512;
+        check(std::memcmp(s1, "JOTV8OS!", 8) == 0, "sector 1 missing JOTV8OS! superblock magic");
+        check(std::memcmp(s1 + 8, sec0_dig.data(), 32) == 0, "sector 1 SHA-256(sec0) mismatch");
+        uint64_t persisted_tick_dig = 0;
+        std::memcpy(&persisted_tick_dig, s1 + 40, 8);
+        check(persisted_tick_dig != 0, "sector 1 tick_state_digest must be non-zero");
+        for (size_t i = 48; i < 512; ++i) {
+            check(s1[i] == uint8_t(after_ok[i] ^ 0x5Au), std::format("sector 1 XOR payload mismatch at byte {}", i));
+        }
+
+        // (b) Adversarial corrupted UTF-8 (UTF-16 surrogate 0xED 0xA0 0x80) -> bare-metal fail-closed rejection!
+        const std::array<uint8_t, 3> bad_cmd = {0xED, 0xA0, 0x80};
+        const auto [rc_bad, log_bad, after_bad, sec0_bad] = run_v8_qemu(bad_cmd);
+        (void)after_bad;
+        (void)sec0_bad;
+        check(rc_bad == 3 && log_bad.find(" utf8_ok=0 ") != std::string::npos && log_bad.find(" FAIL") != std::string::npos,
+              std::format("QEMU jot_os_kernel_v8 must fail-closed on invalid UTF-8 (rc={}): {}", rc_bad, log_bad));
+
+        std::error_code ec;
+        fs::remove(tmp_elf, ec);
+        fs::remove(tmp_disk, ec);
+        qemu_ran = true;
+        ++passed;
+    }
+#endif
+
+    std::printf("[7.21/v0.3.5] %d passed, 0 failed (Complete Vertical Bare-Metal jot OS v8: ElfKernel=%zu B, Zero-JS 2D Compositor + UTF-8 + Bounded-Tick + VirtIO-blk + Bochs VBE VRAM; QEMU=%s)\n",
+                passed, elf->bytes.size(), qemu_ran ? "LIVE_PASS+ADV_UTF8_REJECT" : "skipped_on_win");
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -5890,6 +6017,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(92, "v0.3.4 Modular Compositional App, @import-Aware O(delta) Linker, RFC 3629 UTF-8 & Bounded-Tick Zero-JS UI", [] {
         test_phase_7_20_v034();
+    });
+    suite(93, "v0.3.5 Complete Vertical Bare-Metal jot OS v8 on Live QEMU: W^X + Ring-3 + VirtIO-blk + UTF-8 + Bounded-Tick + Zero-JS 2D UI -> Bochs VBE VRAM", [] {
+        test_phase_7_21_v035();
     });
 }
 

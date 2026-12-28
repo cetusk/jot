@@ -6,6 +6,19 @@
 
 ---
 
+## [v0.3.5] - 2026-12-29 — 完全垂直ベアメタル `jot OS v8`：ゼロ JS 2D ウィンドウコンポジタ・UTF-8・Bounded-Tick 実機 QEMU 実証
+
+`v0.3.5` では、C/C++ ランタイム・JavaScript・ブラウザ・動的メモリ確保（`proof.zero_alloc()`）を一切介さず、ハードウェアから 2D グラフィカルウィンドウ描画までを **単一 45.6 KB・ゼロリンカ ELF64 カーネル（`examples/jot_os_kernel_v8.jots`）** に垂直統合し、実機 QEMU 10.1.2 上で実証しました。
+
+### 主な変更点
+
+- **完全垂直ベアメタルデスクトップカーネル（`examples/jot_os_kernel_v8.jots`）**:
+  ハードウェア W^X ページング＋PIT IRQ0＋マルチプロセス Ring-3 `iretq`/`syscall`/`sysret` IPC（`[P1][P2]`）、実 VirtIO-blk レガシー PCI Split-Virtqueue DMA（`cap.hal_blk_rw`）、厳格 RFC 3629 マルチバイト UTF-8 ブートコマンド復号（`lib/utf8.jots`）、Bounded-Tick イベントキュー＋FNV-1a 状態ダイジェスト（`lib/tick.jots`）、SHA-256 Merkle スーパーブロック永続化（`JOTV8OS!`, `lib/crypto.jots`）、およびゼロ JS 2D グラフィカルウィンドウコンポジタ（`lib/text2d.jots` + `lib/gfx2d.jots`）→ 実 Bochs VBE LFB VRAM 転送＆ハードウェアリードバックチェックサム照合（`cap.hal_fb_blit`）を単一カーネルで完結。全 3 層検証（`verify_ir` + `JOT-CERT/6` 6,624 命令／最悪スタック 1,672 B／`zero_alloc=PASS` + `JOT-HYBRID/8`）に合格。
+- **実機 QEMU 10.1.2 検証 ＆ 敵対的 Suite 93**:
+  **Suite 93**（全 93 スイート）を追加し、実機 QEMU 10.1.2 上で有効なマルチバイト UTF-8 コマンド（`"JOT V8 日"` 10 B / 8 コードポイント → `utf8_ok=1 tick_ev=8 blk_rt=1 ui_ok=1 fb_ok=1 PASS`＋ホスト `disk.img` セクタ 1 の SHA-256・`tick_state_digest` 永続化照合）および敵対的不正 UTF-8 サロゲート（`0xED 0xA0 0x80` → ベアメタル側フェイルクローズ `utf8_ok=0 FAIL`）の双方を実証。Windows MSVC `/W4 /WX`・Linux GCC 14.3.0 `-Wall -Wextra -Werror`（警告 0）で確認済み。
+
+---
+
 ## [v0.3.4] - 2026-12-29 — 大規模純 `.jots` アプリ基盤：`@import` 対応構成的リンカ・RFC 3629 UTF-8・Bounded-Tick ＆ ゼロ JS テキスト UI
 
 `v0.3.4` では、中〜大規模な常駐アプリを 100% 純粋 `.jots` で構築するためのスケーラビリティ基盤を整備しました。`jot link`（`JOT-COMP-CERT/1`）で `@import` を含む `.jotg` モジュールグラフの自動解決と $O(\Delta)$ 増分キャッシュ検証に対応し、3 つのゼロアロケーション標準ライブラリ（`lib/utf8.jots`・`lib/tick.jots`・`lib/text2d.jots`）を追加しました。

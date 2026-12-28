@@ -6,6 +6,19 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.3.5] - 2026-12-29 — Complete Vertical Bare-Metal `jot OS v8`: Zero-JS 2D Window Compositor, UTF-8 & Bounded-Tick on Live QEMU
+
+`v0.3.5` proves the complete 100% pure-`jot` vertical stack from bare-metal x86-64 hardware all the way to a graphical multi-window desktop in a single zero-linker `45.6 KB` ELF64 kernel (`examples/jot_os_kernel_v8.jots`) with zero C/C++ runtime, zero JavaScript, zero browser, and zero dynamic allocation (`proof.zero_alloc()`).
+
+### Highlights
+
+- **Vertical Bare-Metal Desktop Kernel (`examples/jot_os_kernel_v8.jots`)**:
+  Unifies hardware W^X paging + PIT IRQ0 + multi-process Ring-3 `iretq`/`syscall`/`sysret` IPC (`[P1][P2]`), real VirtIO-blk legacy PCI Split-Virtqueue DMA (`cap.hal_blk_rw`), strict RFC 3629 multi-byte UTF-8 boot-command decoding (`lib/utf8.jots`), Bounded-Tick event ring & deterministic FNV-1a state digest (`lib/tick.jots`), SHA-256 Merkle Superblock persistence (`JOTV8OS!`, `lib/crypto.jots`), and a zero-JS 2D graphical window compositor (`lib/text2d.jots` + `lib/gfx2d.jots`) blitted to real Bochs VBE LFB VRAM (`cap.hal_fb_blit`) with hardware readback checksum verification. Passes full 3-tier verification (`verify_ir` + `JOT-CERT/6` 6,624 instructions / 1,672 B worst-case stack / `zero_alloc=PASS` + `JOT-HYBRID/8`).
+- **Live QEMU 10.1.2 Verification & Adversarial Suite 93**:
+  Added **Suite 93** (`kTotalSuites = 93`) booting `jot_os_kernel_v8.elf` live on QEMU 10.1.2 with both a valid multi-byte UTF-8 boot command (`"JOT V8 日"`, 10 B / 8 codepoints -> `utf8_ok=1 tick_ev=8 blk_rt=1 ui_ok=1 fb_ok=1 PASS` + host `disk.img` sector 1 SHA-256 & `tick_state_digest` verification) and an adversarial invalid UTF-8 surrogate payload (`0xED 0xA0 0x80` -> bare-metal fail-closed `utf8_ok=0 FAIL`). Verified on Windows MSVC `/W4 /WX` and Linux GCC 14.3.0 `-Wall -Wextra -Werror` (0 warnings).
+
+---
+
 ## [v0.3.4] - 2026-12-29 — Modular Pure-`.jots` App Foundation: `@import`-Aware Compositional Linker, RFC 3629 UTF-8, Bounded-Tick & Zero-JS Text UI
 
 `v0.3.4` eliminates the scaling bottlenecks for writing large resident applications 100% in pure `.jots`, upgrading `jot link` (`JOT-COMP-CERT/1`) to resolve `@import` dependencies automatically inside multi-unit `.jotg` graphs with $O(\Delta)$ incremental verification, and adding three zero-allocation standard library modules (`lib/utf8.jots`, `lib/tick.jots`, `lib/text2d.jots`).
