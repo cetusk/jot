@@ -6,6 +6,24 @@
 
 ---
 
+## [v0.3.1] - 2026-12-28 — 固定バッファ ゼロコピー非同期 I/O（`IORING_REGISTER_BUFFERS` / IOCP）＆ `jot bench --io-ring`
+
+`v0.3.1` では、`v0.2.8` のゼロ libc カーネル非同期 I/O リングへ **固定バッファ事前登録によるゼロコピー I/O（`cap.io_ring_register_buf` / `cap.io_ring_submit_fixed_read` / `cap.io_ring_submit_fixed_write`）** とマルチスレッド計測コマンド **`jot bench --io-ring [--json]`** を追加し、Linux `io_uring`（生システムコール `SYS_io_uring_register 427`）および Windows `IOCP` での毎操作ページピン留めコストを削減しました。
+
+### 主な変更点
+
+- **ゼロ libc 固定バッファ登録 ＆ ゼロコピー投入（`src/jot_io_ring.hpp`）**:
+  - **Linux**：生システムコール `SYS_io_uring_register (427)` により `IORING_REGISTER_BUFFERS (0)` / `IORING_UNREGISTER_BUFFERS (1)`（リングあたり最大 8 `iovec` スロット、`close()` 時に自動登録解除）を実行し、`sqe.buf_index` を指す真の **`IORING_OP_READ_FIXED (4)` / `IORING_OP_WRITE_FIXED (5)`** SQE を投入します。
+  - **Windows**：登録バッファを事前検証・ピン留め（`VirtualLock` / `close()` 時 `VirtualUnlock`）し、登録済み IOCP スロットから直接 overlapped `ReadFile` / `WriteFile` をディスパッチします。
+- **静的ケイパビリティ強制 ＆ `JOT-HYBRID/8` 検証対応（`src/jot_ir.hpp`, `src/jot_cap_io.hpp`, `src/jot_hybrid_verify.hpp`）**:
+  3 つの新操作（`CapOpId 99..101`、`kCapOpLast = 101`、Suite 57 同期済み）：`cap.io_ring_register_buf(ring, Buf, len) -> buf_idx`、`cap.io_ring_submit_fixed_read(...)`（`@cap.grant(fs_read)`）、`cap.io_ring_submit_fixed_write(...)`（`@cap.grant(fs_write)`）を追加し、`CapHost` モデルへ組み込むことで全 3 層 `JOT-HYBRID/8` 検証に対応しました。
+- **認証済みデモ（`examples/cli_async_io_ring_fixed.jots`）・マルチスレッドベンチマーク（`jot bench --io-ring`）・敵対的 Suite 89**:
+  - `examples/cli_async_io_ring_fixed.jots` は全 3 層（`verify_ir` + `JOT-CERT/6` + `JOT-HYBRID/8`）を通過し、4 本のバッファを事前登録して固定バッファ非同期書込／読込＋純粋 `.jots` SHA-256 照合を完走します。
+  - `jot bench --io-ring [--json]` を追加し、1T（2 MiB / 512 × 4 KiB）と 4T（8 MiB / 2,048 × 4 KiB）で同期・標準非同期リング・固定バッファゼロコピーの 3 方式を実測します（Windows 4T IOCP 固定ゼロコピー **`1,674.9 MiB/s` / `428.8 kIOPS`** 同期比 **+45.6%**、Linux 1T `io_uring` 固定ゼロコピーは標準 `io_uring` 比 **+30.1%**）。
+  - 3 層検証・権限不足拒否・実機固定バッファ登録（Windows IOCP / Linux `SYS_io_uring_register 427` 双方で `fixed_reg=1`）・4 スレッド並列ゼロコピーストレステストを含む **Suite 89**（全 89 スイート）を追加し、Windows MSVC `/W4 /WX`（Suite 89/86/57、警告 0）および Linux GCC 14.3.0 `-Wall -Wextra -Werror`（Suite 89/86/57、警告 0）双方で合格しました。
+
+---
+
 ## [v0.3.0] - 2026-12-28 — ベアメタル `jot OS v7` 実機 QEMU 上での純粋 `.jots` TCP + RFC 8446 TLS 1.3 HTTPS 通信
 
 `v0.3.0` では、ベアメタル検証済みネットワークの決定的なマイルストーンを達成しました。単一 **57,504 バイト・ゼロリンカ・ゼロ libc・`proof.zero_alloc()` の x86-64 ELF64 マイクロカーネル（`examples/jot_os_kernel_v7.jots`）** が実機 QEMU 10.1.2 上で直接起動し、ハードウェア W^X ページング・PIT タイマ IRQ0・マルチプロセス Ring-3 `iretq`/`syscall`/`sysret` IPC（`[P1][P2]`）・実 VirtIO-net Legacy PCI Split-Virtqueue RX/TX DMA を駆動した上で、**純粋 `.jots` 実装の Ethernet + ARP + IPv4 + RFC 793 TCP + RFC 8446 TLS 1.3（`X25519` + `HKDF-SHA256` + `ChaCha20-Poly1305`）** によりホスト側の実 OpenSSL 3 TLS 1.3 HTTPS サーバから暗号化 HTTP/1.1 200 OK を取得・復号検証します。

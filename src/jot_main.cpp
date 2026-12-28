@@ -893,6 +893,8 @@ void print_usage(FILE* f) {
     jot_io::println(f, "       jot verify <file.jots> --arch arm64  (ARM64 Minimal TCB: JOT-ARM64-CERT, zero_alloc + static WCET of @rt units)");
     jot_io::println(f, "       jot bench --gpu [examples-dir] [--json]");
     jot_io::println(f, "           Phase 4.2 / 4.5: 5 GPU kernels + 4 cross-ISA units: emulator / CPU parity, live CUDA (nvcuda.dll / libcuda.so.1) parity + timing");
+    jot_io::println(f, "       jot bench --io-ring [--json]");
+    jot_io::println(f, "           v0.3.1: zero-libc kernel async I/O ring (Linux io_uring / Windows IOCP): sync vs async vs fixed-buffer zero-copy (1T & 4T)");
     jot_io::println(f, "       jot bench [examples-dir] [--json]");
     jot_io::println(f, "           certify every unit, check correctness, benchmark vs MSVC / GCC baselines; phase2_5: live AOT .dll / .so + 20-unit ARM64 parity; phase_s1 / phase_s2: standalone executables; phase_s3: self-hosted bootstrap");
     jot_io::println(f, "       jot morph --bench [--json]");
@@ -2677,6 +2679,10 @@ int main(int argc, char** argv) {
         if (!bad_opt && !args.empty() && args[0] == "build") return cmd_build(args, json, copt);
         if (args.size() == 1 && args[0] == "probe") return cmd_probe(json);
         if (!bad_opt && !args.empty() && args[0] == "morph") return cmd_morph(args, json);
+        if (!args.empty() && args[0] == "bench" && std::find(args.begin(), args.end(), std::string("--io-ring")) != args.end()) {
+            std::erase(args, std::string("--io-ring"));
+            if (args.size() <= 1) return cmd_bench_io_ring(json);
+        }
         if (!args.empty() && args[0] == "bench" && std::find(args.begin(), args.end(), std::string("--gpu")) != args.end()) {
             std::erase(args, std::string("--gpu"));
             if (args.size() <= 2) return cmd_bench_gpu(args.size() == 2 ? std::filesystem::path(args[1]) : find_examples(), json);

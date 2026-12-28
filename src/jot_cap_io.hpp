@@ -387,9 +387,11 @@ struct CapTelemetry {
     // v0.1.4: zero-trust GPU telemetry
     uint64_t gpu_dispatches = 0;
     uint64_t gpu_threads = 0;
-    // v0.2.8: zero-libc kernel async I/O ring (Linux io_uring / Windows IOCP) telemetry
+    // v0.2.8 / v0.3.1: zero-libc kernel async I/O ring (Linux io_uring / Windows IOCP) + fixed-buffer zero-copy telemetry
     uint64_t io_ring_ops = 0;
+    uint64_t io_ring_fixed_ops = 0;
     uint8_t io_ring_backend = 0;  // 1=LinuxIoUring, 2=Win32Iocp, 3=PreadPwriteFallback
+    bool io_ring_fixed_registered = false;
 };
 
 // =====================================================================================
@@ -2354,6 +2356,44 @@ inline uint64_t dispatch_hi(CapContext& c, uint32_t op_id, const std::array<uint
                 if (ring == nullptr || !ring->used || a[0] != cap_handle(ring->gen, rslot)) return fail(c, "cap.bad_handle");
                 ring->close();
                 return 0;
+            }
+            // ---- v0.3.1: fixed-buffer zero-copy registration (Linux IORING_REGISTER_BUFFERS / Windows IOCP pre-pinned) ----
+            case kOpIoRingRegisterBuf: {  // (ring, buf, len) -> buf_idx
+                if (a[2] == 0 || a[2] > 0x40000000ULL) return fail(c, "cap.io_ring_args");
+                if (!in_bounds(c, a[1], a[2], true)) return fail(c, "cap.buffer_bounds");
+                const uint64_t rslot = cap_handle_slot(a[0]);
+                cap_detail::IoRingSlot* ring =
+                    c.res && rslot >= 1 && rslot <= cap_detail::kIoRingSlots ? &c.res->io_rings[size_t(rslot - 1)] : nullptr;
+                if (ring == nullptr || !ring->used || a[0] != cap_handle(ring->gen, rslot)) return fail(c, "cap.bad_handle");
+                const int32_t idx = ring->register_buf(ptr(a[1]), uint32_t(a[2]));
+                if (idx < 0) return fail(c, "cap.io_ring_full");
+                c.telemetry.io_ring_fixed_registered = ring->fixed_kernel_registered;
+                return uint64_t(idx);
+            }
+            case kOpIoRingSubmitFixedRead:
+            case kOpIoRingSubmitFixedWrite: {  // (ring, fd, buf_idx, len, offset, tag) -> 1
+                const bool is_wr = (op_id == kOpIoRingSubmitFixedWrite);
+                if (a[2] >= cap_detail::kIoRingMaxRegBufs || a[3] > 0x40000000ULL) return fail(c, "cap.io_ring_args");
+                const uint64_t rslot = cap_handle_slot(a[0]);
+                cap_detail::IoRingSlot* ring =
+                    c.res && rslot >= 1 && rslot <= cap_detail::kIoRingSlots ? &c.res->io_rings[size_t(rslot - 1)] : nullptr;
+                if (ring == nullptr || !ring->used || a[0] != cap_handle(ring->gen, rslot)) return fail(c, "cap.bad_handle");
+                if (a[2] >= ring->reg_buf_count || a[3] > ring->reg_bufs[size_t(a[2])].len) return fail(c, "cap.buffer_bounds");
+                const uint64_t fslot = cap_handle_slot(a[1]);
+                CapResources::File* f =
+                    c.res && fslot >= 1 && fslot <= kCapHandleSlots ? &c.res->files[size_t(fslot - 1)] : nullptr;
+                if (f == nullptr || f->h == CapResources::kNoFile || a[1] != cap_handle(f->gen, fslot) ||
+                    (is_wr ? !(f->flags & kFsOpenWrite) : !(f->flags & kFsOpenRead))) {
+                    return fail(c, "cap.bad_handle");
+                }
+                if (!ring->submit_fixed(f->h, (f->flags & kFsOpenRead) != 0, (f->flags & kFsOpenWrite) != 0,
+                                        uint32_t(a[2]), uint32_t(a[3]), a[4], a[5], is_wr)) {
+                    return fail(c, "cap.io_ring_full");
+                }
+                c.telemetry.io_bytes += a[3];
+                ++c.telemetry.io_ring_ops;
+                ++c.telemetry.io_ring_fixed_ops;
+                return 1;
             }
             default: return fail(c, "cap.permission_denied");
         }

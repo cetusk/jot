@@ -92,7 +92,7 @@ All `jot` numbers below come from pure-`.jots` outputs verified by independent M
 | **3-Stage Self-Hosting Fixed Point** | `SHA-256(jotc2) == SHA-256(jotc3)` | Bit-identical across Windows (`pe-exe`) and Linux (`elf-exe` static PIE) |
 | **Pure-`.jots` Toolchain** | **15 programs** (`stage1/jotc` + 14 `tools/`) | Zero libc / external linker; built after discarding C++ via `scripts/bootstrap_pure` |
 | **Standard Library (`lib/`)** | **19 modules** (`@import` pure `.jots`) | Math (`1 ULP`), Crypto (SHA-256/ChaCha20-Poly1305), **TLS 1.3 (X25519 + RFC 8446 AEAD)**, DEFLATE, PNG, JSON, HTTP, ECS, 2D/Audio/UI |
-| **Verification Suites** | **68 / 68 suites** · **0 warnings** | MSVC (`/W4 /WX`) & GCC 13 (`-Wall -Wextra -Werror`); `--review` 3,607 Win / 3,604 Linux checks |
+| **Verification Suites** | **89 / 89 suites** · **0 warnings** | MSVC (`/W4 /WX`) & GCC 13 (`-Wall -Wextra -Werror`); `--review` 3,607 Win / 3,604 Linux checks |
 
 - **Sandboxing, Explainability, and Deterministic Replay**: `jot run --sandbox <dir>`, `jot run --record / --replay` (`JOT-TRACE/1`), `jot view --explain [--json]`, and `.jotmap` (PC → `file:line` fault attribution).
 - **Verified Live Binary Reconfiguration (`jot morph`)**: Re-synthesizes specialized AVX2 kernels in the background under a fixed `L0 @axiom`, runs full independent verification, seals `RW→RX`, and performs lock-free atomic hot-swaps (rejecting 5/5 injected sabotage cases live).
@@ -138,7 +138,7 @@ One-command launchers (`scripts/run_os_demo.ps1` / `scripts/run_os_demo.sh`) and
 # 1. Stage 0 reference build (/W4 /WX, 0 warnings)
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 
-# 2. Adversarial test suite (68 suites; use --suite <N> for a single suite)
+# 2. Adversarial test suite (89 suites; use --suite <N> for a single suite)
 .\bin\jot_tests.exe
 
 # 3. Zero-C++ bootstrap from minimal genesis seed (15 pure-.jots tools + 11 self-tests)
@@ -176,7 +176,7 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 | `os/` & `web/` | Pure-`.jots` browser `jot OS` kernels, self-optimizer, Web Shield, and modular zero-CDN desktop frontend |
 | `examples/` | 52 standalone zero-libc CLI apps, TLS 1.3 HTTPS client, browser OS apps, and microkernel units |
 | `stdlib/` | Verified containers & algorithms for C++ hosts (`Vec`, `RingBuf`, `HashMap`, Sort, UTF-8) |
-| `tests/` | Modular adversarial verification suite (`tests/jot_adversarial_tests.cpp` + `tests/jot_tests_phase5.cpp`, 68 suites + `--review`) |
+| `tests/` | Modular adversarial verification suite (`tests/jot_adversarial_tests.cpp` + `tests/jot_tests_phase5.cpp`, 89 suites + `--review`) |
 | `scripts/` | Dual-OS builds, 3-stage bootstrap, pure zero-C++ bootstrap, Wasm OS build, and hygiene checks |
 | `docs/` | Architecture notes, benchmark report, phase specifications, and visual assets |
 
@@ -188,7 +188,7 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 
 - **General-purpose application development**: Established general-purpose languages (C, C++, Rust, etc.) remain better suited for broad human-written ecosystems, libraries, and IDE tooling. `jot` focuses on verifiable compute kernels, sandboxed execution, and explicit contract boundaries for AI-assisted synthesis.
 - **GPU mixed precision & Tensor Cores**: `JOT-PTX-CERT/1` and the warp emulator certify IEEE-754 FP16/BF16, Ampere+ `cp.async`, and Tensor Core `mma.sync.aligned.m16n8k16.row.col.f32.{f16,bf16}` (verified bit-identical on real NVIDIA RTX 4070 Ti SUPER Tensor Core hardware); automatic high-level `.jots` Tensor Core lowering is still an open research area.
-- **Networking & async I/O**: Zero-libc TCP/UDP, non-blocking `cap.net_poll` (`poll`/`WSAPoll`), HTTP/1.1, pure-`.jots` RFC 7748 X25519 + full RFC 8446 TLS 1.3 client handshake (`TLS_CHACHA20_POLY1305_SHA256`), full pure-`.jots` **RFC 5280 X.509 v3 PKI root-CA certificate chain validation** (`Leaf → Intermediate CA → Root CA`, `BasicConstraints`, `pathLenConstraint`, `UTCTime`/`GeneralizedTime`, RFC 6125 wildcard SAN, and RFC 8446 `CertificateVerify` — live-verified against OpenSSL 3 in `examples/cli_tls13_pki_client.jots`), and zero-libc **kernel async I/O rings (`cap.io_ring_*`)** backed directly by Linux **`io_uring`** (raw syscalls `425`/`426` + `mmap` SQ/CQ/SQE rings, zero `liburing`) and Windows **`IOCP`** (`CreateIoCompletionPort` + `ReOpenFile(..., FILE_FLAG_OVERLAPPED)` + `GetQueuedCompletionStatusEx`, verified in `examples/cli_async_io_ring.jots`) are all implemented; registered fixed buffers (`IORING_REGISTER_BUFFERS`) and SQPOLL kernel polling remain future optimizations.
+- **Networking & async I/O**: Zero-libc TCP/UDP, non-blocking `cap.net_poll` (`poll`/`WSAPoll`), HTTP/1.1, pure-`.jots` RFC 7748 X25519 + full RFC 8446 TLS 1.3 client handshake (`TLS_CHACHA20_POLY1305_SHA256`), full pure-`.jots` **RFC 5280 X.509 v3 PKI root-CA certificate chain validation** (`examples/cli_tls13_pki_client.jots`), **bare-metal `jot OS v7` (`examples/jot_os_kernel_v7.jots`, `57,504 B`, `proof.zero_alloc()`) live QEMU VirtIO-net DMA → ARP → RFC 793 TCP → RFC 8446 TLS 1.3 → HTTPS 200 OK against OpenSSL 3**, and zero-libc **kernel async I/O rings (`cap.io_ring_*`)** with **registered fixed-buffer zero-copy I/O** backed directly by Linux **`io_uring`** (raw syscalls `425`/`426`/`427` `IORING_REGISTER_BUFFERS` + `IORING_OP_{READ,WRITE}_FIXED`, zero `liburing`) and Windows **`IOCP`** (`CreateIoCompletionPort` + `ReOpenFile(..., FILE_FLAG_OVERLAPPED)` + pre-pinned slots, verified in `examples/cli_async_io_ring_fixed.jots` & `jot bench --io-ring`) are all implemented; kernel SQPOLL polling threads remain a future optimization.
 - **Target coverage**: Native zero-LLVM emission now covers **6 architectures**—**x86-64 AVX2**, **ARM64 NEON**, **RISC-V 64 (`RV64GC + RVV 1.0`, `JOT-RV64-CERT/1` + `EM_RISCV` ELF64)**, **NVIDIA PTX**, **Vulkan SPIR-V 1.3**, and **WebAssembly 1.0**.
 
 ---

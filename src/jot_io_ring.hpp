@@ -36,6 +36,7 @@ namespace jot::cap_detail {
 inline constexpr size_t kIoRingSlots = 8;
 inline constexpr uint32_t kIoRingMaxEntries = 64;
 inline constexpr uint32_t kIoRingMaxAsyncFds = 16;
+inline constexpr uint32_t kIoRingMaxRegBufs = 8;
 
 enum class IoRingBackend : uint8_t {
     None = 0,
@@ -54,13 +55,23 @@ static_assert(sizeof(IoRingEvent) == 16);
 // Exact Linux kernel UAPI ABI structs (x86-64/ARM64/RV64) — zero liburing header dependency.
 inline constexpr long kNrIoUringSetup = 425;
 inline constexpr long kNrIoUringEnter = 426;
+inline constexpr long kNrIoUringRegister = 427;
+inline constexpr uint32_t kIoUringRegisterBuffers = 0u;
+inline constexpr uint32_t kIoUringUnregisterBuffers = 1u;
 inline constexpr uint64_t kIoUringOffSqRing = 0ULL;
 inline constexpr uint64_t kIoUringOffCqRing = 0x8000000ULL;
 inline constexpr uint64_t kIoUringOffSqes = 0x10000000ULL;
 inline constexpr uint32_t kIoUringFeatSingleMmap = 1u;
 inline constexpr uint32_t kIoUringEnterGetEvents = 1u;
+inline constexpr uint8_t kIoUringOpReadFixed = 4u;
+inline constexpr uint8_t kIoUringOpWriteFixed = 5u;
 inline constexpr uint8_t kIoUringOpRead = 22u;
 inline constexpr uint8_t kIoUringOpWrite = 23u;
+
+struct IoUringIovec {
+    void* iov_base = nullptr;
+    size_t iov_len = 0;
+};
 
 struct IoUringSqringOffsets {
     uint32_t head;
@@ -122,11 +133,19 @@ static_assert(sizeof(IoUringCqe) == 16);
 #endif
 
 struct IoRingSlot {
+    struct RegBuf {
+        void* base = nullptr;
+        uint32_t len = 0;
+        bool locked = false;
+    };
     bool used = false;
     uint64_t gen = 1;
     uint32_t capacity = 0;
     uint32_t inflight = 0;
     IoRingBackend backend = IoRingBackend::None;
+    std::array<RegBuf, kIoRingMaxRegBufs> reg_bufs{};
+    uint32_t reg_buf_count = 0;
+    bool fixed_kernel_registered = false;
 
 #ifdef _WIN32
     struct OvEntry {
@@ -187,6 +206,9 @@ struct IoRingSlot {
         if (iocp == nullptr) return false;
         for (auto& o : ov_pool) o = OvEntry{};
         for (auto& f : fd_cache) f = AsyncFd{};
+        for (auto& rb : reg_bufs) rb = RegBuf{};
+        reg_buf_count = 0;
+        fixed_kernel_registered = false;
         backend = IoRingBackend::Win32Iocp;
         capacity = entries;
         inflight = 0;
@@ -247,6 +269,9 @@ struct IoRingSlot {
             cq_mask = *reinterpret_cast<uint32_t*>(cq_ring + p.cq_off.ring_mask);
             pending_sq = 0;
             inflight = 0;
+            for (auto& rb : reg_bufs) rb = RegBuf{};
+            reg_buf_count = 0;
+            fixed_kernel_registered = false;
             capacity = p.sq_entries;
             backend = IoRingBackend::LinuxIoUring;
             used = true;
@@ -259,6 +284,9 @@ struct IoRingSlot {
 #ifndef _WIN32
     bool open_fallback(uint32_t entries) noexcept {
         fb_queue.clear();
+        for (auto& rb : reg_bufs) rb = RegBuf{};
+        reg_buf_count = 0;
+        fixed_kernel_registered = false;
         capacity = entries;
         inflight = 0;
         pending_sq = 0;
@@ -335,6 +363,22 @@ struct IoRingSlot {
         ++inflight;
         return true;
     }
+
+    int32_t register_buf(void* buf, uint32_t len) noexcept {
+        if (!used || buf == nullptr || len == 0 || reg_buf_count >= kIoRingMaxRegBufs || inflight > 0) return -1;
+        const uint32_t idx = reg_buf_count;
+        const bool locked = (VirtualLock(buf, SIZE_T(len)) != 0);
+        reg_bufs[idx] = RegBuf{buf, len, locked};
+        ++reg_buf_count;
+        fixed_kernel_registered = true;  // pre-validated pinned IOCP buffer slot
+        return int32_t(idx);
+    }
+
+    bool submit_fixed(HANDLE orig_h, bool can_read, bool can_write, uint32_t buf_idx, uint32_t len, uint64_t offset,
+                      uint64_t tag, bool is_write) noexcept {
+        if (!used || buf_idx >= reg_buf_count || len > reg_bufs[buf_idx].len) return false;
+        return submit_rw(orig_h, can_read, can_write, reg_bufs[buf_idx].base, len, offset, tag, is_write);
+    }
 #else
     void detach_fd(int /*fd*/) noexcept {}
 
@@ -361,6 +405,53 @@ struct IoRingSlot {
         fb_queue.push_back(FallbackOp{fd, buf, len, offset, tag, is_write});
         ++inflight;
         return true;
+    }
+
+    int32_t register_buf(void* buf, uint32_t len) noexcept {
+        if (!used || buf == nullptr || len == 0 || reg_buf_count >= kIoRingMaxRegBufs || inflight > 0 || pending_sq > 0) {
+            return -1;
+        }
+        const uint32_t idx = reg_buf_count;
+        reg_bufs[idx] = RegBuf{buf, len, false};
+        const uint32_t new_cnt = reg_buf_count + 1;
+        if (backend == IoRingBackend::LinuxIoUring && ring_fd >= 0) {
+            if (fixed_kernel_registered) {
+                (void)::syscall(kNrIoUringRegister, ring_fd, kIoUringUnregisterBuffers, nullptr, 0u);
+                fixed_kernel_registered = false;
+            }
+            std::array<IoUringIovec, kIoRingMaxRegBufs> iovs{};
+            for (uint32_t i = 0; i < new_cnt; ++i) {
+                iovs[i].iov_base = reg_bufs[i].base;
+                iovs[i].iov_len = size_t(reg_bufs[i].len);
+            }
+            const long rc = ::syscall(kNrIoUringRegister, ring_fd, kIoUringRegisterBuffers, iovs.data(), new_cnt);
+            if (rc == 0) fixed_kernel_registered = true;
+        }
+        reg_buf_count = new_cnt;
+        return int32_t(idx);
+    }
+
+    bool submit_fixed(int fd, bool can_read, bool can_write, uint32_t buf_idx, uint32_t len, uint64_t offset,
+                      uint64_t tag, bool is_write) noexcept {
+        if (!used || buf_idx >= reg_buf_count || len > reg_bufs[buf_idx].len) return false;
+        if (backend == IoRingBackend::LinuxIoUring && fixed_kernel_registered) {
+            if (inflight + pending_sq >= capacity || pending_sq >= sq_entries) return false;
+            const uint32_t tail = std::atomic_ref<uint32_t>(*sq_tail).load(std::memory_order_relaxed);
+            const uint32_t idx = (tail + pending_sq) & sq_mask;
+            IoUringSqe& sqe = sqes[idx];
+            std::memset(&sqe, 0, sizeof(sqe));
+            sqe.opcode = is_write ? kIoUringOpWriteFixed : kIoUringOpReadFixed;
+            sqe.fd = fd;
+            sqe.off = offset;
+            sqe.addr = uint64_t(uintptr_t(reg_bufs[buf_idx].base));
+            sqe.len = len;
+            sqe.user_data = tag;
+            sqe.buf_index = uint16_t(buf_idx);
+            sq_array[idx] = idx;
+            ++pending_sq;
+            return true;
+        }
+        return submit_rw(fd, can_read, can_write, reg_bufs[buf_idx].base, len, offset, tag, is_write);
     }
 #endif
 
@@ -449,8 +540,15 @@ struct IoRingSlot {
             iocp = nullptr;
         }
         for (auto& o : ov_pool) o = OvEntry{};
+        for (uint32_t i = 0; i < reg_buf_count; ++i) {
+            if (reg_bufs[i].locked && reg_bufs[i].base != nullptr) VirtualUnlock(reg_bufs[i].base, SIZE_T(reg_bufs[i].len));
+            reg_bufs[i] = RegBuf{};
+        }
 #else
         if (backend == IoRingBackend::LinuxIoUring) {
+            if (fixed_kernel_registered && ring_fd >= 0) {
+                (void)::syscall(kNrIoUringRegister, ring_fd, kIoUringUnregisterBuffers, nullptr, 0u);
+            }
             if (sqes != nullptr) {
                 ::munmap(sqes, sqes_sz);
                 sqes = nullptr;
@@ -476,6 +574,9 @@ struct IoRingSlot {
         used = false;
         capacity = 0;
         inflight = 0;
+        reg_buf_count = 0;
+        fixed_kernel_registered = false;
+        for (auto& rb : reg_bufs) rb = RegBuf{};
         backend = IoRingBackend::None;
         ++gen;
     }

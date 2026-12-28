@@ -7517,4 +7517,257 @@ int cmd_bench_gpu(const std::filesystem::path& examples, bool json) {
     return all_ok ? 0 : 2;
 }
 
+// =====================================================================================
+// v0.3.1: jot bench --io-ring [--json]
+// =====================================================================================
+int cmd_bench_io_ring(bool json) {
+    using Clock = std::chrono::steady_clock;
+    constexpr uint32_t kBlockBytes = 4096;
+    constexpr uint32_t kBlocksPerThread = 256;  // 1 MiB per thread (write + read = 2 MiB / 512 ops per thread)
+    constexpr uint32_t kBatch = 4;              // 4 TX + 4 RX = 8 pre-registered fixed buffers (zero memcpy)
+
+    struct ModeResult {
+        double us = 0.0;
+        double mib_s = 0.0;
+        double kiops = 0.0;
+        bool ok = false;
+        bool fixed_registered = false;
+        uint8_t backend = 0;
+    };
+
+    const std::filesystem::path tmp_dir = std::filesystem::temp_directory_path() / "jot_bench_io_ring_v031";
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    auto run_mode = [&](int mode, uint32_t threads) -> ModeResult {
+        // mode: 0 = sync, 1 = async ring (standard), 2 = async ring (fixed-buffer zero-copy)
+        std::atomic<bool> all_ok{true};
+        std::atomic<uint8_t> seen_backend{0};
+        std::atomic<bool> seen_fixed_reg{false};
+
+        auto worker = [&](uint32_t tid) {
+            const std::filesystem::path fpath = tmp_dir / std::format("m{}_t{}_{}.bin", mode, threads, tid);
+            std::vector<std::array<uint8_t, kBlockBytes>> tx_bufs(kBatch);
+            std::vector<std::array<uint8_t, kBlockBytes>> rx_bufs(kBatch);
+            for (uint32_t b = 0; b < kBatch; ++b) {
+                for (uint32_t i = 0; i < kBlockBytes; ++i) {
+                    tx_bufs[b][i] = uint8_t(((tid * 37u) + (b * 13u) + i) & 0xFFu);
+                }
+            }
+#ifdef _WIN32
+            HANDLE h = CreateFileW(fpath.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (h == INVALID_HANDLE_VALUE) {
+                all_ok.store(false);
+                return;
+            }
+#else
+            const int h = ::open(fpath.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+            if (h < 0) {
+                all_ok.store(false);
+                return;
+            }
+#endif
+            if (mode == 0) {
+                for (uint32_t op = 0; op < kBlocksPerThread; ++op) {
+                    const uint64_t off = uint64_t(op) * kBlockBytes;
+                    const auto& src = tx_bufs[op % kBatch];
+#ifdef _WIN32
+                    LARGE_INTEGER li{};
+                    li.QuadPart = LONGLONG(off);
+                    DWORD wr = 0;
+                    if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN) || !WriteFile(h, src.data(), kBlockBytes, &wr, nullptr) || wr != kBlockBytes) {
+                        all_ok.store(false);
+                        break;
+                    }
+#else
+                    if (::pwrite(h, src.data(), kBlockBytes, off_t(off)) != ssize_t(kBlockBytes)) {
+                        all_ok.store(false);
+                        break;
+                    }
+#endif
+                }
+                for (uint32_t op = 0; op < kBlocksPerThread && all_ok.load(); ++op) {
+                    const uint64_t off = uint64_t(op) * kBlockBytes;
+                    auto& dst = rx_bufs[op % kBatch];
+#ifdef _WIN32
+                    LARGE_INTEGER li{};
+                    li.QuadPart = LONGLONG(off);
+                    DWORD rd = 0;
+                    if (!SetFilePointerEx(h, li, nullptr, FILE_BEGIN) || !ReadFile(h, dst.data(), kBlockBytes, &rd, nullptr) || rd != kBlockBytes) {
+                        all_ok.store(false);
+                        break;
+                    }
+#else
+                    if (::pread(h, dst.data(), kBlockBytes, off_t(off)) != ssize_t(kBlockBytes)) {
+                        all_ok.store(false);
+                        break;
+                    }
+#endif
+                    if (dst[0] != tx_bufs[op % kBatch][0] || dst[kBlockBytes - 1] != tx_bufs[op % kBatch][kBlockBytes - 1]) {
+                        all_ok.store(false);
+                        break;
+                    }
+                }
+            } else {
+                jot::cap_detail::IoRingSlot ring;
+                if (!ring.open(32)) {
+                    all_ok.store(false);
+                } else {
+                    seen_backend.store(uint8_t(ring.backend));
+                    std::array<int32_t, kBatch> tx_slots{};
+                    std::array<int32_t, kBatch> rx_slots{};
+                    if (mode == 2) {
+                        for (uint32_t b = 0; b < kBatch; ++b) {
+                            tx_slots[b] = ring.register_buf(tx_bufs[b].data(), kBlockBytes);
+                            if (tx_slots[b] < 0) all_ok.store(false);
+                        }
+                        for (uint32_t b = 0; b < kBatch; ++b) {
+                            rx_slots[b] = ring.register_buf(rx_bufs[b].data(), kBlockBytes);
+                            if (rx_slots[b] < 0) all_ok.store(false);
+                        }
+                        if (ring.fixed_kernel_registered) seen_fixed_reg.store(true);
+                    }
+                    std::array<jot::cap_detail::IoRingEvent, kBatch> evs{};
+                    // Phase A: batched async writes (true zero-copy via pre-registered TX slots in mode 2)
+                    for (uint32_t base = 0; base < kBlocksPerThread && all_ok.load(); base += kBatch) {
+                        for (uint32_t b = 0; b < kBatch; ++b) {
+                            const uint64_t off = uint64_t(base + b) * kBlockBytes;
+                            if (mode == 2) {
+                                if (!ring.submit_fixed(h, true, true, uint32_t(tx_slots[b]), kBlockBytes, off, base + b + 1, true)) {
+                                    all_ok.store(false);
+                                }
+                            } else {
+                                if (!ring.submit_rw(h, true, true, tx_bufs[b].data(), kBlockBytes, off, base + b + 1, true)) {
+                                    all_ok.store(false);
+                                }
+                            }
+                        }
+                        uint32_t done = 0;
+                        while (done < kBatch && all_ok.load()) {
+                            const uint32_t n = ring.wait(evs.data(), kBatch, kBatch - done, 5000);
+                            if (n == 0) {
+                                all_ok.store(false);
+                                break;
+                            }
+                            for (uint32_t k = 0; k < n; ++k) {
+                                if (evs[k].res != kBlockBytes) all_ok.store(false);
+                            }
+                            done += n;
+                        }
+                    }
+                    // Phase B: batched async reads
+                    for (uint32_t base = 0; base < kBlocksPerThread && all_ok.load(); base += kBatch) {
+                        for (uint32_t b = 0; b < kBatch; ++b) {
+                            rx_bufs[b][0] = 0;
+                            const uint64_t off = uint64_t(base + b) * kBlockBytes;
+                            if (mode == 2) {
+                                if (!ring.submit_fixed(h, true, true, uint32_t(rx_slots[b]), kBlockBytes, off, 10000 + base + b, false)) {
+                                    all_ok.store(false);
+                                }
+                            } else {
+                                if (!ring.submit_rw(h, true, true, rx_bufs[b].data(), kBlockBytes, off, 10000 + base + b, false)) {
+                                    all_ok.store(false);
+                                }
+                            }
+                        }
+                        uint32_t done = 0;
+                        while (done < kBatch && all_ok.load()) {
+                            const uint32_t n = ring.wait(evs.data(), kBatch, kBatch - done, 5000);
+                            if (n == 0) {
+                                all_ok.store(false);
+                                break;
+                            }
+                            for (uint32_t k = 0; k < n; ++k) {
+                                if (evs[k].res != kBlockBytes) all_ok.store(false);
+                            }
+                            done += n;
+                        }
+                        for (uint32_t b = 0; b < kBatch; ++b) {
+                            if (rx_bufs[b][0] != tx_bufs[b][0] || rx_bufs[b][kBlockBytes - 1] != tx_bufs[b][kBlockBytes - 1]) {
+                                all_ok.store(false);
+                            }
+                        }
+                    }
+                    ring.close();
+                }
+            }
+#ifdef _WIN32
+            CloseHandle(h);
+#else
+            ::close(h);
+#endif
+        };
+
+        const auto t0 = Clock::now();
+        if (threads == 1) {
+            worker(0);
+        } else {
+            std::vector<std::thread> pool;
+            pool.reserve(threads);
+            for (uint32_t t = 0; t < threads; ++t) pool.emplace_back(worker, t);
+            for (auto& th : pool) th.join();
+        }
+        const double us = std::chrono::duration<double, std::micro>(Clock::now() - t0).count();
+        const double total_bytes = double(threads) * double(kBlocksPerThread) * double(kBlockBytes) * 2.0;
+        const double total_ops = double(threads) * double(kBlocksPerThread) * 2.0;
+        ModeResult r;
+        r.us = std::max(us, 1.0);
+        r.mib_s = (total_bytes / (1024.0 * 1024.0)) / (r.us * 1e-6);
+        r.kiops = (total_ops / 1000.0) / (r.us * 1e-6);
+        r.ok = all_ok.load();
+        r.fixed_registered = seen_fixed_reg.load();
+        r.backend = seen_backend.load();
+        return r;
+    };
+
+    const ModeResult s1 = run_mode(0, 1);
+    const ModeResult a1 = run_mode(1, 1);
+    const ModeResult f1 = run_mode(2, 1);
+    const ModeResult s4 = run_mode(0, 4);
+    const ModeResult a4 = run_mode(1, 4);
+    const ModeResult f4 = run_mode(2, 4);
+    std::filesystem::remove_all(tmp_dir, ec);
+
+    const char* bname = (a1.backend == uint8_t(jot::cap_detail::IoRingBackend::LinuxIoUring))  ? "Linux io_uring (syscalls 425/426/427)"
+                        : (a1.backend == uint8_t(jot::cap_detail::IoRingBackend::Win32Iocp))   ? "Windows IOCP (ReOpenFile OVERLAPPED)"
+                                                                                               : "POSIX pread/pwrite fallback";
+    const bool all_ok = s1.ok && a1.ok && f1.ok && s4.ok && a4.ok && f4.ok;
+
+    if (json) {
+        auto jmode = [](const ModeResult& r) {
+            return JObj()
+                .add("ok", jbool(r.ok))
+                .add("us", jnum(r.us))
+                .add("mib_s", jnum(r.mib_s))
+                .add("kiops", jnum(r.kiops))
+                .add("fixed_registered", jbool(r.fixed_registered))
+                .str();
+        };
+        jot_io::println("{}", JObj()
+                                  .add("schema", jstr("jot.bench.io_ring/1"))
+                                  .add("backend", jstr(bname))
+                                  .add("block_bytes", jnum(uint64_t(kBlockBytes)))
+                                  .add("ops_per_thread", jnum(uint64_t(kBlocksPerThread * 2)))
+                                  .add("fixed_registered", jbool(f1.fixed_registered))
+                                  .add("sync_1t", jmode(s1))
+                                  .add("async_1t", jmode(a1))
+                                  .add("fixed_1t", jmode(f1))
+                                  .add("sync_4t", jmode(s4))
+                                  .add("async_4t", jmode(a4))
+                                  .add("fixed_4t", jmode(f4))
+                                  .add("result", jstr(all_ok ? "PASS" : "FAIL"))
+                                  .str());
+    } else {
+        jot_io::println("jot bench --io-ring  (v0.3.1: {} | fixed_registered={})", bname, f1.fixed_registered ? "yes" : "no");
+        jot_io::println("  1T (2 MiB, 512 x 4KiB R+W):  sync={:7.1f} MiB/s ({:6.1f} kIOPS) | async={:7.1f} MiB/s ({:6.1f} kIOPS) | fixed-zero-copy={:7.1f} MiB/s ({:6.1f} kIOPS)",
+                        s1.mib_s, s1.kiops, a1.mib_s, a1.kiops, f1.mib_s, f1.kiops);
+        jot_io::println("  4T (8 MiB, 2048 x 4KiB R+W): sync={:7.1f} MiB/s ({:6.1f} kIOPS) | async={:7.1f} MiB/s ({:6.1f} kIOPS) | fixed-zero-copy={:7.1f} MiB/s ({:6.1f} kIOPS)",
+                        s4.mib_s, s4.kiops, a4.mib_s, a4.kiops, f4.mib_s, f4.kiops);
+        jot_io::println("RESULT: {}", all_ok ? "PASS" : "FAIL");
+    }
+    return all_ok ? 0 : 2;
+}
+
 }  // namespace jot_cli

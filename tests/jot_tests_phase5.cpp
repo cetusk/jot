@@ -5069,6 +5069,195 @@ srv.listen(0, '127.0.0.1', () => process.stdout.write('PORT=' + srv.address().po
                 qemu_https_ran ? "LIVE OPENSSL3 TLS1.3 HTTPS PASS" : "build-only (no qemu)");
 }
 
+// ---- Suite 89 (v0.3.1): Fixed-Buffer Zero-Copy Registration (Linux IORING_REGISTER_BUFFERS / Windows IOCP) + 4-Thread Parallel Ring ----
+void test_phase_7_17_v031() {
+    using namespace jot;
+    int passed = 0;
+    const fs::path root = repo_root();
+
+    // 1. Full 3-tier verification (verify_ir + JOT-CERT/6 + JOT-HYBRID/8) of examples/cli_async_io_ring_fixed.jots
+    const UnitIR ir = load_with_imports(root / "examples/cli_async_io_ring_fixed.jots");
+    const auto irv = verify_ir(ir);
+    check(irv.ok, "verify_ir(examples/cli_async_io_ring_fixed.jots): " +
+                      (irv.diagnostics.empty() ? std::string{} : irv.diagnostics[0].message));
+    auto cu = compile_wave_unit(ir);
+    check(cu.has_value(), "compile_wave_unit(cli_async_io_ring_fixed): " + (cu ? std::string{} : cu.error()));
+    const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+    check(cert.verified && cert.inst_count > 1000, "cli_async_io_ring_fixed JOT-CERT/6");
+    const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+    check(hv.verified, "cli_async_io_ring_fixed JOT-HYBRID/8 3-tier verification");
+    ++passed;
+
+    // 2. Adversarial fail-closed capability checks: fixed write without fs_write, fixed read without fs_read, register without fs_read|fs_write
+    {
+        const auto mk = [](const char* grant, const char* body) -> std::string {
+            return std::format(R"jot(
+@module v031_bad_mod
+@unit v031_bad
+@cap.grant({})
+@axiom spec(B:region_mut<u8,64>) -> u64 {{
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: B -> r, map: bad(), oracle: spec(B) == 0)
+  req proof.align(B, 64)
+  req proof.borrow(B, exclusive)
+  ensures writes(B)
+}}
+@topology topo(B) {{
+  tier.residency(B, l1_hot)
+  layout.synthesize(B, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}}
+@wave pipe<W=1>(B) verifies_algebraic(spec) {{
+  %z:u8 = const.u8(0)
+  store.scalar(B, 0, %z)
+  {}
+  wave.return(%r)
+}}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {{
+  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}}
+)jot", grant, body);
+        };
+        const auto p1 = parse_jots(mk("fs_read", "%r:u64 = cap.io_ring_submit_fixed_write(1, 1, 0, 64, 0, 1)"));
+        check(p1.has_value() && !verify_ir(*p1).ok, "io_ring_submit_fixed_write without fs_write must fail verify_ir");
+        const auto p2 = parse_jots(mk("fs_write", "%r:u64 = cap.io_ring_submit_fixed_read(1, 1, 0, 64, 0, 1)"));
+        check(p2.has_value() && !verify_ir(*p2).ok, "io_ring_submit_fixed_read without fs_read must fail verify_ir");
+        const auto p3 = parse_jots(mk("stdio", "%r:u64 = cap.io_ring_register_buf(1, B, 64)"));
+        check(p3.has_value() && !verify_ir(*p3).ok, "io_ring_register_buf without fs_read|fs_write must fail verify_ir");
+        ++passed;
+    }
+
+    // 3. Live OS execution of cli_async_io_ring_fixed.jots (Linux IORING_REGISTER_BUFFERS + IORING_OP_READ/WRITE_FIXED or Win32 IOCP)
+    const fs::path sandbox = fs::temp_directory_path() / "jot_v031_io_ring_fixed";
+    std::error_code ec;
+    fs::remove_all(sandbox, ec);
+    fs::create_directories(sandbox, ec);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() { std::error_code e; fs::remove_all(dir, e); }
+    } cleanup{sandbox};
+
+    auto exec_u = ExecutableUnit::load(cu->kernel.code, cert, abi::KernelAbi::WaveGeneric, 64);
+    check(exec_u.has_value(), "ExecutableUnit::load(cli_async_io_ring_fixed): " + (exec_u ? "" : exec_u.error()));
+
+    alignas(64) std::array<uint8_t, 256> tx0{}, tx1{}, rx0{}, rx1{};
+    alignas(64) std::array<uint64_t, 32> ev{};
+    const GenericArg args[] = {
+        GenericArg::region_mut(tx0.data(), tx0.size(), 64),
+        GenericArg::region_mut(tx1.data(), tx1.size(), 64),
+        GenericArg::region_mut(rx0.data(), rx0.size(), 64),
+        GenericArg::region_mut(rx1.data(), rx1.size(), 64),
+        GenericArg::region_mut(ev.data(), ev.size(), 64),
+    };
+    CapPolicy pol{};
+    pol.allowed_caps = kCapStdio | kCapFsRead | kCapFsWrite;
+    pol.fs_sandbox_root = sandbox;
+    pol.capture_stdio = true;
+    WatchdogConfig wd{};
+    wd.deadline_ms = 5000;
+    const auto res = ffi_call_wave_supervised(*exec_u, irv.contract, args, pol, wd);
+    check(res.has_value() && res->value.gpr_bits == 0,
+          "cli_async_io_ring_fixed execution failed: " + (res ? res->io.stdout_captured : res.error()));
+    check(res->io.stdout_captured.contains("JOT-IO-RING-FIXED/1 PASS reg_bufs=4 fixed_ops=4 bytes=512 sha256_match=1"),
+          "cli_async_io_ring_fixed stdout mismatch: " + res->io.stdout_captured);
+    check(res->io.io_ring_ops == 4 && res->io.io_ring_fixed_ops == 4,
+          std::format("expected 4 fixed io_ring ops, got ops={} fixed={}", res->io.io_ring_ops, res->io.io_ring_fixed_ops));
+    check(res->io.io_ring_backend >= 1 && res->io.io_ring_backend <= 3, "invalid io_ring backend id");
+    const bool fixed_reg = res->io.io_ring_fixed_registered;
+#ifdef _WIN32
+    check(res->io.io_ring_backend == uint8_t(cap_detail::IoRingBackend::Win32Iocp) && fixed_reg,
+          "Windows must use live Win32 IOCP with registered fixed slots");
+#else
+    if (res->io.io_ring_backend == uint8_t(cap_detail::IoRingBackend::LinuxIoUring)) {
+        check(fixed_reg, "Linux io_uring must succeed SYS_io_uring_register(IORING_REGISTER_BUFFERS)");
+    }
+#endif
+    check(tx0 == rx0 && tx1 == rx1, "cli_async_io_ring_fixed Tx/Rx byte mismatch");
+    const fs::path disk_file = sandbox / "ring_fixed.bin";
+    check(fs::exists(disk_file) && fs::file_size(disk_file) == 512, "ring_fixed.bin missing or wrong size");
+    ++passed;
+
+    // 4. 4-thread parallel fixed-buffer zero-copy stress test (4 independent rings x 4 registered buffers x 8 R/W ops = 64 concurrent fixed ops)
+    {
+        std::atomic<bool> mt_ok{true};
+        std::vector<std::thread> pool;
+        pool.reserve(4);
+        for (uint32_t t = 0; t < 4; ++t) {
+            pool.emplace_back([&, t]() {
+                const fs::path fpath = sandbox / std::format("mt_fixed_{}.bin", t);
+#ifdef _WIN32
+                HANDLE h = CreateFileW(fpath.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                       nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (h == INVALID_HANDLE_VALUE) { mt_ok.store(false); return; }
+#else
+                const int h = ::open(fpath.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+                if (h < 0) { mt_ok.store(false); return; }
+#endif
+                cap_detail::IoRingSlot ring;
+                if (!ring.open(16)) {
+                    mt_ok.store(false);
+                } else {
+                    alignas(64) std::array<std::array<uint8_t, 512>, 4> bufs{};
+                    std::array<int32_t, 4> slots{};
+                    for (uint32_t b = 0; b < 4; ++b) {
+                        for (uint32_t i = 0; i < 512; ++i) bufs[b][i] = uint8_t(((t * 53u) + (b * 19u) + i) & 0xFFu);
+                        slots[b] = ring.register_buf(bufs[b].data(), 512);
+                        if (slots[b] != int32_t(b)) mt_ok.store(false);
+                    }
+                    // 4 parallel fixed writes
+                    for (uint32_t b = 0; b < 4; ++b) {
+                        if (!ring.submit_fixed(h, true, true, uint32_t(slots[b]), 512, uint64_t(b) * 512, 100 + b, true)) mt_ok.store(false);
+                    }
+                    std::array<cap_detail::IoRingEvent, 8> evs{};
+                    uint32_t done = 0;
+                    while (done < 4 && mt_ok.load()) {
+                        const uint32_t n = ring.wait(evs.data(), 8, 4 - done, 5000);
+                        if (n == 0) { mt_ok.store(false); break; }
+                        for (uint32_t k = 0; k < n; ++k) if (evs[k].res != 512) mt_ok.store(false);
+                        done += n;
+                    }
+                    // Wipe & 4 parallel fixed reads
+                    for (uint32_t b = 0; b < 4; ++b) bufs[b].fill(0);
+                    for (uint32_t b = 0; b < 4; ++b) {
+                        if (!ring.submit_fixed(h, true, true, uint32_t(slots[b]), 512, uint64_t(b) * 512, 200 + b, false)) mt_ok.store(false);
+                    }
+                    done = 0;
+                    while (done < 4 && mt_ok.load()) {
+                        const uint32_t n = ring.wait(evs.data(), 8, 4 - done, 5000);
+                        if (n == 0) { mt_ok.store(false); break; }
+                        for (uint32_t k = 0; k < n; ++k) if (evs[k].res != 512) mt_ok.store(false);
+                        done += n;
+                    }
+                    for (uint32_t b = 0; b < 4; ++b) {
+                        for (uint32_t i = 0; i < 512; ++i) {
+                            if (bufs[b][i] != uint8_t(((t * 53u) + (b * 19u) + i) & 0xFFu)) mt_ok.store(false);
+                        }
+                    }
+                    ring.close();
+                }
+#ifdef _WIN32
+                CloseHandle(h);
+#else
+                ::close(h);
+#endif
+            });
+        }
+        for (auto& th : pool) th.join();
+        check(mt_ok.load(), "4-thread parallel fixed-buffer async I/O ring stress test failed");
+        ++passed;
+    }
+
+    const char* bname = (res->io.io_ring_backend == 1) ? "Linux io_uring (syscalls 425/426/427 IORING_REGISTER_BUFFERS)"
+                        : (res->io.io_ring_backend == 2) ? "Windows IOCP (pre-pinned fixed slots)"
+                                                         : "POSIX pread/pwrite fallback";
+    std::printf("[7.17/v0.3.1] %d passed, 0 failed (Fixed-Buffer Zero-Copy Async I/O Ring: %s | fixed_reg=%d + 4T Parallel Stress PASS)\n",
+                passed, bname, fixed_reg ? 1 : 0);
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -5146,6 +5335,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(88, "v0.3.0 Bare-Metal jot OS v7 on Live QEMU: Pure-.jots TCP + RFC 8446 TLS 1.3 HTTPS over VirtIO-net DMA", [] {
         test_phase_7_16_v030();
+    });
+    suite(89, "v0.3.1 Fixed-Buffer Zero-Copy Async I/O (IORING_REGISTER_BUFFERS / IOCP) + 4T Parallel Stress", [] {
+        test_phase_7_17_v031();
     });
 }
 

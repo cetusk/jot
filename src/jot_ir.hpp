@@ -1638,6 +1638,10 @@ enum CapOpId : uint32_t {
     kOpIoRingSubmitWrite = 96,
     kOpIoRingWait = 97,
     kOpIoRingClose = 98,
+    // ---- v0.3.1: fixed-buffer zero-copy registration (Linux IORING_REGISTER_BUFFERS / Windows IOCP pre-pinned) ----
+    kOpIoRingRegisterBuf = 99,
+    kOpIoRingSubmitFixedRead = 100,
+    kOpIoRingSubmitFixedWrite = 101,
 };
 // The Phase 2.4 / S2 range (the standalone S1 permission mask and the Stage 1 runtime are defined over it) ...
 inline constexpr uint32_t kCapOpMin = kOpStdioWrite;
@@ -1651,9 +1655,9 @@ inline constexpr uint32_t kCapOpHalMin = kOpHalSerialWrite;
 inline constexpr uint32_t kCapOpHalLast = kOpHalHalt;
 inline constexpr uint32_t kCapOpHiMin = kOpProcSpawn;
 inline constexpr uint32_t kCapOpAotHiLast = kOpExecFree;  // last hi op supported by standalone zero-linker pe-exe/elf-exe
-inline constexpr uint32_t kCapOpLast = kOpIoRingClose;
+inline constexpr uint32_t kCapOpLast = kOpIoRingSubmitFixedWrite;
 static_assert(kCapOpHostedLast == 54 && kCapOpHalMin == kCapOpHostedLast + 1 && kCapOpHalLast == 63 && kCapOpHiMin == 64 &&
-              kCapOpAotHiLast == 71 && kCapOpLast == 98);
+              kCapOpAotHiLast == 71 && kCapOpLast == 101);
 inline constexpr bool cap_op_is_hal(uint32_t op) noexcept {
     return (op >= kCapOpHalMin && op <= kCapOpHalLast) || op == kOpHalRing3Exec ||
            op == kOpHalBlkRw || op == kOpHalFbBlit || op == kOpHalNetTx || op == kOpHalNetRx;
@@ -1809,6 +1813,10 @@ inline constexpr CapOpInfo kCapOps[] = {
     {kOpIoRingSubmitWrite, "io_ring_submit_write", kCapFsWrite, "uuRuuu"},
     {kOpIoRingWait, "io_ring_wait", kCapFsRead | kCapFsWrite, "uWuuu"},
     {kOpIoRingClose, "io_ring_close", kCapFsRead | kCapFsWrite, "u"},
+    // v0.3.1: fixed-buffer zero-copy registration (IORING_REGISTER_BUFFERS + IORING_OP_READ_FIXED/WRITE_FIXED)
+    {kOpIoRingRegisterBuf, "io_ring_register_buf", kCapFsRead | kCapFsWrite, "uWu"},
+    {kOpIoRingSubmitFixedRead, "io_ring_submit_fixed_read", kCapFsRead, "uuuuuu"},
+    {kOpIoRingSubmitFixedWrite, "io_ring_submit_fixed_write", kCapFsWrite, "uuuuuu"},
 };
 static_assert([] {
     uint32_t id = kCapOpMin;

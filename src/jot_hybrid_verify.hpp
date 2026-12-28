@@ -12195,10 +12195,15 @@ private:
     std::array<ModelWin, kWinSlots> wins_{};
     std::array<ModelMmap, kMmapSlots> mmaps_{};
     struct ModelIoRing {
+        struct RegBuf {
+            CapBuf buf{};
+            uint64_t len = 0;
+        };
         bool used = false;
         uint64_t gen = 1;
         uint32_t cap = 0;
         std::deque<std::pair<uint64_t, uint64_t>> cq;  // (tag, bytes_or_err)
+        std::vector<RegBuf> reg_bufs;
     };
     std::array<ModelGpuBuf, kGpuBufSlots> gpu_bufs_{};
     std::array<ModelIoRing, 8> io_rings_{};
@@ -13020,7 +13025,7 @@ private:
                 if (w[0] == 0 || w[0] > 64) return fail("cap.io_ring_args");
                 const size_t slot = claim(io_rings_);
                 if (slot == io_rings_.size()) return fail("cap.handles_exhausted");
-                io_rings_[slot] = ModelIoRing{true, io_rings_[slot].gen, uint32_t(w[0]), {}};
+                io_rings_[slot] = ModelIoRing{true, io_rings_[slot].gen, uint32_t(w[0]), {}, {}};
                 return cap_handle(io_rings_[slot].gen, slot + 1);
             }
             case kOpIoRingSubmitRead:
@@ -13074,8 +13079,53 @@ private:
             case kOpIoRingClose: {
                 ModelIoRing* ring = live(io_rings_, w[0]);
                 if (!ring) return fail("cap.bad_handle");
-                *ring = ModelIoRing{false, ring->gen + 1, 0, {}};
+                *ring = ModelIoRing{false, ring->gen + 1, 0, {}, {}};
                 return 0;
+            }
+            case kOpIoRingRegisterBuf: {
+                if (w[2] == 0 || w[2] > 0x40000000ULL) return fail("cap.io_ring_args");
+                if (!in_bounds(b[1], w[2], true)) return fail("cap.buffer_bounds");
+                ModelIoRing* ring = live(io_rings_, w[0]);
+                if (!ring) return fail("cap.bad_handle");
+                if (ring->reg_bufs.size() >= 8 || !ring->cq.empty()) return fail("cap.io_ring_full");
+                const uint64_t idx = uint64_t(ring->reg_bufs.size());
+                ring->reg_bufs.push_back(ModelIoRing::RegBuf{b[1], w[2]});
+                return idx;
+            }
+            case kOpIoRingSubmitFixedRead:
+            case kOpIoRingSubmitFixedWrite: {
+                const bool is_wr = (op == kOpIoRingSubmitFixedWrite);
+                if (w[2] >= 8 || w[3] > 0x40000000ULL) return fail("cap.io_ring_args");
+                ModelIoRing* ring = live(io_rings_, w[0]);
+                if (!ring) return fail("cap.bad_handle");
+                if (w[2] >= ring->reg_bufs.size() || w[3] > ring->reg_bufs[size_t(w[2])].len) return fail("cap.buffer_bounds");
+                const CapBuf& rb = ring->reg_bufs[size_t(w[2])].buf;
+                if (!in_bounds(rb, w[3], !is_wr)) return fail("cap.buffer_bounds");
+                ModelFd* f = live(fds_, w[1]);
+                if (!f || (is_wr ? !(f->flags & 2u) : !(f->flags & 1u))) return fail("cap.bad_handle");
+                if (ring->cq.size() >= ring->cap) return fail("cap.io_ring_full");
+                if (!bytes_ok(w[3])) return fail("cap.quota_exceeded");
+                uint64_t res_bytes = 0;
+                if (is_wr) {
+                    auto& dst = written_[f->path];
+                    const uint64_t end = w[4] + w[3];
+                    if (end < w[4] || end > (1ULL << 24)) return fail("cap.io_error");
+                    if (dst.size() < end) dst.resize(size_t(end), 0);
+                    if (w[3]) std::memcpy(dst.data() + w[4], data(rb), size_t(w[3]));
+                    res_bytes = w[3];
+                } else {
+                    const auto fv = file_of(f->path);
+                    if (!fv) {
+                        res_bytes = ~uint64_t(0);
+                    } else if (w[4] < fv->size()) {
+                        const size_t take = std::min<size_t>(size_t(w[3]), fv->size() - size_t(w[4]));
+                        if (take) std::memcpy(data(rb), fv->data() + w[4], take);
+                        res_bytes = uint64_t(take);
+                    }
+                }
+                io_bytes += w[3];
+                ring->cq.emplace_back(w[5], res_bytes);
+                return 1;
             }
             default: return fail("cap.permission_denied");
         }

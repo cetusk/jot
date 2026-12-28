@@ -1483,5 +1483,7 @@ inline std::string superopt_json(const SuperoptReport& r, bool recertified, cons
 int cmd_bench(const std::filesystem::path& examples, bool json);
 // jot bench --gpu [examples-dir] [--json]: PTX certification, emulator / CPU / live CUDA parity and timings
 int cmd_bench_gpu(const std::filesystem::path& examples, bool json);
+// jot bench --io-ring [--json]: sync vs async ring vs fixed-buffer zero-copy async ring (1T & 4T)
+int cmd_bench_io_ring(bool json);
 
 }  // namespace jot_cli

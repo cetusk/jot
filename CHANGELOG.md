@@ -6,6 +6,24 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.3.1] - 2026-12-28 — Fixed-Buffer Zero-Copy Async I/O (`IORING_REGISTER_BUFFERS` / IOCP) & `jot bench --io-ring`
+
+`v0.3.1` extends `jot`'s zero-libc kernel async I/O ring (`v0.2.8`) with **registered fixed-buffer zero-copy I/O (`cap.io_ring_register_buf` / `cap.io_ring_submit_fixed_read` / `cap.io_ring_submit_fixed_write`)** and a built-in multi-threaded **`jot bench --io-ring [--json]`** benchmark, eliminating per-operation kernel page-pinning overhead on Linux `io_uring` (`SYS_io_uring_register 427`) and Windows `IOCP`.
+
+### Highlights
+
+- **Zero-Libc Fixed-Buffer Registration & Zero-Copy Submission (`src/jot_io_ring.hpp`)**:
+  - **Linux**: Invokes raw `SYS_io_uring_register (427)` with `IORING_REGISTER_BUFFERS (0)` / `IORING_UNREGISTER_BUFFERS (1)` (up to 8 pre-registered `iovec` slots per ring, unregistered automatically on `close()`), and submits true **`IORING_OP_READ_FIXED (4)` / `IORING_OP_WRITE_FIXED (5)`** SQEs referencing `sqe.buf_index`.
+  - **Windows**: Pre-validates and pins registered buffer slots (`VirtualLock` / `VirtualUnlock` on `close()`), dispatching overlapped `ReadFile` / `WriteFile` directly against registered IOCP slots.
+- **Static Capability Enforcement & `JOT-HYBRID/8` Support (`src/jot_ir.hpp`, `src/jot_cap_io.hpp`, `src/jot_hybrid_verify.hpp`)**:
+  Added 3 capability ops (`CapOpId 99..101`, `kCapOpLast = 101`, Suite 57 synced): `cap.io_ring_register_buf(ring, Buf, len) -> buf_idx`, `cap.io_ring_submit_fixed_read(ring, fd, buf_idx, len, offset, tag) -> 1` (`@cap.grant(fs_read)`), and `cap.io_ring_submit_fixed_write(ring, fd, buf_idx, len, offset, tag) -> 1` (`@cap.grant(fs_write)`), modeled deterministically in `CapHost` for full 3-tier `JOT-HYBRID/8` certification.
+- **Verified Demo (`examples/cli_async_io_ring_fixed.jots`), Multi-Thread Benchmark (`jot bench --io-ring`) & Adversarial Suite 89**:
+  - `examples/cli_async_io_ring_fixed.jots` passes all 3 tiers (`verify_ir` + `JOT-CERT/6` + `JOT-HYBRID/8`), registers 4 buffers, executes batched zero-copy fixed writes/reads, and verifies SHA-256 bit-exactness.
+  - Added `jot bench --io-ring [--json]` in `src/jot_bench.cpp` / `src/jot_main.cpp`, benchmarking 1T (2 MiB / 512 × 4 KiB) and 4T (8 MiB / 2,048 × 4 KiB) across sync, standard async ring, and fixed-buffer zero-copy modes (Windows 4T IOCP fixed-zero-copy **1,674.9 MiB/s / 428.8 kIOPS**, **+45.6%** over sync; Linux 1T `io_uring` fixed-zero-copy **+30.1%** over standard `io_uring`).
+  - Added **Suite 89** (`kTotalSuites = 89`) covering 3-tier certification, fail-closed capability checks, live OS fixed-buffer registration (`fixed_reg=1` on both Windows IOCP and Linux `SYS_io_uring_register 427`), and a 4-thread parallel zero-copy stress test. Verified on Windows MSVC `/W4 /WX` (Suites 89/86/57, 0 warnings) and Linux GCC 14.3.0 `-Wall -Wextra -Werror` (Suites 89/86/57, 0 warnings).
+
+---
+
 ## [v0.3.0] - 2026-12-28 — Bare-Metal `jot OS v7` Live TCP + RFC 8446 TLS 1.3 HTTPS over VirtIO-net DMA
 
 `v0.3.0` achieves a bare-metal verified networking milestone: a single **57,504-byte zero-linker, zero-libc, `proof.zero_alloc()` x86-64 ELF64 kernel (`examples/jot_os_kernel_v7.jots`)** boots directly on live QEMU 10.1.2, brings up hardware W^X paging, PIT timer IRQ0, multi-process Ring-3 `iretq`/`syscall`/`sysret` IPC (`[P1][P2]`), and real VirtIO-net Legacy PCI Split-Virtqueue RX/TX DMA, then runs a **pure-`.jots` Ethernet + ARP + IPv4 + RFC 793 TCP + RFC 8446 TLS 1.3 (`X25519` + `HKDF-SHA256` + `ChaCha20-Poly1305`) HTTPS client** against a real host OpenSSL 3 TLS 1.3 HTTPS server.

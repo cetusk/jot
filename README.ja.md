@@ -92,7 +92,7 @@
 | **3 段自己ホスト不動点** | `SHA-256(jotc2) == SHA-256(jotc3)` | Windows (`pe-exe`)・Linux (`elf-exe` 静的 PIE) クロス OS バイト一致 |
 | **純粋 `.jots` ツールチェーン** | **15 プログラム**（`stage1/jotc` + `tools/` 14 本） | 外部 libc / リンカなし、`scripts/bootstrap_pure` で C++ 破棄後に全構築 |
 | **標準ライブラリ (`lib/`)** | **19 モジュール**（`@import` 純粋 `.jots`） | 数学 (`1 ULP`)・暗号 (SHA-256/ChaCha20-Poly1305)・**TLS 1.3 (X25519 + RFC 8446 AEAD)**・DEFLATE・PNG・JSON・HTTP・ECS・2D/Audio/UI |
-| **自動検証スイート** | **68 / 68 スイート**・**0 警告** | Win MSVC (`/W4 /WX`)・Linux GCC 13 (`-Wall -Wextra -Werror`)、`--review` 3,607 / 3,604 検査 |
+| **自動検証スイート** | **89 / 89 スイート**・**0 警告** | Win MSVC (`/W4 /WX`)・Linux GCC 13 (`-Wall -Wextra -Werror`)、`--review` 3,607 / 3,604 検査 |
 
 - **サンドボックス実行・説明性・記録再生**：`jot run --sandbox <dir>`、`jot run --record / --replay`（`JOT-TRACE/1`）、`jot view --explain [--json]`、`.jotmap`（PC → `file:line` 帰属）を備えています。
 - **検証済み動的再構成（`jot morph`）**：固定 `L0 @axiom` のもとでワークロード特性に応じて特化 AVX2 カーネルをバックグラウンド再合成 → 独立検証 → `RW→RX` 封印 → 原子ホットスワップを行います（不正候補 5/5 をライブ拒否）。
@@ -138,7 +138,7 @@ bash scripts/build_os_web.sh --tools-dir bin/pure --out-dir bin/web
 # 1. Stage 0 リファレンスビルド（/W4 /WX・警告 0）
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 
-# 2. 敵対的テストスイート（68 スイート、--suite <N> で個別実行可）
+# 2. 敵対的テストスイート（89 スイート、--suite <N> で個別実行可）
 .\bin\jot_tests.exe
 
 # 3. 最小 C++ ジェネシス種からの完全脱 C++ ブートストラップ（15 純粋 .jots ツール + 11 自走テスト）
@@ -176,7 +176,7 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 | `os/` & `web/` | ブラウザ版 `jot OS` の純粋 `.jots` カーネル・自律最適化器・Web Shield およびモジュラーゼロ CDN フロントエンド |
 | `examples/` | ゼロ libc 実行アプリ・TLS 1.3 HTTPS クライアント・ブラウザ OS アプリ・マイクロカーネル例（52 本） |
 | `stdlib/` | C++ ホスト連携向け検証済みコンテナ・アルゴリズム（`Vec`, `RingBuf`, `HashMap`, Sort, UTF-8） |
-| `tests/` | モジュラー敵対的検証スイート（`tests/jot_adversarial_tests.cpp` + `tests/jot_tests_phase5.cpp`, 68 スイート + `--review` 全検査） |
+| `tests/` | モジュラー敵対的検証スイート（`tests/jot_adversarial_tests.cpp` + `tests/jot_tests_phase5.cpp`, 89 スイート + `--review` 全検査） |
 | `scripts/` | Windows / Linux ビルド、3 段ブートストラップ、脱 C++ ブートストラップ、Wasm OS ビルド、衛生検査 |
 | `docs/` | 設計書・ベンチマーク総括レポート・フェーズ別仕様・図版アセット |
 
@@ -188,7 +188,7 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 
 - **汎用アプリケーション開発**：人間向けの表現力・エコシステム・パッケージ管理・IDE 統合の面では、C / C++ / Rust などの既存汎用言語が適しています。`jot` は検証可能な計算核、サンドボックス実行、AI 合成の受け皿としての明確な契約境界を重視しています。
 - **GPU 混合精度・Tensor Core**：`JOT-PTX-CERT/1` およびワープエミュレータは IEEE-754 FP16/BF16、Ampere+ `cp.async`、Tensor Core `mma.sync.aligned.m16n8k16.row.col.f32.{f16,bf16}` を検証・実行可能（実機 NVIDIA RTX 4070 Ti SUPER Tensor Core とビット一致検証済み）ですが、高水準 `.jots` からの自動 Tensor Core ローワリングは今後の拡張領域です。
-- **ネットワーク・非同期 I/O**：ゼロ libc の TCP/UDP、ノンブロッキング `cap.net_poll`（`poll`/`WSAPoll`）、HTTP/1.1、純粋 `.jots` 製 RFC 7748 X25519 + フル RFC 8446 TLS 1.3 クライアント（`TLS_CHACHA20_POLY1305_SHA256`）、純粋 `.jots` **RFC 5280 X.509 v3 PKI ルート CA 証明書チェーン完全検証**（`Leaf → 中間 CA → Root CA`・`BasicConstraints`・`pathLenConstraint`・有効期限・ワイルドカード SAN・RFC 8446 `CertificateVerify`、`examples/cli_tls13_pki_client.jots` で OpenSSL 3 と実機検証済み）、およびゼロ libc **カーネル非同期 I/O リング（`cap.io_ring_*`）**（Linux 生システムコール `425`/`426` による **`io_uring`** ＆ Windows **`IOCP`** `CreateIoCompletionPort` / `ReOpenFile(..., FILE_FLAG_OVERLAPPED)` / `GetQueuedCompletionStatusEx`、`examples/cli_async_io_ring.jots` で実機検証済み）を備えています。固定バッファ登録（`IORING_REGISTER_BUFFERS`）や SQPOLL ポーリングは今後の拡張余地です。
+- **ネットワーク・非同期 I/O**：ゼロ libc の TCP/UDP、ノンブロッキング `cap.net_poll`（`poll`/`WSAPoll`）、HTTP/1.1、純粋 `.jots` 製 RFC 7748 X25519 + フル RFC 8446 TLS 1.3 クライアント（`TLS_CHACHA20_POLY1305_SHA256`）、純粋 `.jots` **RFC 5280 X.509 v3 PKI ルート CA 証明書チェーン完全検証**（`examples/cli_tls13_pki_client.jots`）、**ベアメタル `jot OS v7`（`examples/jot_os_kernel_v7.jots`, `57,504 B`, `proof.zero_alloc()`）による実機 QEMU VirtIO-net DMA → ARP → RFC 793 TCP → RFC 8446 TLS 1.3 → OpenSSL 3 HTTPS 200 OK 通信**、および **固定バッファ ゼロコピー登録対応カーネル非同期 I/O リング（`cap.io_ring_*`）**（Linux 生システムコール `425`/`426`/`427` `IORING_REGISTER_BUFFERS` + `IORING_OP_{READ,WRITE}_FIXED` ＆ Windows **`IOCP`** 事前ピン留めスロット、`examples/cli_async_io_ring_fixed.jots` ＆ `jot bench --io-ring` で実機検証済み）を備えています。カーネル SQPOLL スレッド常駐ポーリングは今後の拡張余地です。
 - **対応アーキテクチャ**：ゼロ LLVM ネイティブ出力は **x86-64 AVX2**・**ARM64 NEON**・**RISC-V 64（`RV64GC + RVV 1.0`、`JOT-RV64-CERT/1` ＆ `EM_RISCV` ELF64）**・**NVIDIA PTX**・**Vulkan SPIR-V 1.3**・**WebAssembly 1.0** の **6 アーキテクチャ**に対応しています。
 
 ---
