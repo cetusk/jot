@@ -1,0 +1,5 @@
+@graph modular_bounded_tick_app
+@node input ./mod_app_input.jots
+@node render ./mod_app_render.jots
+@edge render -> input calls 1
+@budget wcet=8000000 stack=8192 zero_alloc=1 allow_caps=none

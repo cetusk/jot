@@ -336,7 +336,16 @@ inline UnitProofBundle verify_node_bundle(const NodeSpec& spec, ProofCache* cach
         B.error = std::format("parse failed: {}", parsed.error().str());
         return B;
     }
-    B.ir = std::move(*parsed);
+    if (!spec.path.empty() && parsed->find("import") != nullptr) {
+        auto merged = resolve_imports(std::move(*parsed), spec.path);
+        if (!merged) {
+            B.error = std::format("import resolution failed: {}", merged.error().message);
+            return B;
+        }
+        B.ir = std::move(*merged);
+    } else {
+        B.ir = std::move(*parsed);
+    }
     if (const Directive* ud = B.ir.find("unit")) B.unit_name = ud->header;
     B.ir_root = merkle_root(B.ir);
     B.axiom_digest = compute_axiom_digest(B.ir);

@@ -1,0 +1,81 @@
+@import "lib/utf8.jots"
+@import "lib/tick.jots"
+@module mod_app_input_mod
+@unit mod_app_input
+@cap.grant(none)
+
+@fn input_pump_utf8(St:region_mut<u64,64>, In:region<u8,128>, in_len:u64) -> u64 {
+  proof.stack_bound(2048)
+  %Cp:local_mut<u64,2> = local.buf<u64,2>()
+  %valid:u64 = call.direct(utf8_validate_strict, In, 128, in_len)
+  %is_v:bool = cmp.eq(%valid, 1)
+  wave.if (%is_v) -> (%pushed:u64) {
+    %le128:bool = cmp.le(in_len, 128)
+    %lim:u64 = select.scalar(%le128, in_len, 128)
+    %z0:u64 = const.u64(0)
+    wave.while iter(%pos = %z0, %cnt = %z0) -> (%posE, %cntE) {
+      proof.terminates(max_steps = 128)
+      %go:bool = cmp.lt(%pos, %lim)
+      wave.cond(%go)
+      %ok:u64 = call.direct(utf8_decode_at, In, 128, %pos, %lim, %Cp)
+      %cp:u64 = load.scalar<u64>(%Cp, 0)
+      %bl:u64 = load.scalar<u64>(%Cp, 1)
+      %bl_ok:bool = cmp.gt(%bl, 0)
+      %step:u64 = select.scalar(%bl_ok, %bl, 1)
+      %enq:u64 = call.direct(tick_push_event, St, 1, %cp)
+      %npos:u64 = iadd(%pos, %step)
+      %ncnt:u64 = iadd(%cnt, %enq)
+      %zok:u64 = bit.and(%ok, 0)
+      %ncnt2:u64 = bit.or(%ncnt, %zok)
+      wave.yield(%npos, %ncnt2)
+    }
+    %zp:u64 = bit.and(%posE, 0)
+    %res:u64 = bit.or(%cntE, %zp)
+    wave.yield(%res)
+  }
+  wave.else {
+    %fail_v:u64 = const.u64(18446744073709551615)
+    wave.yield(%fail_v)
+  }
+  wave.return(%pushed)
+}
+
+@axiom spec(InLen:u64, In:region<u8,128>, St:region_mut<u64,64>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: In -> St -> count, map: mod_app_input(InLen, In, St), oracle: spec(0, In, St) == 0)
+  req region.disjoint(In, St)
+  req proof.align(In, 8)
+  req proof.align(St, 8)
+  req proof.size(InLen <= 128)
+  req proof.zero_alloc()
+  req proof.wcet_cycles(2000000)
+  ensures writes(St)
+}
+
+@topology topo(InLen, In, St) {
+  tier.residency(In, l1_hot)
+  tier.residency(St, l1_hot)
+  layout.synthesize(In, contiguous<align=8>)
+  layout.synthesize(St, contiguous<align=8>)
+  core.pin(pcore, efficiency_class > 0)
+}
+
+@wave pipe<W=1>(InLen, In, St) verifies_algebraic(spec) {
+  %rc:u64 = call.direct(input_pump_utf8, St, In, InLen)
+  wave.for %i = 0 to 1 step 1 unroll(1) {
+    proof.terminates(steps = 1)
+    proof.affine_bounds(%i < 64)
+    %cur:u64 = load.scalar<u64>(St, %i)
+    store.scalar(St, %i, %cur)
+  }
+  wave.return(%rc)
+}
+
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(InLen=>rcx, In=>rdx, St=>r8) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  abi.call_graph(max_depth=8, max_stack_bytes=4096, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

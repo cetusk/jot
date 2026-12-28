@@ -5660,6 +5660,147 @@ void test_phase_7_19_v033() {
                 passed);
 }
 
+// =================================================================================================
+// Suite 92: v0.3.4 Large-Scale Pure-.jots App Foundation — Zero-Alloc UTF-8 (lib/utf8.jots),
+//           Bounded-Tick Architecture (lib/tick.jots), Zero-JS Text/Window Chrome (lib/text2d.jots)
+//           & @import-Aware Compositional Merkle DAG Linking (JOT-COMP-CERT/1, O(delta) Incremental)
+// =================================================================================================
+void test_phase_7_20_v034() {
+    const fs::path root = repo_root();
+    const fs::path tmp = fs::temp_directory_path() / "jot_suite92_modular_tick";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+    struct Guard {
+        fs::path dir;
+        ~Guard() { std::error_code e; fs::remove_all(dir, e); }
+    } guard{tmp};
+
+    int passed = 0;
+
+    // 1. Compositional Merkle DAG linking with @import resolution + O(delta) incremental caching
+    {
+        std::ifstream mf(root / "examples/app_modular_tick.jotg", std::ios::binary);
+        check(mf.is_open(), "open examples/app_modular_tick.jotg");
+        const std::string mtext((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
+        auto g1 = comp::parse_graph_manifest(mtext, root / "examples");
+        check(g1.has_value(), "parse_graph_manifest(app_modular_tick.jotg): " + (g1 ? "" : g1.error()));
+        ProofCache cache(tmp / "comp_cache");
+        const auto res1 = comp::verify_and_link_graph(*g1, &cache);
+        check(comp::comp_cert_intact(res1.cert) && res1.cert.node_count == 2 && res1.cert.edge_count == 1 &&
+                  res1.cert.aggregate_zero_alloc && res1.cert.aggregate_max_wcet > 0 &&
+                  res1.cert.aggregate_max_wcet <= 8000000 && res1.cert.aggregate_max_stack <= 8192 &&
+                  res1.cert.reverified_nodes == 2,
+              "first compositional link of app_modular_tick.jotg failed");
+        // Second run: 100% cache hit (O(0))
+        const auto res2 = comp::verify_and_link_graph(*g1, &cache);
+        check(comp::comp_cert_intact(res2.cert) && res2.cert.cached_nodes == 2 && res2.cert.reverified_nodes == 0 &&
+                  res2.cert.graph_merkle_root == res1.cert.graph_merkle_root,
+              "second compositional link expected 2/2 cache hits");
+        // Third run: modify only `render`'s @topology tier hint (L1 change, L0 @axiom identical) -> O(delta)=1 node re-verified
+        comp::GraphManifest g3 = *g1;
+        {
+            std::ifstream f(root / "examples/mod_app_render.jots", std::ios::binary);
+            std::string src((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            const size_t pos = src.find("l2_stream");
+            check(pos != std::string::npos, "expected l2_stream in mod_app_render.jots");
+            src.replace(pos, 9, "l1_hot");
+            g3.nodes[1].source = std::move(src);
+        }
+        const auto res3 = comp::verify_and_link_graph(g3, &cache);
+        check(comp::comp_cert_intact(res3.cert) && res3.cert.cached_nodes == 1 && res3.cert.reverified_nodes == 1 &&
+                  res3.cert.summaries.size() == 2 && res3.cert.summaries[1].axiom_digest == res1.cert.summaries[1].axiom_digest,
+              std::format("O(delta) incremental link failed: cached={} rev={}", res3.cert.cached_nodes, res3.cert.reverified_nodes));
+        ++passed;
+    }
+
+    // 2. Compile & load both certified W^X modules and execute live Bounded-Tick UTF-8 + Framebuffer pipeline
+    auto load_mod = [&](const char* rel) {
+        const UnitIR ir = load_with_imports(root / rel);
+        const auto irv = verify_ir(ir);
+        check(irv.ok, std::string("verify_ir failed: ") + rel);
+        auto cu = compile_wave_unit(ir);
+        check(cu.has_value(), std::string("compile_wave_unit failed: ") + rel);
+        const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+        check(cert.verified && cert.rt.zero_alloc && cert.wcet_upper_cycles > 0 && cert.wcet_upper_cycles <= cert.rt.wcet_budget,
+              std::string("JOT-CERT/6 RT failed: ") + rel);
+        const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+        check(hv.verified, std::string("JOT-HYBRID/8 failed: ") + rel);
+        auto eu = ExecutableUnit::load(cu->kernel.code, cert, abi::KernelAbi::WaveGeneric, 8);
+        check(eu.has_value(), std::string("ExecutableUnit::load failed: ") + rel);
+        return std::make_pair(std::move(*eu), irv.contract);
+    };
+    auto [in_unit, in_con] = load_mod("examples/mod_app_input.jots");
+    auto [rd_unit, rd_con] = load_mod("examples/mod_app_render.jots");
+    ++passed;
+
+    // 3. Live UTF-8 1/2/3/4-byte decoding + 4/4 adversarial invalid UTF-8 rejection
+    alignas(64) std::array<uint8_t, 128> in_buf{};
+    alignas(64) std::array<uint64_t, 64> tick_st{};
+    auto run_input = [&](std::span<const uint8_t> bytes) -> uint64_t {
+        in_buf.fill(0);
+        std::memcpy(in_buf.data(), bytes.data(), bytes.size());
+        const GenericArg args[] = {
+            GenericArg::u64(bytes.size()),
+            GenericArg::region(in_buf.data(), in_buf.size(), 8),
+            GenericArg::region_mut(tick_st.data(), tick_st.size(), 8),
+        };
+        const auto r = ffi_call_wave_generic(in_unit, in_con, args);
+        check(r.has_value(), "mod_app_input execution failed");
+        return r->gpr_bits;
+    };
+    // Valid multi-byte UTF-8: "Hi " (3) + U+00E9 (2) + " " (1) + U+65E5 (3) + " " (1) + U+1F680 (4) = 14 bytes, 8 codepoints
+    const std::array<uint8_t, 14> valid_utf8 = {
+        'H', 'i', ' ', 0xC3, 0xA9, ' ', 0xE6, 0x97, 0xA5, ' ', 0xF0, 0x9F, 0x9A, 0x80};
+    check(run_input(valid_utf8) == 8, "valid 1/2/3/4-byte UTF-8 expected 8 codepoints");
+    check(tick_st[0] == 0 && tick_st[1] == 8, "Bounded-Tick queue head=0 tail=8");
+    const std::array<uint64_t, 8> exp_cps = {'H', 'i', ' ', 0x00E9, ' ', 0x65E5, ' ', 0x1F680};
+    for (size_t i = 0; i < 8; ++i) {
+        check(tick_st[16 + 2 * i] == 1 && tick_st[16 + 2 * i + 1] == exp_cps[i],
+              std::format("UTF-8 decoded codepoint[{}] mismatch: got 0x{:x} exp 0x{:x}", i, tick_st[16 + 2 * i + 1], exp_cps[i]));
+    }
+    // 4 adversarial invalid UTF-8 payloads (overlong, surrogate, >U+10FFFF, truncated)
+    const std::array<uint8_t, 2> bad_overlong = {0xC0, 0xAF};
+    const std::array<uint8_t, 3> bad_surrogate = {0xED, 0xA0, 0x80};
+    const std::array<uint8_t, 4> bad_range = {0xF4, 0x90, 0x80, 0x80};
+    const std::array<uint8_t, 2> bad_trunc = {0xE3, 0x81};
+    check(run_input(bad_overlong) == UINT64_MAX, "overlong UTF-8 must be rejected");
+    check(run_input(bad_surrogate) == UINT64_MAX, "UTF-16 surrogate in UTF-8 must be rejected");
+    check(run_input(bad_range) == UINT64_MAX, "codepoint > U+10FFFF must be rejected");
+    check(run_input(bad_trunc) == UINT64_MAX, "truncated UTF-8 sequence must be rejected");
+    check(tick_st[1] == 8, "invalid UTF-8 must not pollute Bounded-Tick queue");
+    ++passed;
+
+    // 4. Live Bounded-Tick zero-JS window & text compositor execution
+    alignas(64) std::array<uint32_t, 2048> fb{};
+    {
+        const GenericArg args[] = {
+            GenericArg::u64(16),
+            GenericArg::region_mut(tick_st.data(), tick_st.size(), 8),
+            GenericArg::region_mut(fb.data(), fb.size(), 8),
+        };
+        const auto r = ffi_call_wave_generic(rd_unit, rd_con, args);
+        check(r.has_value() && r->gpr_bits == 8, "mod_app_render expected 8 events handled");
+        check(tick_st[0] == 8 && tick_st[1] == 8 && tick_st[2] == 1 && tick_st[5] != 0,
+              "Bounded-Tick queue drained, tick_count=1, deterministic FNV-1a digest populated");
+        // Verify rendered window chrome (titlebar rgb(36,98,178), border rgb(110,195,255), text glyphs rgb(120,255,180))
+        auto pack_rgb = [](uint32_t rv, uint32_t g, uint32_t b) { return 0xFF000000u | rv | (g << 8) | (b << 16); };
+        const uint32_t c_tb = pack_rgb(36, 98, 178), c_bd = pack_rgb(110, 195, 255), c_fg = pack_rgb(120, 255, 180);
+        size_t n_tb = 0, n_bd = 0, n_fg = 0;
+        for (uint32_t px : fb) {
+            if (px == c_tb) ++n_tb;
+            else if (px == c_bd) ++n_bd;
+            else if (px == c_fg) ++n_fg;
+        }
+        check(n_tb > 100 && n_bd > 100 && n_fg > 30,
+              std::format("rendered framebuffer pixel counts too low: tb={} bd={} fg={}", n_tb, n_bd, n_fg));
+        ++passed;
+    }
+
+    std::printf("[7.20/v0.3.4] %d passed, 0 failed (Modular Compositional App + O(delta) @import Link + RFC 3629 UTF-8 + Bounded-Tick Zero-JS UI PASS)\n",
+                passed);
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -5746,6 +5887,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(91, "v0.3.3 Standalone Zero-Libc AOT Async I/O Ring (pe-exe Win32 IOCP + elf-exe Linux io_uring 425/426/427)", [] {
         test_phase_7_19_v033();
+    });
+    suite(92, "v0.3.4 Modular Compositional App, @import-Aware O(delta) Linker, RFC 3629 UTF-8 & Bounded-Tick Zero-JS UI", [] {
+        test_phase_7_20_v034();
     });
 }
 

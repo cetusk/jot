@@ -1,0 +1,168 @@
+@import "lib/gfx2d.jots"
+@import "lib/utf8.jots"
+
+@fn text_rect_fast(Fb:region_mut<u32,N>, N:u64, w:u64, h:u64, x0:u64, y0:u64, rw:u64, rh:u64, col:u32) -> void {
+  proof.stack_bound(256)
+  %z:u64 = const.u64(0)
+  %lt_h:bool = cmp.lt(rh, 64)
+  %maxh:u64 = select.scalar(%lt_h, rh, 64)
+  %lt_w:bool = cmp.lt(rw, 128)
+  %maxw:u64 = select.scalar(%lt_w, rw, 128)
+  wave.while iter(%dy = %z) -> (%dyE) {
+    proof.terminates(max_steps = 64)
+    %goy:bool = cmp.lt(%dy, %maxh)
+    wave.cond(%goy)
+    %py:u64 = iadd(y0, %dy)
+    %oky:bool = cmp.lt(%py, h)
+    wave.if (%oky) {
+      %row:u64 = imul(%py, w)
+      wave.while iter(%dx = %z) -> (%dxE) {
+        proof.terminates(max_steps = 128)
+        %gox:bool = cmp.lt(%dx, %maxw)
+        wave.cond(%gox)
+        %px:u64 = iadd(x0, %dx)
+        %okx:bool = cmp.lt(%px, w)
+        wave.if (%okx) {
+          %idx:u64 = iadd(%row, %px)
+          %inn:bool = cmp.lt(%idx, N)
+          wave.if (%inn) {
+            proof.bounds(%idx < N)
+            store.scalar(Fb, %idx, col)
+          }
+        }
+        %dx1:u64 = iadd(%dx, 1)
+        wave.yield(%dx1)
+      }
+    }
+    %dy1:u64 = iadd(%dy, 1)
+    wave.yield(%dy1)
+  }
+  wave.return_void
+}
+
+@fn text_outline_fast(Fb:region_mut<u32,N>, N:u64, w:u64, h:u64, x0:u64, y0:u64, rw:u64, rh:u64, col:u32) -> void {
+  proof.stack_bound(384)
+  %hasw:bool = cmp.gt(rw, 0)
+  %hash:bool = cmp.gt(rh, 0)
+  %ok:bool = bit.and(%hasw, %hash)
+  wave.if (%ok) {
+    %one:u64 = const.u64(1)
+    call.direct(text_rect_fast, Fb, N, w, h, x0, y0, rw, %one, col)
+    %hm1:u64 = isub(rh, 1)
+    %yb:u64 = iadd(y0, %hm1)
+    call.direct(text_rect_fast, Fb, N, w, h, x0, %yb, rw, %one, col)
+    call.direct(text_rect_fast, Fb, N, w, h, x0, y0, %one, rh, col)
+    %wm1:u64 = isub(rw, 1)
+    %xr:u64 = iadd(x0, %wm1)
+    call.direct(text_rect_fast, Fb, N, w, h, %xr, y0, %one, rh, col)
+  }
+  wave.return_void
+}
+
+@fn text_glyph1(Fb:region_mut<u32,N>, N:u64, w:u64, h:u64, x0:u64, y0:u64, ch:u64, col:u32) -> void {
+  proof.stack_bound(384)
+  %isl1:bool = cmp.ge(ch, 97)
+  %isl2:bool = cmp.le(ch, 122)
+  %islo:bool = bit.and(%isl1, %isl2)
+  %up:u64 = isub(ch, 32)
+  %c1:u64 = select.scalar(%islo, %up, ch)
+  %in1:bool = cmp.ge(%c1, 32)
+  %in2:bool = cmp.le(%c1, 95)
+  %inrng:bool = bit.and(%in1, %in2)
+  %c2:u64 = select.scalar(%inrng, %c1, 32)
+  %gi:u64 = isub(%c2, 32)
+  %gbase:u64 = imul(%gi, 5)
+  %fl:u64 = const.len(GFX_FONT)
+  %z:u64 = const.u64(0)
+  wave.while iter(%cx = %z) -> (%cxE) {
+    proof.terminates(max_steps = 5)
+    %gox:bool = cmp.lt(%cx, 5)
+    wave.cond(%gox)
+    %fi:u64 = iadd(%gbase, %cx)
+    %fok:bool = cmp.lt(%fi, %fl)
+    %fi2:u64 = select.scalar(%fok, %fi, 0)
+    proof.bounds(%fi2 < %fl)
+    %bits8:u8 = const.load<u8>(GFX_FONT, %fi2)
+    %bits:u64 = cast.zext<u64>(%bits8)
+    %px:u64 = iadd(x0, %cx)
+    wave.while iter(%cy = %z) -> (%cyE) {
+      proof.terminates(max_steps = 7)
+      %goy:bool = cmp.lt(%cy, 7)
+      wave.cond(%goy)
+      %sh:u64 = bit.shr(%bits, %cy)
+      %bt:u64 = bit.and(%sh, 1)
+      %on:bool = cmp.ne(%bt, 0)
+      wave.if (%on) {
+        %py:u64 = iadd(y0, %cy)
+        call.direct(gfx_pset, Fb, N, w, h, %px, %py, col)
+      }
+      %cy1:u64 = iadd(%cy, 1)
+      wave.yield(%cy1)
+    }
+    %cx1:u64 = iadd(%cx, 1)
+    wave.yield(%cx1)
+  }
+  wave.return_void
+}
+
+@fn text_draw_utf8(Fb:region_mut<u32,N>, N:u64, w:u64, h:u64, x0:u64, y0:u64, Str:region<u8,S>, S:u64, off:u64, slen:u64, col:u32) -> u64 {
+  proof.stack_bound(1536)
+  %Cp:local_mut<u64,2> = local.buf<u64,2>()
+  %end0:u64 = iadd(off, slen)
+  %le_s:bool = cmp.le(%end0, S)
+  %end:u64 = select.scalar(%le_s, %end0, S)
+  %z0:u64 = const.u64(0)
+  wave.while iter(%pos = off, %cx = x0, %drawn = %z0) -> (%posE, %cxE, %drawnE) {
+    proof.terminates(max_steps = 32)
+    %g0:bool = cmp.lt(%pos, %end)
+    %g1:bool = cmp.lt(%cx, w)
+    %go:bool = bit.and(%g0, %g1)
+    wave.cond(%go)
+    %ok:u64 = call.direct(utf8_decode_at, Str, S, %pos, %end, %Cp)
+    %cp:u64 = load.scalar<u64>(%Cp, 0)
+    %bl:u64 = load.scalar<u64>(%Cp, 1)
+    %bl_ok:bool = cmp.gt(%bl, 0)
+    %step:u64 = select.scalar(%bl_ok, %bl, 1)
+    %is_asc:bool = cmp.lt(%cp, 128)
+    %is_ok:bool = cmp.eq(%ok, 1)
+    %use_g:bool = bit.and(%is_asc, %is_ok)
+    wave.if (%use_g) {
+      call.direct(text_glyph1, Fb, N, w, h, %cx, y0, %cp, col)
+    }
+    wave.else {
+      call.direct(text_glyph1, Fb, N, w, h, %cx, y0, 63, col)
+    }
+    %npos:u64 = iadd(%pos, %step)
+    %ncx:u64 = iadd(%cx, 6)
+    %nd:u64 = iadd(%drawn, 1)
+    wave.yield(%npos, %ncx, %nd)
+  }
+  %w_px:u64 = isub(%cxE, x0)
+  %zp:u64 = bit.and(%posE, 0)
+  %zd:u64 = bit.and(%drawnE, 0)
+  %z0a:u64 = bit.or(%zp, %zd)
+  %out:u64 = bit.or(%w_px, %z0a)
+  wave.return(%out)
+}
+
+@fn text_draw_window(Fb:region_mut<u32,N>, N:u64, w:u64, h:u64, x0:u64, y0:u64, ww:u64, wh:u64, Title:region<u8,S>, S:u64, tlen:u64, focused:u64) -> void {
+  proof.stack_bound(2048)
+  %bg:u32 = call.direct(gfx_rgb, 18, 22, 32)
+  %is_f:bool = cmp.ne(focused, 0)
+  %tb_f:u32 = call.direct(gfx_rgb, 36, 98, 178)
+  %tb_u:u32 = call.direct(gfx_rgb, 48, 56, 72)
+  %tb:u32 = select.scalar(%is_f, %tb_f, %tb_u)
+  %bd_f:u32 = call.direct(gfx_rgb, 110, 195, 255)
+  %bd_u:u32 = call.direct(gfx_rgb, 96, 108, 128)
+  %bd:u32 = select.scalar(%is_f, %bd_f, %bd_u)
+  %fg:u32 = call.direct(gfx_rgb, 240, 246, 255)
+  call.direct(text_rect_fast, Fb, N, w, h, x0, y0, ww, wh, %bg)
+  %has_tb:bool = cmp.ge(wh, 10)
+  %tbh:u64 = select.scalar(%has_tb, 10, wh)
+  call.direct(text_rect_fast, Fb, N, w, h, x0, y0, ww, %tbh, %tb)
+  call.direct(text_outline_fast, Fb, N, w, h, x0, y0, ww, wh, %bd)
+  %tx:u64 = iadd(x0, 2)
+  %ty:u64 = iadd(y0, 2)
+  %tw:u64 = call.direct(text_draw_utf8, Fb, N, w, h, %tx, %ty, Title, S, 0, tlen, %fg)
+  wave.return_void
+}

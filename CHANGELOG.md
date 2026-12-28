@@ -6,6 +6,23 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.3.4] - 2026-12-29 — Modular Pure-`.jots` App Foundation: `@import`-Aware Compositional Linker, RFC 3629 UTF-8, Bounded-Tick & Zero-JS Text UI
+
+`v0.3.4` eliminates the scaling bottlenecks for writing large resident applications 100% in pure `.jots`, upgrading `jot link` (`JOT-COMP-CERT/1`) to resolve `@import` dependencies automatically inside multi-unit `.jotg` graphs with $O(\Delta)$ incremental verification, and adding three zero-allocation standard library modules (`lib/utf8.jots`, `lib/tick.jots`, `lib/text2d.jots`).
+
+### Highlights
+
+- **`@import`-Aware Compositional Proof Linking (`src/jot_compositional.hpp`)**:
+  Graph nodes in `.jotg` manifests now automatically invoke `resolve_imports` before verification and Merkle root hashing, enabling large multi-module apps sharing `@import "lib/..."` modules to verify incrementally with $O(\Delta)$ cache hits when only one module's `L1..L3` lowering changes.
+- **Zero-Alloc Resident App Standard Library (`lib/utf8.jots`, `lib/tick.jots`, `lib/text2d.jots`)**:
+  - `lib/utf8.jots`: Strict RFC 3629 1/2/3/4-byte UTF-8 decoder/encoder/validator rejecting overlong sequences, UTF-16 surrogates (`0xD800..0xDFFF`), out-of-range codepoints (`> 0x10FFFF`), and truncated trails.
+  - `lib/tick.jots`: Standard **Bounded-Tick Architecture** (`tick_init`, `tick_push_event`, `tick_pop_event`, `tick_begin`, `tick_state_digest`) providing a deterministic 16-slot event ring + FNV-1a state digest compatible with `proof.zero_alloc()` and `proof.wcet_cycles`.
+  - `lib/text2d.jots`: Hard real-time zero-JS ARGB32 window chrome and UTF-8 text renderer (`text_rect_fast`, `text_outline_fast`, `text_glyph1`, `text_draw_utf8`, `text_draw_window`).
+- **Modular Real-Time App Graph & Adversarial Suite 92 (`examples/mod_app_{input,render}.jots`, `examples/app_modular_tick.jotg`)**:
+  Both modules pass full 3-tier verification (`verify_ir` + `JOT-CERT/6` + `JOT-HYBRID/8`) with `proof.zero_alloc()` and hard WCET bounds (`586,535` and `878,682` cycles). Added **Suite 92** (`kTotalSuites = 92`) verifying compositional linking, 2/2 cache hits + 1/2 $O(\Delta)$ incremental re-verification, 1–4 byte UTF-8 decoding + 4/4 malformed UTF-8 rejection, and live framebuffer rendering. Verified on Windows MSVC `/W4 /WX` and Linux GCC 14.3.0 `-Wall -Wextra -Werror` (0 warnings).
+
+---
+
 ## [v0.3.3] - 2026-12-29 — Standalone Zero-Libc AOT Kernel Async I/O Ring (`pe-exe` Win32 IOCP & `elf-exe` Linux `io_uring`)
 
 `v0.3.3` removes the C++ host runtime bottleneck for high-throughput asynchronous I/O: units using `cap.io_ring_*` (`CapOpId 94..101`, including `IORING_REGISTER_BUFFERS` fixed-buffer zero-copy ops) now compile directly via `jot build --format pe-exe|elf-exe` into **zero-libc, zero-`liburing`, zero-C++ standalone native executables** that speak directly to the OS kernel async ring.

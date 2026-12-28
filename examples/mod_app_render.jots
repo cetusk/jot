@@ -1,0 +1,103 @@
+@import "lib/tick.jots"
+@import "lib/text2d.jots"
+@module mod_app_render_mod
+@unit mod_app_render
+@cap.grant(none)
+
+@const bytes WIN_TITLE = utf8("JOT")
+
+@fn render_tick_frame(St:region_mut<u64,64>, Fb:region_mut<u32,2048>) -> u64 {
+  proof.stack_bound(3072)
+  %Ev:local_mut<u64,2> = local.buf<u64,2>()
+  %tid:u64 = call.direct(tick_begin, St)
+  %bg:u32 = call.direct(gfx_rgb, 10, 14, 22)
+  wave.for %ci = 0 to 2048 step 1 unroll(1) {
+    proof.terminates(steps = 2048)
+    proof.affine_bounds(%ci < 2048)
+    store.scalar(Fb, %ci, %bg)
+  }
+  call.direct(text_draw_window, Fb, 2048, 64, 32, 2, 2, 60, 28, WIN_TITLE, 3, 3, 1)
+  %fg:u32 = call.direct(gfx_rgb, 120, 255, 180)
+  %z0:u64 = const.u64(0)
+  wave.while iter(%i = %z0, %handled = %z0) -> (%iE, %handledE) {
+    proof.terminates(max_steps = 16)
+    %g0:bool = cmp.lt(%i, 16)
+    wave.cond(%g0)
+    %pop:u64 = call.direct(tick_pop_event, St, %Ev)
+    %got:bool = cmp.eq(%pop, 1)
+    wave.if (%got) -> (%nh:u64) {
+      %cp:u64 = load.scalar<u64>(%Ev, 1)
+      %is_asc:bool = cmp.lt(%cp, 128)
+      %gx:u64 = imul(%handled, 6)
+      %px:u64 = iadd(5, %gx)
+      wave.if (%is_asc) {
+        call.direct(text_glyph1, Fb, 2048, 64, 32, %px, 16, %cp, %fg)
+      }
+      wave.else {
+        call.direct(text_glyph1, Fb, 2048, 64, 32, %px, 16, 63, %fg)
+      }
+      %h1:u64 = iadd(%handled, 1)
+      wave.yield(%h1)
+    }
+    wave.else {
+      wave.yield(%handled)
+    }
+    %ni:u64 = iadd(%i, 1)
+    wave.yield(%ni, %nh)
+  }
+  %dig:u64 = call.direct(tick_state_digest, St)
+  store.scalar(St, 5, %dig)
+  %zi:u64 = bit.and(%iE, 0)
+  %zt:u64 = bit.and(%tid, 0)
+  %zm:u64 = bit.or(%zi, %zt)
+  %out:u64 = bit.or(%handledE, %zm)
+  wave.return(%out)
+}
+
+@axiom spec(MaxEvents:u64, St:region_mut<u64,64>, Fb:region_mut<u32,2048>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: St -> Fb -> count, map: mod_app_render(MaxEvents, St, Fb), oracle: spec(0, St, Fb) == 0)
+  req region.disjoint(St, Fb)
+  req proof.align(St, 8)
+  req proof.align(Fb, 8)
+  req proof.size(MaxEvents <= 16)
+  req proof.zero_alloc()
+  req proof.wcet_cycles(4000000)
+  ensures writes(St, Fb)
+}
+
+@topology topo(MaxEvents, St, Fb) {
+  tier.residency(St, l1_hot)
+  tier.residency(Fb, l2_stream)
+  layout.synthesize(St, contiguous<align=8>)
+  layout.synthesize(Fb, contiguous<align=8>)
+  core.pin(pcore, efficiency_class > 0)
+}
+
+@wave pipe<W=1>(MaxEvents, St, Fb) verifies_algebraic(spec) {
+  %do_run:bool = cmp.gt(MaxEvents, 0)
+  wave.if (%do_run) -> (%rc:u64) {
+    %r:u64 = call.direct(render_tick_frame, St, Fb)
+    wave.yield(%r)
+  }
+  wave.else {
+    %z:u64 = const.u64(0)
+    wave.yield(%z)
+  }
+  wave.for %i = 0 to 1 step 1 unroll(1) {
+    proof.terminates(steps = 1)
+    proof.affine_bounds(%i < 64)
+    %cur:u64 = load.scalar<u64>(St, %i)
+    store.scalar(St, %i, %cur)
+  }
+  wave.return(%rc)
+}
+
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(MaxEvents=>rcx, St=>rdx, Fb=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  abi.call_graph(max_depth=10, max_stack_bytes=8192, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

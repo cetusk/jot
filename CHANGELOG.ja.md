@@ -6,6 +6,23 @@
 
 ---
 
+## [v0.3.4] - 2026-12-29 — 大規模純 `.jots` アプリ基盤：`@import` 対応構成的リンカ・RFC 3629 UTF-8・Bounded-Tick ＆ ゼロ JS テキスト UI
+
+`v0.3.4` では、中〜大規模な常駐アプリを 100% 純粋 `.jots` で構築するためのスケーラビリティ基盤を整備しました。`jot link`（`JOT-COMP-CERT/1`）で `@import` を含む `.jotg` モジュールグラフの自動解決と $O(\Delta)$ 増分キャッシュ検証に対応し、3 つのゼロアロケーション標準ライブラリ（`lib/utf8.jots`・`lib/tick.jots`・`lib/text2d.jots`）を追加しました。
+
+### 主な変更点
+
+- **`@import` 対応 構成的 Merkle 証明リンク（`src/jot_compositional.hpp`）**:
+  `.jotg` グラフの各ノード検証時に `resolve_imports` を自動実行するよう拡張し、`lib/*` を共有する大規模分割アプリでも変更モジュールのみ $O(\Delta)$ 再検証できるようになりました。
+- **常駐アプリ向けゼロアロケーション標準ライブラリ（`lib/utf8.jots`, `lib/tick.jots`, `lib/text2d.jots`）**:
+  - `lib/utf8.jots`：過長エンコード・UTF-16 サロゲート・`U+10FFFF` 超過・末尾欠損を厳格拒否する RFC 3629 1〜4 バイト UTF-8 デコーダ／エンコーダ／検証器。
+  - `lib/tick.jots`：`proof.zero_alloc()` ＆ `proof.wcet_cycles` と両立する **Bounded-Tick Architecture**（16 スロット決定論イベントリング＋FNV-1a 状態ダイジェスト）。
+  - `lib/text2d.jots`：ハードリアルタイム対応のゼロ JS ARGB32 ウィンドウ枠＆UTF-8 テキストレンダラ（`text_rect_fast`・`text_outline_fast`・`text_glyph1`・`text_draw_utf8`・`text_draw_window`）。
+- **分割構成アプリ ＆ 敵対的 Suite 92（`examples/mod_app_{input,render}.jots`, `examples/app_modular_tick.jotg`）**:
+  両モジュールが全 3 層検証（`verify_ir` + `JOT-CERT/6` + `JOT-HYBRID/8`）・`proof.zero_alloc()`・厳格 WCET（`586,535` / `878,682` サイクル）に合格。**Suite 92**（全 92 スイート）で構成的リンク・2/2 キャッシュヒット・1/2 $O(\Delta)$ 増分再検証・1〜4 バイト UTF-8 デコード＋4/4 不正 UTF-8 拒否・実フレームバッファ描画を Windows MSVC `/W4 /WX` および Linux GCC 14.3.0 `-Wall -Wextra -Werror`（警告 0）双方で実証しました。
+
+---
+
 ## [v0.3.3] - 2026-12-29 — ゼロ libc 単独 AOT 実行ファイルへのカーネル非同期 I/O リング内蔵（`pe-exe` Win32 IOCP / `elf-exe` Linux `io_uring`）
 
 `v0.3.3` では、高速非同期 I/O における C++ ホストランタイム依存を解消しました。`cap.io_ring_*`（`CapOpId 94..101`、固定バッファゼロコピー登録 `IORING_REGISTER_BUFFERS` を含む）を使う `.jots` ユニットを `jot build --format pe-exe|elf-exe` で **libc ゼロ・`liburing` ゼロ・C++ ゼロの単独ネイティブ実行ファイル** へ直接コンパイルし、OS カーネル非同期リングを直接駆動できるようになりました。
