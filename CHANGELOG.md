@@ -6,6 +6,21 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.3.9] - 2026-12-29 — Bare-Metal `jot OS v9`: Interactive PS/2 i8042 Input, B-Tree Merkle-FS, Live VirtIO-net TLS 1.3 HTTPS & Vector-Font 2D Desktop
+
+`v0.3.9` unifies every bare-metal OS capability into a single zero-linker, `proof.zero_alloc()` pure-`.jots` ELF64 microkernel (`examples/jot_os_kernel_v9.jots`) — hardware W^X paging, Ring-3 IPC, PS/2 i8042/COM1 hardware input polling, VirtIO-blk DMA + B-Tree Merkle-FS, VirtIO-net DMA + live RFC 8446 TLS 1.3 HTTPS, and a zero-JS scalable vector-font 2D graphical desktop blitted to Bochs VBE LFB VRAM.
+
+### Highlights
+
+- **Bare-Metal Hardware Input Polling (`cap.hal_input_poll()`, `CapOpId = 102`)**:
+  Added `kOpHalInputPoll` (`kCapOpLast = 102`, under `irq` grant) across `src/jot_ir.hpp`, `src/jot_aot_emit.hpp`, `src/jot_kernel_emit.hpp` (polling PS/2 i8042 status/data ports `0x64`/`0x60` and COM1 RX `0x3FD`/`0x3F8` non-blockingly in Ring-0 with zero impact on earlier kernels), and `src/jot_hybrid_verify.hpp`.
+- **Complete Unified Bare-Metal OS (`examples/jot_os_kernel_v9.jots`)**:
+  Combines hardware W^X + PIT IRQ0 + multi-process Ring-3 `iretq`/`syscall`/`sysret` IPC (`[P1][P2]`), `cap.hal_input_poll()`, strict RFC 3629 UTF-8 decoding (`lib/utf8.jots`) + Bounded-Tick event loop (`lib/tick.jots`), CLRS order-4 B-Tree indexing (`lib/btree.jots`) + SHA-256 Merkle Superblock persistence (`JOTV9OS!`) over real VirtIO-blk DMA, live Ethernet/ARP/TCP/RFC 8446 TLS 1.3 (`X25519` + `ChaCha20-Poly1305`) HTTPS GET over real VirtIO-net DMA, and a zero-JS 2D window compositor (`lib/text2d.jots` + `lib/vfont.jots`) blitted to real Bochs VBE VRAM (`cap.hal_fb_blit`) — all in one zero-alloc verified ELF64 binary.
+- **Live QEMU 10.1.2 Full-Stack Verification & Adversarial Suite 97**:
+  Added **Suite 97** (`kTotalSuites = 97`) verifying `JOT-CERT/6` (`zero_alloc=PASS`), fail-closed rejection of `cap.hal_input_poll()` without `irq`, and live QEMU 10.1.2 full-stack boot with VirtIO-blk + VirtIO-net SLIRP + live host OpenSSL 3 TLS 1.3 HTTPS server + Bochs VBE (`wx=1 in_ok=1 utf8_ok=1 btree_ok=1 blk_rt=1 arp_ok=1 tcp_ok=1 tls13_ok=1 https_ok=1 vfont_ok=1 fb_ok=1 p1_exit=1042 p2_ipc=966 PASS` + host `disk.img` SHA-256 & B-Tree persistence verification). Verified on Windows MSVC `/W4 /WX` and Linux GCC 14.3.0 `-Wall -Wextra -Werror` (0 warnings).
+
+---
+
 ## [v0.3.8] - 2026-12-29 — Standalone Zero-Libc Native Desktop GUI & PCM Audio AOT (`pe-exe` Win32 GDI + `elf-exe` Linux Framebuffer/Audio)
 
 `v0.3.8` eliminates the `jot run` host-runtime boundary for graphical desktop and PCM audio applications: pure-`.jots` apps using `@cap.grant(win)` now compile directly into self-contained zero-libc `pe-exe` and `elf-exe` native binaries with zero browser, zero JavaScript, and zero C/C++ runtime host.

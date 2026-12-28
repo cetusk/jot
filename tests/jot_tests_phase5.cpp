@@ -2435,7 +2435,21 @@ void test_phase_7_5_v019() {
     check(hv.verified, "jot_os_kernel_v4 JOT-HYBRID/8 3-tier verification");
     ++passed;
 
-    const auto ei = make_emit(ir, irv.contract, cert, cu->kernel.code);
+    aot::EmitInput ei;
+    ei.arch = aot::Arch::X86_64;
+    ei.unit_name = ir.find("unit") ? ir.find("unit")->header : std::string("jot_os_kernel_v9");
+    ei.ir = &ir;
+    ei.contract = irv.contract;
+    ei.code = cu->kernel.code;
+    ei.ir_root = cert.sha256_ir;
+    ei.sha256_code = cert.sha256_code;
+    ei.cert_digest = cert.cert_digest;
+    ei.cert_schema = std::string(kCertSchema);
+    ei.hybrid_schema = std::string(kHybridVerifierSchema.substr(0, kHybridVerifierSchema.find(' ')));
+    ei.verified = cert.verified;
+    ei.uses_cap_gate = cert.uses_cap_gate;
+    ei.cap_slot_offset = cert.cap_slot_offset;
+    ei.max_stack_bytes = cert.call_graph_max_stack;
     const auto elf = aot::emit_binary(ei, aot::Format::ElfKernel);
     check(elf.has_value() && elf->bytes.size() > 8192,
           "emit_binary(ElfKernel, jot_os_kernel_v4): " + (elf ? std::string{} : elf.error()));
@@ -3636,7 +3650,21 @@ void test_phase_7_10_v024() {
     check(hv.verified, "jot_os_kernel_v5 JOT-HYBRID/8 3-tier verification");
     ++passed;
 
-    const auto ei = make_emit(ir, irv.contract, cert, cu->kernel.code);
+    aot::EmitInput ei;
+    ei.arch = aot::Arch::X86_64;
+    ei.unit_name = ir.find("unit") ? ir.find("unit")->header : std::string("jot_os_kernel_v9");
+    ei.ir = &ir;
+    ei.contract = irv.contract;
+    ei.code = cu->kernel.code;
+    ei.ir_root = cert.sha256_ir;
+    ei.sha256_code = cert.sha256_code;
+    ei.cert_digest = cert.cert_digest;
+    ei.cert_schema = std::string(kCertSchema);
+    ei.hybrid_schema = std::string(kHybridVerifierSchema.substr(0, kHybridVerifierSchema.find(' ')));
+    ei.verified = cert.verified;
+    ei.uses_cap_gate = cert.uses_cap_gate;
+    ei.cap_slot_offset = cert.cap_slot_offset;
+    ei.max_stack_bytes = cert.call_graph_max_stack;
     const auto elf = aot::emit_binary(ei, aot::Format::ElfKernel);
     check(elf.has_value() && elf->bytes.size() > 8192,
           "emit_binary(ElfKernel, jot_os_kernel_v5): " + (elf ? std::string{} : elf.error()));
@@ -4154,7 +4182,21 @@ void test_phase_7_12_v026() {
     check(hv.verified, "jot_os_kernel_v6 JOT-HYBRID/8 3-tier verification");
     ++passed;
 
-    const auto ei = make_emit(ir, irv.contract, cert, cu->kernel.code);
+    aot::EmitInput ei;
+    ei.arch = aot::Arch::X86_64;
+    ei.unit_name = ir.find("unit") ? ir.find("unit")->header : std::string("jot_os_kernel_v9");
+    ei.ir = &ir;
+    ei.contract = irv.contract;
+    ei.code = cu->kernel.code;
+    ei.ir_root = cert.sha256_ir;
+    ei.sha256_code = cert.sha256_code;
+    ei.cert_digest = cert.cert_digest;
+    ei.cert_schema = std::string(kCertSchema);
+    ei.hybrid_schema = std::string(kHybridVerifierSchema.substr(0, kHybridVerifierSchema.find(' ')));
+    ei.verified = cert.verified;
+    ei.uses_cap_gate = cert.uses_cap_gate;
+    ei.cap_slot_offset = cert.cap_slot_offset;
+    ei.max_stack_bytes = cert.call_graph_max_stack;
     const auto elf = aot::emit_binary(ei, aot::Format::ElfKernel);
     check(elf.has_value() && elf->bytes.size() > 8192,
           "emit_binary(ElfKernel, jot_os_kernel_v6): " + (elf ? std::string{} : elf.error()));
@@ -5825,7 +5867,21 @@ void test_phase_7_21_v035() {
     check(hv.verified, "jot_os_kernel_v8 JOT-HYBRID/8 3-tier verification");
     ++passed;
 
-    const auto ei = make_emit(ir, irv.contract, cert, cu->kernel.code);
+    aot::EmitInput ei;
+    ei.arch = aot::Arch::X86_64;
+    ei.unit_name = ir.find("unit") ? ir.find("unit")->header : std::string("jot_os_kernel_v9");
+    ei.ir = &ir;
+    ei.contract = irv.contract;
+    ei.code = cu->kernel.code;
+    ei.ir_root = cert.sha256_ir;
+    ei.sha256_code = cert.sha256_code;
+    ei.cert_digest = cert.cert_digest;
+    ei.cert_schema = std::string(kCertSchema);
+    ei.hybrid_schema = std::string(kHybridVerifierSchema.substr(0, kHybridVerifierSchema.find(' ')));
+    ei.verified = cert.verified;
+    ei.uses_cap_gate = cert.uses_cap_gate;
+    ei.cap_slot_offset = cert.cap_slot_offset;
+    ei.max_stack_bytes = cert.call_graph_max_stack;
     const auto elf = aot::emit_binary(ei, aot::Format::ElfKernel);
     check(elf.has_value() && elf->bytes.size() > 30000,
           "emit_binary(ElfKernel, jot_os_kernel_v8): " + (elf ? std::string{} : elf.error()));
@@ -6430,6 +6486,208 @@ void test_phase_7_24_v038() {
                 passed, size_t(pe->bytes.size()), size_t(elf->bytes.size()));
 }
 
+// ---- Suite 97 (v0.3.9): Bare-Metal jot OS v9 on Live QEMU — Interactive PS/2 + VirtIO-blk B-Tree Merkle-FS + VirtIO-net TLS 1.3 HTTPS + Zero-JS Vector-Font Desktop ----
+void test_phase_7_25_v039() {
+    using namespace jot;
+    int passed = 0;
+    const fs::path root = repo_root();
+
+    // 1. Verify examples/jot_os_kernel_v9.jots (verify_ir + JOT-CERT/6 zero_alloc + ElfKernel emit)
+    const UnitIR ir = load_with_imports(root / "examples/jot_os_kernel_v9.jots");
+    const auto irv = verify_ir(ir);
+    check(irv.ok, "verify_ir(examples/jot_os_kernel_v9.jots): " +
+                      (irv.diagnostics.empty() ? std::string{} : irv.diagnostics[0].message));
+    auto cu = compile_wave_unit(ir);
+    check(cu.has_value(), "compile_wave_unit(jot_os_kernel_v9): " + (cu ? std::string{} : cu.error()));
+    const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+    check(cert.verified && cert.rt.zero_alloc && cert.granted_caps == kFreestandingCapsMask,
+          "jot_os_kernel_v9 JOT-CERT/6 + zero_alloc + freestanding caps failed");
+    ++passed;
+
+    aot::EmitInput ei;
+    ei.arch = aot::Arch::X86_64;
+    ei.unit_name = ir.find("unit") ? ir.find("unit")->header : std::string("jot_os_kernel_v9");
+    ei.ir = &ir;
+    ei.contract = irv.contract;
+    ei.code = cu->kernel.code;
+    ei.ir_root = cert.sha256_ir;
+    ei.sha256_code = cert.sha256_code;
+    ei.cert_digest = cert.cert_digest;
+    ei.cert_schema = std::string(kCertSchema);
+    ei.hybrid_schema = std::string(kHybridVerifierSchema.substr(0, kHybridVerifierSchema.find(' ')));
+    ei.verified = cert.verified;
+    ei.uses_cap_gate = cert.uses_cap_gate;
+    ei.cap_slot_offset = cert.cap_slot_offset;
+    ei.max_stack_bytes = cert.call_graph_max_stack;
+    const auto elf = aot::emit_binary(ei, aot::Format::ElfKernel);
+    check(elf.has_value() && elf->bytes.size() > 16384 && elf->bytes[0] == 0x7F && elf->bytes[1] == 'E' &&
+              elf->bytes[2] == 'L' && elf->bytes[3] == 'F',
+          "emit_binary(ElfKernel, jot_os_kernel_v9): " + (elf ? std::string{} : elf.error()));
+    ++passed;
+
+    // 2. Adversarial fail-closed check: cap.hal_input_poll() without @cap.grant(irq) MUST fail verify_ir
+    {
+        const std::string bad_inp = R"jot(
+@module v9_bad_inp_mod
+@unit v9_bad_inp
+@cap.grant(serial)
+@axiom spec(B:region_mut<u8,64>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: B -> r, map: bad_inp(), oracle: spec(B) == 0)
+  req proof.align(B, 64)
+  req proof.borrow(B, exclusive)
+  ensures writes(B)
+}
+@topology topo(B) {
+  tier.residency(B, l1_hot)
+  layout.synthesize(B, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(B) verifies_algebraic(spec) {
+  %k:u64 = cap.hal_input_poll()
+  wave.return(%k)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)jot";
+        const auto p = parse_jots(bad_inp);
+        check(p.has_value() && !verify_ir(*p).ok, "cap.hal_input_poll without irq grant must fail verify_ir");
+        ++passed;
+    }
+
+    // 3. Live QEMU 10.1.2 full-stack boot: VirtIO-blk + VirtIO-net SLIRP + OpenSSL 3 TLS 1.3 HTTPS + Bochs VBE LFB + PS/2 i8042
+    bool qemu_v9_ran = false;
+#ifndef _WIN32
+    std::string qemu_exe = get_env_str("JOT_QEMU");
+    if (qemu_exe.empty()) qemu_exe = find_on_path("qemu-system-x86_64");
+    std::string node_exe = find_on_path("node");
+    if (!qemu_exe.empty() && !node_exe.empty()) {
+        const fs::path tmp_elf = fs::temp_directory_path() / "jot_os_kernel_v9_test.elf";
+        const fs::path tmp_disk = fs::temp_directory_path() / "jot_os_v9_disk.img";
+        const fs::path js_path = fs::temp_directory_path() / "jot_v039_https_srv.js";
+        {
+            std::ofstream out(tmp_elf, std::ios::binary);
+            check(out.is_open(), "cannot write temp jot_os_kernel_v9.elf");
+            out.write(reinterpret_cast<const char*>(elf->bytes.data()), std::streamsize(elf->bytes.size()));
+        }
+        // Seed disk sector 0 with valid multi-byte UTF-8 boot command: "JOT V9 日" (10 bytes)
+        std::vector<uint8_t> disk(65536, 0);
+        static constexpr uint8_t kUtf8Cmd[] = {'J', 'C', 'M', 'D', 10, 'J', 'O', 'T', ' ', 'V', '9', ' ', 0xE6, 0x97, 0xA5};
+        std::memcpy(disk.data(), kUtf8Cmd, sizeof(kUtf8Cmd));
+        for (size_t i = sizeof(kUtf8Cmd); i < 512; ++i) disk[i] = uint8_t((i * 41u + 13u) & 0xFFu);
+        Sha256 sec0_sha;
+        sec0_sha.update(std::span<const uint8_t>(disk.data(), 512));
+        const Digest sec0_dig = sec0_sha.finish();
+        {
+            std::ofstream dout(tmp_disk, std::ios::binary);
+            check(dout.is_open(), "cannot write temp jot_os_v9_disk.img");
+            dout.write(reinterpret_cast<const char*>(disk.data()), std::streamsize(disk.size()));
+        }
+        {
+            std::ofstream jf(js_path, std::ios::binary);
+            jf << R"js(
+const crypto = require('crypto'), https = require('https');
+const dl = n => n < 128 ? Buffer.from([n]) : (n < 256 ? Buffer.from([0x81, n]) : Buffer.from([0x82, n >> 8, n & 0xff]));
+const dt = (t, b) => Buffer.concat([Buffer.from([t]), dl(b.length), b]);
+const dsq = (...a) => dt(0x30, Buffer.concat(a));
+const dst = (...a) => dt(0x31, Buffer.concat(a));
+const din = b => dt(0x02, b[0] & 0x80 ? Buffer.concat([Buffer.from([0]), b]) : b);
+const dbi = b => dt(0x03, Buffer.concat([Buffer.from([0]), b]));
+const doi = ns => { const o = [ns[0]*40+ns[1]]; for (let i=2;i<ns.length;i++){ let v=ns[i], p=[v&0x7f]; while((v>>=7)>0) p.unshift((v&0x7f)|0x80); o.push(...p);} return dt(0x06, Buffer.from(o)); };
+const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const alg = dsq(doi([1,2,840,10045,4,3,2]));
+const cn = dsq(dst(dsq(doi([2,5,4,3]), dt(0x13, Buffer.from('10.0.2.100')))));
+const val = dsq(dt(0x17, Buffer.from('240101000000Z')), dt(0x17, Buffer.from('351231235959Z')));
+const tbs = dsq(dt(0xa0, din(Buffer.from([2]))), din(Buffer.from([1])), alg, cn, val, cn, publicKey.export({type:'spki',format:'der'}));
+const certDer = dsq(tbs, alg, dbi(crypto.sign('sha256', tbs, privateKey)));
+const cert = '-----BEGIN CERTIFICATE-----\n' + certDer.toString('base64').match(/.{1,64}/g).join('\n') + '\n-----END CERTIFICATE-----\n';
+const key = privateKey.export({ type: 'pkcs8', format: 'pem' });
+const srv = https.createServer({ key, cert, minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', ciphers: 'TLS_CHACHA20_POLY1305_SHA256' }, (req, res) => {
+  const c = req.socket.getCipher();
+  const body = 'JOT-OS-V9-BAREMETAL-HTTPS-OK\n';
+  process.stdout.write('SERVED proto=' + req.socket.getProtocol() + ' cipher=' + (c ? c.name : '?') + '\n');
+  res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': Buffer.byteLength(body), 'Connection': 'close' });
+  res.end(body, () => setTimeout(() => { srv.close(); process.exit(0); }, 250));
+});
+setTimeout(() => { srv.close(); process.exit(2); }, 20000).unref();
+srv.listen(0, '127.0.0.1', () => process.stdout.write('PORT=' + srv.address().port + '\n'));
+)js";
+        }
+        const std::string srv_cmd = std::format("\"{}\" \"{}\"", node_exe, js_path.string());
+        FILE* srv_fp = popen(srv_cmd.c_str(), "r");
+        check(srv_fp != nullptr, "failed to start v0.3.9 OpenSSL 3 TLS 1.3 HTTPS server");
+        char line_buf[256]{};
+        const bool got_port = std::fgets(line_buf, sizeof(line_buf), srv_fp) != nullptr;
+        std::string port_line = got_port ? std::string(line_buf) : std::string{};
+        while (!port_line.empty() && (port_line.back() == '\n' || port_line.back() == '\r')) port_line.pop_back();
+        check(port_line.starts_with("PORT="), "v0.3.9 TLS 1.3 server did not emit PORT=: " + port_line);
+        const std::string port_str = port_line.substr(5);
+
+        const std::string qemu_cmd = std::format(
+            "timeout 25 \"{}\" -kernel \"{}\" -cpu max -m 128M -display none -vga std -monitor none -serial stdio -no-reboot "
+            "-device isa-debug-exit,iobase=0xf4,iosize=0x04 "
+            "-drive file=\"{}\",if=none,format=raw,id=hd0 -device virtio-blk-pci,drive=hd0,disable-modern=on "
+            "-netdev user,id=n0,guestfwd=tcp:10.0.2.100:443-tcp:127.0.0.1:{} "
+            "-device virtio-net-pci,netdev=n0,disable-modern=on,mac=52:54:00:12:34:56 2>&1",
+            qemu_exe, tmp_elf.string(), tmp_disk.string(), port_str);
+        const auto [q_rc, q_log] = run_cmd_capture(qemu_cmd);
+
+        std::string srv_log;
+        while (std::fgets(line_buf, sizeof(line_buf), srv_fp) != nullptr) srv_log += line_buf;
+        const int srv_raw = pclose(srv_fp);
+        const int srv_rc = WIFEXITED(srv_raw) ? WEXITSTATUS(srv_raw) : -1;
+
+        std::vector<uint8_t> after_disk(1024, 0);
+        {
+            std::ifstream din(tmp_disk, std::ios::binary);
+            check(din.is_open(), "cannot reopen jot_os_v9_disk.img");
+            din.read(reinterpret_cast<char*>(after_disk.data()), std::streamsize(after_disk.size()));
+            check(din.gcount() == 1024, "short read on post-QEMU jot_os_v9_disk.img");
+        }
+        std::error_code ec;
+        fs::remove(tmp_elf, ec);
+        fs::remove(tmp_disk, ec);
+        fs::remove(js_path, ec);
+
+        check(q_rc == 1, std::format("QEMU jot_os_kernel_v9 expected isa-debug-exit rc=1, got {} (srv_rc={}, srv_log={}): {}",
+                                     q_rc, srv_rc, srv_log, q_log));
+        check(q_log.find("[P1][P2]") != std::string::npos, "jot_os_kernel_v9 missing [P1][P2]: " + q_log);
+        check(q_log.find("[JOT-OS-V9] BOOT cr3=0x") != std::string::npos &&
+                  q_log.find("wx=1") != std::string::npos &&
+                  q_log.find("in_ok=1") != std::string::npos &&
+                  q_log.find("utf8_ok=1") != std::string::npos &&
+                  q_log.find("btree_ok=1") != std::string::npos &&
+                  q_log.find("blk_rt=1") != std::string::npos &&
+                  q_log.find("arp_ok=1") != std::string::npos &&
+                  q_log.find("tcp_ok=1") != std::string::npos &&
+                  q_log.find("tls13_ok=1") != std::string::npos &&
+                  q_log.find("https_ok=1") != std::string::npos &&
+                  q_log.find("vfont_ok=1") != std::string::npos &&
+                  q_log.find("fb_ok=1") != std::string::npos &&
+                  q_log.find("p1_exit=1042") != std::string::npos &&
+                  q_log.find("p2_ipc=966 PASS") != std::string::npos,
+              "QEMU jot_os_kernel_v9 serial output mismatch: " + q_log);
+        check(srv_rc == 0 && srv_log.find("SERVED proto=TLSv1.3 cipher=TLS_CHACHA20_POLY1305_SHA256") != std::string::npos,
+              std::format("Host OpenSSL 3 TLS 1.3 server mismatch (rc={}): {}", srv_rc, srv_log));
+        const uint8_t* sec1 = after_disk.data() + 512;
+        check(std::memcmp(sec1, "JOTV9OS!", 8) == 0, "jot_os_kernel_v9 disk sector 1 missing JOTV9OS! magic");
+        check(std::memcmp(sec1 + 8, sec0_dig.data(), 32) == 0, "jot_os_kernel_v9 disk sector 1 SHA-256 mismatch");
+        check(sec1[48] == 12 && sec1[49] >= 2,
+              std::format("jot_os_kernel_v9 B-Tree persisted stats mismatch: keys={} splits={}", sec1[48], sec1[49]));
+        qemu_v9_ran = true;
+        ++passed;
+    }
+#endif
+    std::printf("[7.25/v0.3.9] %d passed, 0 failed (Bare-Metal jot OS v9: ElfKernel=%zu B insts=%zu zero_alloc=PASS PS/2+B-Tree+VirtIO-blk+TLS1.3+VectorFont+VBE QEMU=%s)\n",
+                passed, size_t(elf->bytes.size()), size_t(cert.inst_count),
+                qemu_v9_ran ? "LIVE FULL-STACK PASS" : "build-only (no qemu)");
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -6531,6 +6789,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(96, "v0.3.8 Standalone Zero-Libc Native Desktop GUI & Audio AOT (pe-exe Win32 GDI + elf-exe Linux FB/Audio)", [] {
         test_phase_7_24_v038();
+    });
+    suite(97, "v0.3.9 Bare-Metal jot OS v9 on Live QEMU: PS/2 i8042 + B-Tree Merkle-FS + VirtIO-net TLS 1.3 HTTPS + Vector-Font 2D Desktop", [] {
+        test_phase_7_25_v039();
     });
 }
 

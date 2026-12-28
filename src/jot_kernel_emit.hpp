@@ -920,7 +920,7 @@ private:
         }
         // 2. a HAL operation whose capability the unit was granted
         const Asm::Label ring3_exec = a.label(), hal_blk_rw = a.label(), hal_fb_blit = a.label(),
-                         hal_net_tx = a.label(), hal_net_rx = a.label();
+                         hal_net_tx = a.label(), hal_net_rx = a.label(), hal_input_poll = a.label();
         if (granted(kOpHalRing3Exec)) {
             a.alu(Alu::Cmp, exe::rbp, int32_t(kOpHalRing3Exec));
             const Asm::Label not_r3 = a.label();
@@ -993,6 +993,18 @@ private:
             a.load(exe::r14, M{exe::rdi, abi::cap_arg_offset(2)});
             a.jmp(hal_net_rx);
             a.bind(not_nrx);
+        }
+        if ((cfg_.hal_ops_v024 & 8u) != 0 && granted(kOpHalInputPoll)) {
+            a.alu(Alu::Cmp, exe::rbp, int32_t(kOpHalInputPoll));
+            const Asm::Label not_inp = a.label();
+            a.jcc(CC::NE, not_inp);
+            a.imm(exe::rax, B_.exe_const);
+            a.load(exe::rax, M{exe::rax, int32_t(offsetof(exe::ExeConst, allowed_ops))});
+            a.imm(exe::rcx, kOpHalTicks);           // kOpHalInputPoll shares kCapIrq with kOpHalTicks
+            raw({0x48, 0x0F, 0xA3, 0xC8});          // bt rax, rcx
+            a.jcc(CC::AE, denied);
+            a.jmp(hal_input_poll);
+            a.bind(not_inp);
         }
         a.lea(exe::rax, M{exe::rbp, -int32_t(kCapOpHalMin)});
         a.alu(Alu::Cmp, exe::rax, int32_t(kCapOpHalLast - kCapOpHalMin));
@@ -1960,6 +1972,39 @@ private:
             a.imm(exe::rax, 0);
             raw({0x66, 0xEF});                      // notify RX queue 0
             a.mov(exe::rax, exe::r15);
+            a.jmp(leave);
+        }
+        if ((cfg_.hal_ops_v024 & 8u) != 0 && granted(kOpHalInputPoll)) {
+            // v0.3.9: non-blocking PS/2 i8042 (0x64/0x60) + COM1 RX (0x3FD/0x3F8) hardware input poll
+            // returns 0 (idle) | (1 << 8) | ps2_scancode | (2 << 8) | com1_byte
+            const Asm::Label chk_com1 = a.label(), no_inp = a.label();
+            a.align(16);
+            a.bind(hal_input_poll);
+            a.imm(exe::rdx, 0x64);
+            a.imm(exe::rax, 0);
+            raw({0xEC});                            // in al, dx (i8042 status)
+            a.imm(exe::rcx, 1);
+            a.test(exe::rax, exe::rcx);
+            a.jcc(CC::E, chk_com1);
+            a.imm(exe::rdx, 0x60);
+            a.imm(exe::rax, 0);
+            raw({0xEC});                            // in al, dx (i8042 scancode)
+            a.alu(Alu::Or, exe::rax, 0x100);
+            a.jmp(leave);
+            a.bind(chk_com1);
+            a.imm(exe::rdx, 0x3FD);
+            a.imm(exe::rax, 0);
+            raw({0xEC});                            // in al, dx (COM1 LSR)
+            a.imm(exe::rcx, 1);
+            a.test(exe::rax, exe::rcx);
+            a.jcc(CC::E, no_inp);
+            a.imm(exe::rdx, 0x3F8);
+            a.imm(exe::rax, 0);
+            raw({0xEC});                            // in al, dx (COM1 RBR)
+            a.alu(Alu::Or, exe::rax, 0x200);
+            a.jmp(leave);
+            a.bind(no_inp);
+            a.imm(exe::rax, 0);
             a.jmp(leave);
         }
 

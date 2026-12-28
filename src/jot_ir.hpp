@@ -1642,6 +1642,8 @@ enum CapOpId : uint32_t {
     kOpIoRingRegisterBuf = 99,
     kOpIoRingSubmitFixedRead = 100,
     kOpIoRingSubmitFixedWrite = 101,
+    // ---- v0.3.9: bare-metal PS/2 i8042 + COM1 non-blocking hardware input polling ----
+    kOpHalInputPoll = 102,
 };
 // The Phase 2.4 / S2 range (the standalone S1 permission mask and the Stage 1 runtime are defined over it) ...
 inline constexpr uint32_t kCapOpMin = kOpStdioWrite;
@@ -1655,12 +1657,13 @@ inline constexpr uint32_t kCapOpHalMin = kOpHalSerialWrite;
 inline constexpr uint32_t kCapOpHalLast = kOpHalHalt;
 inline constexpr uint32_t kCapOpHiMin = kOpProcSpawn;
 inline constexpr uint32_t kCapOpAotHiLast = kOpExecFree;  // last hi op supported by standalone zero-linker pe-exe/elf-exe
-inline constexpr uint32_t kCapOpLast = kOpIoRingSubmitFixedWrite;
+inline constexpr uint32_t kCapOpLast = kOpHalInputPoll;
 static_assert(kCapOpHostedLast == 54 && kCapOpHalMin == kCapOpHostedLast + 1 && kCapOpHalLast == 63 && kCapOpHiMin == 64 &&
-              kCapOpAotHiLast == 71 && kCapOpLast == 101);
+              kCapOpAotHiLast == 71 && kCapOpLast == 102);
 inline constexpr bool cap_op_is_hal(uint32_t op) noexcept {
     return (op >= kCapOpHalMin && op <= kCapOpHalLast) || op == kOpHalRing3Exec ||
-           op == kOpHalBlkRw || op == kOpHalFbBlit || op == kOpHalNetTx || op == kOpHalNetRx;
+           op == kOpHalBlkRw || op == kOpHalFbBlit || op == kOpHalNetTx || op == kOpHalNetRx ||
+           op == kOpHalInputPoll;
 }
 inline constexpr bool cap_op_is_hosted(uint32_t op) noexcept {
     return (op >= kCapOpMin && op <= kCapOpHostedLast) || (op >= kCapOpHiMin && op <= kCapOpLast && !cap_op_is_hal(op));
@@ -1817,6 +1820,8 @@ inline constexpr CapOpInfo kCapOps[] = {
     {kOpIoRingRegisterBuf, "io_ring_register_buf", kCapFsRead | kCapFsWrite, "uWu"},
     {kOpIoRingSubmitFixedRead, "io_ring_submit_fixed_read", kCapFsRead, "uuuuuu"},
     {kOpIoRingSubmitFixedWrite, "io_ring_submit_fixed_write", kCapFsWrite, "uuuuuu"},
+    // v0.3.9: bare-metal PS/2 i8042 + COM1 non-blocking hardware input poll
+    {kOpHalInputPoll, "hal_input_poll", kCapIrq, ""},
 };
 static_assert([] {
     uint32_t id = kCapOpMin;

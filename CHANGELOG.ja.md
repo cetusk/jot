@@ -6,6 +6,21 @@
 
 ---
 
+## [v0.3.9] - 2026-12-29 — 完全統合ベアメタル `jot OS v9`：PS/2 i8042 入力・B-Tree Merkle-FS・実 VirtIO-net TLS 1.3 HTTPS・ベクタフォント 2D デスクトップ
+
+`v0.3.9` では、ハードウェア W^X・Ring-3 IPC・PS/2 i8042 ハードウェア入力・VirtIO-blk DMA＋B-Tree Merkle-FS・VirtIO-net DMA＋実 RFC 8446 TLS 1.3 HTTPS・ゼロ JS ベクタフォント 2D デスクトップのすべてを、**単一・ゼロリンカ・`proof.zero_alloc()` の純 `.jots` ELF64 マイクロカーネル（`examples/jot_os_kernel_v9.jots`）** に完全統合し、実機 QEMU 10.1.2 で実証しました。
+
+### 主な変更点
+
+- **ベアメタル ハードウェア入力ポーリング（`cap.hal_input_poll()`, `CapOpId = 102`）**:
+  `src/jot_ir.hpp`・`src/jot_aot_emit.hpp`・`src/jot_kernel_emit.hpp`・`src/jot_hybrid_verify.hpp` に `kOpHalInputPoll`（`kCapOpLast = 102`, `irq` 権限）を追加。Ring-0 で PS/2 i8042（`0x64`/`0x60`）および COM1 RX（`0x3FD`/`0x3F8`）を非ブロッキングポーリング（既存カーネルへのバイト影響 0）。
+- **完全統合ベアメタル OS（`examples/jot_os_kernel_v9.jots`）**:
+  W^X＋PIT IRQ0＋マルチプロセス Ring-3 IPC（`[P1][P2]`）、`cap.hal_input_poll()`、厳格 UTF-8 復号（`lib/utf8.jots`）＋Bounded-Tick（`lib/tick.jots`）、B-Tree インデックス（`lib/btree.jots`）＋SHA-256 Merkle スーパーブロック（`JOTV9OS!`）実 VirtIO-blk DMA 永続化、実 VirtIO-net DMA 上の純 `.jots` Ethernet/ARP/TCP/TLS 1.3（`X25519`+`ChaCha20-Poly1305`）実 HTTPS GET、およびゼロ JS 2D ウィンドウ＋AA ベクタフォント（`lib/text2d.jots`+`lib/vfont.jots`）→ 実 Bochs VBE VRAM 転送（`cap.hal_fb_blit`）を単一カーネルで完結。
+- **実機 QEMU 10.1.2 フルスタック実証 ＆ 敵対的 Suite 97**:
+  **Suite 97**（全 97 スイート）を追加し、`JOT-CERT/6`（`zero_alloc=PASS`）、`irq` 権限なし `cap.hal_input_poll()` のフェイルクローズ拒否、および実機 QEMU 10.1.2（VirtIO-blk＋VirtIO-net SLIRP＋ホスト OpenSSL 3 TLS 1.3 HTTPS サーバ＋Bochs VBE）での完全起動・通信・ディスク永続化を実証。Windows MSVC `/W4 /WX`・Linux GCC 14.3.0 `-Wall -Wextra -Werror`（警告 0）で合格。
+
+---
+
 ## [v0.3.8] - 2026-12-29 — スタンドアロン ゼロ libc ネイティブデスクトップ GUI ＆ PCM 音声 AOT（`pe-exe` Win32 GDI + `elf-exe` Linux FB/Audio）
 
 `v0.3.8` では、グラフィカルデスクトップ＋PCM 音声アプリにおける `jot run` ホスト境界を解消し、`@cap.grant(win)` を使う純 `.jots` アプリを **ブラウザなし・JS なし・C/C++ ホストなし・外部 libc ゼロの単独 `pe-exe` / `elf-exe` 実行ファイル** へ直接 AOT コンパイルできるようになりました。

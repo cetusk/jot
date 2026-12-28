@@ -628,6 +628,10 @@ inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in, bo
                         cfg.hal_ops_v024 |= 4u;
                         continue;
                     }
+                    if (o->id == kOpHalInputPoll) {
+                        cfg.hal_ops_v024 |= 8u;
+                        continue;
+                    }
                     if (!cap_op_needs_ext_ctx(o->id)) continue;
                     if (o->id >= kOpWinOpen && o->id <= kOpWinAudioWrite) {
                         cfg.ext_ops_v038 |= uint64_t(1) << (o->id - kOpWinOpen);

@@ -13308,6 +13308,10 @@ private:
                 io_bytes += n;
                 return n;
             }
+            case kOpHalInputPoll: {
+                // v0.3.9: deterministic non-blocking PS/2 i8042 + COM1 hardware input poll (0 = idle)
+                return 0;
+            }
             default: return fail("cap.permission_denied");
         }
     }
