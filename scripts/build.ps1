@@ -76,9 +76,13 @@ try {
     } else {
         Write-Host '[build] tests\jot_adversarial_tests.cpp not present: skipping bin\jot_tests.exe'
     }
-    $AllSources = @($JotSources) + @($TestSources)
-    Write-Host "[build] compiling $($AllSources.Count) TUs in parallel (/MP$($AllSources.Count)): $(($AllSources | ForEach-Object { Split-Path -Leaf $_ }) -join ', ')"
-    & $Cl @CommonFlags '/c' "/MP$($AllSources.Count)" @AllSources
+    $AllSources = @($TestSources) + @($JotSources)
+    $RamBytes = (Get-CimInstance Win32_ComputerSystem -ErrorAction SilentlyContinue).TotalPhysicalMemory
+    $RamGiB = if ($RamBytes -gt 0) { [int][Math]::Floor($RamBytes / 1GB) } else { 16 }
+    $MaxJobs = [Math]::Max(1, [Math]::Min($AllSources.Count, [int][Math]::Floor($RamGiB / 6)))
+    if ($env:JOT_BUILD_JOBS -and ([int]$env:JOT_BUILD_JOBS -gt 0)) { $MaxJobs = [int]$env:JOT_BUILD_JOBS }
+    Write-Host "[build] compiling $($AllSources.Count) TUs in parallel (/MP$MaxJobs, mem=${RamGiB}GiB): $(($AllSources | ForEach-Object { Split-Path -Leaf $_ }) -join ', ')"
+    & $Cl @CommonFlags '/c' "/MP$MaxJobs" @AllSources
     if ($LASTEXITCODE -ne 0) { throw "cl.exe parallel compile failed (exit $LASTEXITCODE)" }
 
     $JotObjs = @($JotSources | ForEach-Object { Join-Path $Obj (([IO.Path]::GetFileNameWithoutExtension($_)) + '.obj') })

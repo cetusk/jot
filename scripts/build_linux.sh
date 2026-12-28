@@ -33,14 +33,22 @@ compile_obj() {  # compile_obj <opt|test> <src> <obj>
 }
 
 cd "${ROOT}"
-# Phase 4.7.5B + 5.2: compile jot (src/jot_main.cpp + src/jot_bench.cpp) and modular test TUs in parallel
-# into a private /tmp directory deleted on exit so zero .o files ever enter the repository.
-PIDS=()
-JOT_OBJS=("${TMP}/jot_main.o" "${TMP}/jot_bench.o")
-echo "[build] src/jot_main.cpp src/jot_bench.cpp -> bin/jot (parallel)"
-compile_obj opt "${ROOT}/src/jot_main.cpp" "${JOT_OBJS[0]}" & PIDS+=($!)
-compile_obj opt "${ROOT}/src/jot_bench.cpp" "${JOT_OBJS[1]}" & PIDS+=($!)
+# Phase 4.7.5B + 5.2 + v0.4.1: RAM-aware bounded parallel compilation into a private /tmp directory
+# deleted on exit so zero .o files ever enter the repository and 16 GiB CI runners never OOM.
+NCPU="$(nproc 2>/dev/null || echo 2)"
+MEM_GIB=8
+if [[ -r /proc/meminfo ]]; then
+    MEM_KB="$(awk '/^MemTotal:/ {print $2; exit}' /proc/meminfo)"
+    [[ -n "${MEM_KB}" ]] && MEM_GIB=$(( MEM_KB / 1048576 ))
+fi
+AUTO_JOBS=$(( MEM_GIB / 6 ))
+(( AUTO_JOBS < 1 )) && AUTO_JOBS=1
+(( AUTO_JOBS > NCPU )) && AUTO_JOBS="${NCPU}"
+MAX_JOBS="${JOT_BUILD_JOBS:-${AUTO_JOBS}}"
+(( MAX_JOBS < 1 )) && MAX_JOBS=1
 
+JOT_OBJS=("${TMP}/jot_main.o" "${TMP}/jot_bench.o")
+TASKS=()
 TEST_OBJS=()
 if [[ -f "${ROOT}/tests/jot_adversarial_tests.cpp" ]]; then
     TEST_SRCS=("${ROOT}/tests/jot_adversarial_tests.cpp")
@@ -48,19 +56,36 @@ if [[ -f "${ROOT}/tests/jot_adversarial_tests.cpp" ]]; then
         [[ -f "${extra}" ]] && TEST_SRCS+=("${extra}")
     done
     names=()
+    # Schedule largest TUs first (Longest Processing Time) so tail latency stays minimal under MAX_JOBS.
     for s in "${TEST_SRCS[@]}"; do
         names+=("${s#"${ROOT}/"}")
         obj="${TMP}/$(basename "${s}" .cpp).o"
         TEST_OBJS+=("${obj}")
-        compile_obj test "${s}" "${obj}" & PIDS+=($!)
+        TASKS+=("test|${s}|${obj}")
     done
-    echo "[build] ${names[*]} -> bin/jot_tests (parallel)"
+    echo "[build] ${names[*]} -> bin/jot_tests (jobs=${MAX_JOBS}, mem=${MEM_GIB}GiB)"
 else
     echo "[build] tests/jot_adversarial_tests.cpp not present: skipping bin/jot_tests"
 fi
+echo "[build] src/jot_main.cpp src/jot_bench.cpp -> bin/jot (jobs=${MAX_JOBS}, mem=${MEM_GIB}GiB)"
+TASKS+=("opt|${ROOT}/src/jot_main.cpp|${JOT_OBJS[0]}")
+TASKS+=("opt|${ROOT}/src/jot_bench.cpp|${JOT_OBJS[1]}")
 
+ACTIVE=0
 rc=0
-for pid in "${PIDS[@]}"; do wait "${pid}" || rc=$?; done
+for task in "${TASKS[@]}"; do
+    IFS='|' read -r mode src obj <<< "${task}"
+    compile_obj "${mode}" "${src}" "${obj}" &
+    ACTIVE=$(( ACTIVE + 1 ))
+    if (( ACTIVE >= MAX_JOBS )); then
+        wait -n || rc=$?
+        ACTIVE=$(( ACTIVE - 1 ))
+    fi
+done
+while (( ACTIVE > 0 )); do
+    wait -n || rc=$?
+    ACTIVE=$(( ACTIVE - 1 ))
+done
 (( rc == 0 )) || exit "${rc}"
 
 "${CXX}" "${FLAGS_OPT[@]}" "${JOT_OBJS[@]}" -o "${ROOT}/bin/jot" -ldl
