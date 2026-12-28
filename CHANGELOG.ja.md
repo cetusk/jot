@@ -6,6 +6,22 @@
 
 ---
 
+## [v0.3.2] - 2026-12-29 — 純粋 `.jots` Vulkan SPIR-V 1.3 コンパイラ（`jotc_spirv`）・独立 `JOT-SPIRV-CERT/1` TCB ＆ 統一 `jot --arch spirv`
+
+`v0.3.2` により、`jot` の **全 6 ターゲットバックエンド（x86-64 AVX2・ARM64 NEON・RISC-V 64 RVV 1.0・NVIDIA PTX・WebAssembly 1.0・Vulkan SPIR-V 1.3）の 100% 純粋 `.jots` 自己ホスト化** が完結しました。バイナリ SPIR-V 1.3 エミッタと独立ゼロトラスト `JOT-SPIRV-CERT/1` Minimal TCB を備えた `tools/jotc_spirv.jots` を追加し、統一純粋 `.jots` `jot` CLI ドライバーへ `--arch spirv` を統合しました。
+
+### 主な変更点
+
+- **純粋 `.jots` Vulkan SPIR-V 1.3 コンパイラ ＆ 独立 `JOT-SPIRV-CERT/1` TCB（`tools/jotc_spirv.jots`）**:
+  - Khronos SPIR-V 1.3 計算シェーダバイナリ（`0x07230203`・`0x00010300`・`OpCapability Shader`・`GLSL.std.450`・`OpMemoryModel Logical GLSL450`・`OpEntryPoint GLCompute`・`OpExecutionMode LocalSize`・`StorageBuffer` バインディング・`PushConstant`・`Workgroup` 共有メモリ・`OpControlBarrier`・構造化 `OpSelectionMerge`/`OpLoopMerge`）を直接生成します。
+  - 独立した純粋 `.jots` 製 `JOT-SPIRV-CERT/1` Minimal TCB（`spv_tcb_verify`、`--verify-spv` で単体起動可）を内蔵し、マジック／バージョン／bound・命令境界・許可オペコードホワイトリスト・SSA ID 一意性・許可ストレージクラス・Workgroup 共有メモリ上限（`<= 49,152 B`）・`LocalSize` 上限（`1..1024`）・単一閉関数構造を検証します。
+  - Stage 0 の全 3 層検証（`verify_ir` + `JOT-CERT/6` + `JOT-HYBRID/8`）に合格し、ゼロ C++ `jotc2` から直接ビルドされる **19 純粋 `.jots` プログラム体制**（`scripts/bootstrap_pure.{ps1,sh}`）へ統合しました。
+- **統一純粋 `.jots` ドライバー（`tools/jot.jots`, `tools/run/proclib.jots`）＆ 敵対的 Suite 90**:
+  - ゼロ C++ 統一 `jot` CLI から `jot verify --arch spirv` および `jot build --arch spirv -o <out.spv>` を直接実行可能にしました。
+  - **Suite 90**（全 90 スイート）を追加し、`jotc2` から自己ビルドした純粋 `.jots` `jotc_spirv` + `jot` で `gpu_shared_reduce_f32.spv` と `axpy_f32.spv` を生成、Stage 0 `JOT-SPIRV-CERT/1` 交差検証＋ロックステップマルチスレッドエミュレータ実実行（128 スレッド／4 バリア完全ビット一致）＋ `jotc_spirv --verify-spv` による **5/5 敵対的バイナリ改ざん拒否** を、Windows MSVC `/W4 /WX`（警告 0）および Linux GCC 14.3.0 `-Wall -Wextra -Werror`（`bootstrap_pure.sh` 19 純粋 `.jots` プログラム 70/70 PASS、警告 0）双方で実証しました。
+
+---
+
 ## [v0.3.1] - 2026-12-28 — 固定バッファ ゼロコピー非同期 I/O（`IORING_REGISTER_BUFFERS` / IOCP）＆ `jot bench --io-ring`
 
 `v0.3.1` では、`v0.2.8` のゼロ libc カーネル非同期 I/O リングへ **固定バッファ事前登録によるゼロコピー I/O（`cap.io_ring_register_buf` / `cap.io_ring_submit_fixed_read` / `cap.io_ring_submit_fixed_write`）** とマルチスレッド計測コマンド **`jot bench --io-ring [--json]`** を追加し、Linux `io_uring`（生システムコール `SYS_io_uring_register 427`）および Windows `IOCP` での毎操作ページピン留めコストを削減しました。

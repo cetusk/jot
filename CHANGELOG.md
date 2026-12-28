@@ -6,6 +6,22 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.3.2] - 2026-12-29 — Pure-`.jots` Vulkan SPIR-V 1.3 Compiler (`jotc_spirv`), Independent `JOT-SPIRV-CERT/1` TCB & Unified `jot --arch spirv`
+
+`v0.3.2` completes **100% pure-`.jots` self-hosted coverage across all 6 target backends** (x86-64 AVX2, ARM64 NEON, RISC-V 64 RVV 1.0, NVIDIA PTX, WebAssembly 1.0, and **Vulkan SPIR-V 1.3**), adding `tools/jotc_spirv.jots` (binary SPIR-V 1.3 emitter + independent zero-trust `JOT-SPIRV-CERT/1` Minimal TCB verifier) and wiring `--arch spirv` directly into the unified pure-`.jots` `jot` CLI driver.
+
+### Highlights
+
+- **Pure-`.jots` Vulkan SPIR-V 1.3 Compiler & Independent `JOT-SPIRV-CERT/1` TCB (`tools/jotc_spirv.jots`)**:
+  - Emits valid Khronos SPIR-V 1.3 compute binaries (`0x07230203`, `0x00010300`, `OpCapability Shader`, `GLSL.std.450`, `OpMemoryModel Logical GLSL450`, `OpEntryPoint GLCompute`, `OpExecutionMode LocalSize`, `StorageBuffer` bindings, `PushConstant` scalars, `Workgroup` shared memory, `OpControlBarrier`, structured `OpSelectionMerge` / `OpLoopMerge`).
+  - Includes an independent pure-`.jots` `JOT-SPIRV-CERT/1` Minimal TCB (`spv_tcb_verify`, also exposed via `--verify-spv`) that validates header/magic/version/bound, instruction framing, opcode whitelist, SSA result-ID uniqueness, storage-class whitelist, `Workgroup` shared memory bounds (`<= 49,152 B`), `LocalSize` bounds (`1..1024`), and single closed `OpFunction`..`OpFunctionEnd`.
+  - Passes full 3-tier verification (`verify_ir` + `JOT-CERT/6` + `JOT-HYBRID/8`) and builds directly via zero-C++ `jotc2` as part of the **19-program pure-`.jots` bootstrap** (`scripts/bootstrap_pure.{ps1,sh}`).
+- **Unified Pure-`.jots` Driver (`tools/jot.jots`, `tools/run/proclib.jots`) & Adversarial Suite 90**:
+  - Wired `jot verify --arch spirv` and `jot build --arch spirv -o <out.spv>` into the standalone zero-C++ `jot` driver.
+  - Added **Suite 90** (`kTotalSuites = 90`): bootstraps pure-`.jots` `jotc_spirv` + `jot` from `jotc2`, emits `gpu_shared_reduce_f32.spv` and `axpy_f32.spv`, cross-verifies with Stage 0 `JOT-SPIRV-CERT/1`, live-executes both binaries in the lockstep multi-thread workgroup emulator (`128` threads / `4` barriers bit-exact), and confirms **5/5 adversarial sabotage rejection** via `jotc_spirv --verify-spv`. Verified on Windows MSVC `/W4 /WX` (0 warnings) and Linux GCC 14.3.0 `-Wall -Wextra -Werror` (`bootstrap_pure.sh` 19 pure-`.jots` programs, 70/70 PASS, 0 warnings).
+
+---
+
 ## [v0.3.1] - 2026-12-28 — Fixed-Buffer Zero-Copy Async I/O (`IORING_REGISTER_BUFFERS` / IOCP) & `jot bench --io-ring`
 
 `v0.3.1` extends `jot`'s zero-libc kernel async I/O ring (`v0.2.8`) with **registered fixed-buffer zero-copy I/O (`cap.io_ring_register_buf` / `cap.io_ring_submit_fixed_read` / `cap.io_ring_submit_fixed_write`)** and a built-in multi-threaded **`jot bench --io-ring [--json]`** benchmark, eliminating per-operation kernel page-pinning overhead on Linux `io_uring` (`SYS_io_uring_register 427`) and Windows `IOCP`.

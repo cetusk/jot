@@ -5258,6 +5258,278 @@ void test_phase_7_17_v031() {
                 passed, bname, fixed_reg ? 1 : 0);
 }
 
+// =================================================================================================
+// Suite 90: v0.3.2 Pure-.jots Vulkan SPIR-V 1.3 Compiler & Independent JOT-SPIRV-CERT/1 TCB
+//           (tools/jotc_spirv.jots + Unified Pure-.jots `jot` --arch spirv + Live Workgroup Emulation
+//            + 5/5 Adversarial Binary Sabotage Rejection)
+// =================================================================================================
+void test_phase_7_18_v032() {
+    const fs::path root = repo_root();
+    const fs::path tmp = fs::temp_directory_path() / "jot_suite90_spirv";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+    auto cleanup = [&]() { fs::remove_all(tmp, ec); };
+    struct Guard {
+        std::function<void()> fn;
+        ~Guard() { fn(); }
+    } guard{cleanup};
+
+    int passed = 0;
+
+    // 1. Stage 0 full 3-tier verification of tools/jotc_spirv.jots
+    {
+        const UnitIR ir = load_with_imports(root / "tools/jotc_spirv.jots");
+        const auto irv = verify_ir(ir);
+        check(irv.ok, "verify_ir(tools/jotc_spirv.jots)");
+        auto cu = compile_wave_unit(ir);
+        check(cu.has_value(), "compile_wave_unit(tools/jotc_spirv.jots)");
+        const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+        check(cert.verified && cert.diagnostics.empty(), "JOT-CERT/6(tools/jotc_spirv.jots)");
+        const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+        check(hv.verified, "JOT-HYBRID/8(tools/jotc_spirv.jots)");
+        ++passed;
+    }
+
+    // 2. Zero-C++ Stage 1 bootstrap: jotc2 builds tools/jotbuild.jots + tools/jotc_spirv.jots,
+    //    jotbuild builds unified pure-.jots `jot` driver
+#ifdef _WIN32
+    const std::string ext = ".exe";
+    const std::string native_fmt = "pe-exe";
+#else
+    const std::string ext;
+    const std::string native_fmt = "elf-exe";
+#endif
+    auto write_bytes = [](const fs::path& p, const std::vector<uint8_t>& b) {
+        std::ofstream o(p, std::ios::binary);
+        check(o.is_open(), "write_bytes: " + p.string());
+        o.write(reinterpret_cast<const char*>(b.data()), std::streamsize(b.size()));
+    };
+    auto make_exec = [](const fs::path& p) {
+#ifndef _WIN32
+        ::chmod(p.c_str(), 0755);
+#else
+        (void)p;
+#endif
+    };
+    auto quote_run = [](const std::string& exe, const std::vector<std::string>& args) {
+        std::string cmd;
+#ifdef _WIN32
+        cmd = "\"\"" + exe + "\"";
+        for (const auto& a : args) cmd += " \"" + a + "\"";
+        cmd += "\"";
+#else
+        cmd = "\"" + exe + "\"";
+        for (const auto& a : args) cmd += " \"" + a + "\"";
+#endif
+        return run_cmd_capture(cmd);
+    };
+
+    const fs::path jotc1 = tmp / ("jotc1" + ext);
+    const fs::path jotc2 = tmp / ("jotc2" + ext);
+    const fs::path tools_dir = tmp / "tools";
+    fs::create_directories(tools_dir, ec);
+    const fs::path jotbuild_bin = tools_dir / ("jotbuild" + ext);
+    const fs::path jotc_spirv_bin = tools_dir / ("jotc_spirv" + ext);
+    const fs::path jot_bin = tools_dir / ("jot" + ext);
+    {
+        const UnitIR s1_ir = load_with_imports(root / "stage1/jotc.jots");
+        const auto s1_irv = verify_ir(s1_ir);
+        check(s1_irv.ok, "verify_ir(stage1/jotc.jots)");
+        auto s1_comp = compile_unit(s1_ir);
+        check(s1_comp.has_value(), "compile_unit(stage1/jotc.jots)");
+        const auto s1_cert = certify_unit(s1_ir, s1_comp->code);
+        check(s1_cert.verified, "JOT-CERT/6(stage1/jotc.jots)");
+        auto ei = make_emit(s1_ir, s1_irv.contract, s1_cert, s1_comp->code);
+#ifdef _WIN32
+        auto img = aot::emit_binary(ei, aot::Format::PeExe);
+#else
+        auto img = aot::emit_binary(ei, aot::Format::ElfExe);
+#endif
+        check(img.has_value(), "emit jotc1 failed");
+        write_bytes(jotc1, img->bytes);
+        make_exec(jotc1);
+
+        auto [r1, o1] = quote_run(jotc1.string(), {(root / "stage1/jotc.jots").string(), jotc2.string(), native_fmt});
+        check(r1 == 0 && o1.contains("BUILT "), "jotc1 -> jotc2 failed: " + o1);
+        make_exec(jotc2);
+
+        for (const auto& [src_rel, dst] : std::array<std::pair<const char*, fs::path>, 2>{{
+                 {"tools/jotbuild.jots", jotbuild_bin},
+                 {"tools/jotc_spirv.jots", jotc_spirv_bin},
+             }}) {
+            auto [rb, ob] = quote_run(jotc2.string(), {(root / src_rel).string(), dst.string(), native_fmt});
+            check(rb == 0 && ob.contains("BUILT "), std::string("jotc2 failed to build ") + src_rel + ": " + ob);
+            make_exec(dst);
+        }
+        auto [rj, oj] = quote_run(jotbuild_bin.string(),
+                                  {(root / "tools/jot.jots").string(), "-o", jot_bin.string(), "--format", native_fmt, "--diag"});
+        check(rj == 0 && oj.contains("BUILT "), "jotbuild failed to build tools/jot.jots: " + oj);
+        make_exec(jot_bin);
+        ++passed;
+    }
+
+    auto read_spv_words = [](const fs::path& p) {
+        std::ifstream f(p, std::ios::binary);
+        check(f.is_open(), "read_spv_words open: " + p.string());
+        std::vector<uint8_t> raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        check(raw.size() >= 20 && (raw.size() % 4) == 0, "spv byte size invalid");
+        std::vector<uint32_t> words(raw.size() / 4);
+        for (size_t i = 0; i < words.size(); ++i) {
+            words[i] = uint32_t(raw[4 * i + 0]) | (uint32_t(raw[4 * i + 1]) << 8) |
+                       (uint32_t(raw[4 * i + 2]) << 16) | (uint32_t(raw[4 * i + 3]) << 24);
+        }
+        return words;
+    };
+
+    // 3. Unified pure-.jots `jot verify/build --arch spirv` on gpu_shared_reduce_f32 -> independent C++ TCB + Live Lockstep Emulation
+    const fs::path red_spv = tmp / "gpu_shared_reduce_f32.spv";
+    {
+        auto [rv, ov] = quote_run(jot_bin.string(),
+                                  {"verify", (root / "kernels/gpu_shared_reduce_f32.jots").string(), "--arch", "spirv", "--json",
+                                   "--tools-dir", tools_dir.string()});
+        check(rv == 0 && ov.contains("\"schema\":\"JOT-SPIRV-CERT/1\"") && ov.contains("\"toolchain\":\"pure-jots\"") &&
+                  ov.contains("\"verdict\":\"VERIFIED\"") && ov.contains("\"barriers\":1") && ov.contains("\"shared_bytes\":128"),
+              "pure jot verify --arch spirv (gpu_shared_reduce_f32) failed: " + ov);
+
+        auto [rb, ob] = quote_run(jot_bin.string(),
+                                  {"build", (root / "kernels/gpu_shared_reduce_f32.jots").string(), "--arch", "spirv", "-o",
+                                   red_spv.string(), "--tools-dir", tools_dir.string()});
+        check(rb == 0 && ob.contains("JOT-SPIRV-CERT/1 VERIFIED"), "pure jot build --arch spirv (reduce) failed: " + ob);
+
+        const auto words = read_spv_words(red_spv);
+        spirv::SpirvPolicy spol{};
+        spol.unit = "gpu_shared_reduce_f32";
+        const auto scert = spirv::verify_spirv_kernel(words, spol);
+        check(scert.verified && scert.barrier_count == 1 && scert.shared_bytes == 128 && scert.binding_count == 2 &&
+                  scert.local_size[0] == 32,
+              "Stage 0 JOT-SPIRV-CERT/1 rejected pure-.jots gpu_shared_reduce_f32.spv");
+
+        // Live lockstep workgroup execution (4 workgroups x 32 threads = 128 floats, N = 115)
+        constexpr uint32_t kN = 115;
+        std::vector<uint32_t> in_u32(128, 0), out_u32(4, 0);
+        std::array<float, 4> expected{};
+        for (uint32_t i = 0; i < kN; ++i) {
+            const float v = float((i % 13) + 1) * 0.25f;
+            in_u32[i] = std::bit_cast<uint32_t>(v);
+            expected[i / 32] += v;
+        }
+        std::vector<std::vector<uint32_t>> bufs{in_u32, out_u32};
+        const std::array<uint32_t, 1> push{kN};
+        const auto emu = spirv::emulate_spirv_compute(words, {4, 1, 1}, bufs, push);
+        check(emu.ok && emu.invocations == 128 && emu.barriers_synced == 4,
+              "SPIR-V lockstep emulation failed (gpu_shared_reduce_f32): " + emu.error);
+        for (size_t g = 0; g < 4; ++g) {
+            const float got = std::bit_cast<float>(bufs[1][g]);
+            check(got == expected[g], std::format("reduce group {} mismatch: got {} expected {}", g, got, expected[g]));
+        }
+        ++passed;
+    }
+
+    // 4. Unified pure-.jots `jot build --arch spirv` on axpy_f32 -> Stage 0 TCB + Live Lockstep Emulation
+    const fs::path axpy_spv = tmp / "axpy_f32.spv";
+    {
+        auto [rb, ob] = quote_run(jot_bin.string(),
+                                  {"build", (root / "examples/axpy_f32.jots").string(), "--arch", "spirv", "-o",
+                                   axpy_spv.string(), "--json", "--tools-dir", tools_dir.string()});
+        check(rb == 0 && ob.contains("\"verdict\":\"VERIFIED\"") && ob.contains("\"toolchain\":\"pure-jots\""),
+              "pure jot build --arch spirv (axpy_f32) failed: " + ob);
+
+        const auto words = read_spv_words(axpy_spv);
+        spirv::SpirvPolicy spol{};
+        spol.unit = "axpy_f32";
+        const auto scert = spirv::verify_spirv_kernel(words, spol);
+        check(scert.verified && scert.binding_count == 3 && scert.push_constant_count == 2 && scert.local_size[0] == 32,
+              "Stage 0 JOT-SPIRV-CERT/1 rejected pure-.jots axpy_f32.spv");
+
+        constexpr uint32_t kN = 100;
+        const float alpha = 2.5f;
+        std::vector<uint32_t> x_u32(128, 0), y_u32(128, 0), o_u32(128, 0);
+        for (uint32_t i = 0; i < 128; ++i) {
+            x_u32[i] = std::bit_cast<uint32_t>(float(i) * 0.5f - 10.0f);
+            y_u32[i] = std::bit_cast<uint32_t>(float(i % 7) * 1.25f);
+            o_u32[i] = std::bit_cast<uint32_t>(-999.0f);
+        }
+        std::vector<std::vector<uint32_t>> bufs{x_u32, y_u32, o_u32};
+        const std::array<uint32_t, 2> push{kN, std::bit_cast<uint32_t>(alpha)};
+        const auto emu = spirv::emulate_spirv_compute(words, {4, 1, 1}, bufs, push);
+        check(emu.ok && emu.invocations == 128, "SPIR-V lockstep emulation failed (axpy_f32): " + emu.error);
+        for (uint32_t i = 0; i < 128; ++i) {
+            const float got = std::bit_cast<float>(bufs[2][i]);
+            const float exp = (i < kN) ? (alpha * std::bit_cast<float>(x_u32[i]) + std::bit_cast<float>(y_u32[i])) : -999.0f;
+            check(got == exp, std::format("axpy[{}] mismatch: got {} expected {}", i, got, exp));
+        }
+        ++passed;
+    }
+
+    // 5. 5/5 Adversarial Sabotage Rejection directly on pure-.jots jotc_spirv --verify-spv
+    {
+        const auto good_words = read_spv_words(red_spv);
+        auto write_words = [&](const fs::path& p, const std::vector<uint32_t>& ws) {
+            std::vector<uint8_t> raw(ws.size() * 4);
+            for (size_t i = 0; i < ws.size(); ++i) {
+                raw[4 * i + 0] = uint8_t(ws[i] & 0xFFu);
+                raw[4 * i + 1] = uint8_t((ws[i] >> 8) & 0xFFu);
+                raw[4 * i + 2] = uint8_t((ws[i] >> 16) & 0xFFu);
+                raw[4 * i + 3] = uint8_t((ws[i] >> 24) & 0xFFu);
+            }
+            write_bytes(p, raw);
+        };
+        auto expect_reject = [&](const char* label, std::vector<uint32_t> bad_words) {
+            const fs::path p = tmp / (std::string("bad_") + label + ".spv");
+            write_words(p, bad_words);
+            auto [rc, out] = quote_run(jotc_spirv_bin.string(), {p.string(), "--verify-spv"});
+            check(rc != 0 && out.contains("REJECTED"), std::string("pure jotc_spirv failed to reject sabotage ") + label + ": " + out);
+        };
+        // (a) Bad magic
+        { auto w = good_words; w[0] = 0xDEADBEEFu; expect_reject("magic", std::move(w)); }
+        // (b) Non-whitelisted opcode (replace OpControlBarrier 224 -> OpAtomicIAdd 234)
+        {
+            auto w = good_words;
+            for (size_t pc = 5; pc < w.size();) {
+                const uint16_t wc = uint16_t(w[pc] >> 16), op = uint16_t(w[pc] & 0xFFFFu);
+                if (op == 224) { w[pc] = (uint32_t(wc) << 16) | 234u; break; }
+                pc += wc;
+            }
+            expect_reject("illegal_op", std::move(w));
+        }
+        // (c) Duplicate SSA result ID (set OpTypeBool result ID %3 -> %2)
+        {
+            auto w = good_words;
+            for (size_t pc = 5; pc < w.size();) {
+                const uint16_t wc = uint16_t(w[pc] >> 16), op = uint16_t(w[pc] & 0xFFFFu);
+                if (op == 20) { w[pc + 1] = 2u; break; }
+                pc += wc;
+            }
+            expect_reject("dup_id", std::move(w));
+        }
+        // (d) Oversized LocalSize (2048 x 1 x 1 > 1024)
+        {
+            auto w = good_words;
+            for (size_t pc = 5; pc < w.size();) {
+                const uint16_t wc = uint16_t(w[pc] >> 16), op = uint16_t(w[pc] & 0xFFFFu);
+                if (op == 16 && wc >= 6) { w[pc + 3] = 2048u; break; }
+                pc += wc;
+            }
+            expect_reject("local_size", std::move(w));
+        }
+        // (e) Oversized Workgroup shared memory (16384 floats = 65536 B > 49152 B)
+        {
+            auto w = good_words;
+            for (size_t pc = 5; pc < w.size();) {
+                const uint16_t wc = uint16_t(w[pc] >> 16), op = uint16_t(w[pc] & 0xFFFFu);
+                if (op == 43 && wc >= 4 && w[pc + 2] == 29u) { w[pc + 3] = 16384u; break; }
+                pc += wc;
+            }
+            expect_reject("shared_overflow", std::move(w));
+        }
+        ++passed;
+    }
+
+    std::printf("[7.18/v0.3.2] %d passed, 0 failed (Pure-.jots jotc_spirv + Unified `jot --arch spirv` + Live SPIR-V 1.3 Emulation + 5/5 Sabotage Rejection PASS)\n",
+                passed);
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -5338,6 +5610,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(89, "v0.3.1 Fixed-Buffer Zero-Copy Async I/O (IORING_REGISTER_BUFFERS / IOCP) + 4T Parallel Stress", [] {
         test_phase_7_17_v031();
+    });
+    suite(90, "v0.3.2 Pure-.jots Vulkan SPIR-V 1.3 Compiler (jotc_spirv), JOT-SPIRV-CERT/1 TCB & Unified `jot --arch spirv`", [] {
+        test_phase_7_18_v032();
     });
 }
 

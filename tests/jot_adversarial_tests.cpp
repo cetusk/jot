@@ -21742,7 +21742,7 @@ void bootstrap(const Run& q) {
     }
 }
 
-constexpr const char* compilers[]{"jotfmt","jotview","jotverify","jotbuild","jothybrid","jotc_ptx","jotc_arm64","jotc_wasm","jotlink","jotopt","jotc_rv64"};
+constexpr const char* compilers[]{"jotfmt","jotview","jotverify","jotbuild","jothybrid","jotc_ptx","jotc_arm64","jotc_wasm","jotlink","jotopt","jotc_rv64","jotc_spirv"};
 constexpr const char* clients[]{"jotrun","jotmorph","jot","jotos","jotbridge","jottest"};
 
 void stage0(const Run& q) {
@@ -21892,9 +21892,9 @@ void script(const Run& q,phase410c::Child& child) {
            (log.contains("jotc2: VERIFIED") || log.contains("jotc2.exe: VERIFIED") ||
             log.contains("REJECTED tier1.unsupported (no other finding")),"pure bootstrap milestones");
     q.test(fs::is_empty(tmp),"bootstrap removed its working directory");
-    static_assert(1+std::size(compilers)+std::size(clients)==18);
-    q.test(fs::is_directory(out) && std::distance(fs::directory_iterator(out),fs::directory_iterator{})==18,
-           "exactly eighteen exported files");
+    static_assert(1+std::size(compilers)+std::size(clients)==19);
+    q.test(fs::is_directory(out) && std::distance(fs::directory_iterator(out),fs::directory_iterator{})==19,
+           "exactly nineteen exported files");
     const auto compare=[&](const std::string& name) {
         const auto file=out/native(name);
         const auto own=q.tool(name=="jotc" ? "jotc2" : name);
