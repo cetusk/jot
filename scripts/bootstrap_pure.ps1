@@ -125,7 +125,7 @@ try {
     foreach ($f in $Genesis, $Jotc1) { if (Test-Path -LiteralPath $f) { throw "[pure] $f still exists" } }
     Write-Host '[pure] jot_genesis.exe and jotc1.exe deleted: everything from here on is .jots'
 
-    foreach ($t in 'jotfmt', 'jotview', 'jotverify', 'jotbuild', 'jothybrid', 'jotc_ptx', 'jotc_arm64', 'jotc_wasm', 'jotlink', 'jotopt', 'jotc_rv64', 'jotc_spirv') {
+    foreach ($t in 'jotfmt', 'jotview', 'jotverify', 'jotbuild', 'jothybrid', 'jotc_ptx', 'jotc_arm64', 'jotc_wasm', 'jotlink', 'jotopt', 'jotc_rv64', 'jotc_spirv', 'jotmigrate') {
         [void](Invoke-Step $Jotc2 @("tools/$t.jots", (Join-Path $Pure "$t.exe"), 'pe-exe') 'BUILT ')
     }
     # A unit with proc takes no --net-loopback-only (aot.exe_policy): jottest itself connects to 127.0.0.1 only.
@@ -175,9 +175,9 @@ try {
             $name = if ($f.Name -eq 'jotc2.exe') { 'jotc.exe' } else { $f.Name }
             Copy-Item -Force $f.FullName (Join-Path $OutDir $name)
         }
-        Write-Host "[pure] jotc and eighteen tools -> $OutDir"
+        Write-Host "[pure] jotc and nineteen tools -> $OutDir"
     }
-    Write-Host "[pure] OK: fixed point reached from jot_genesis, nineteen pure-.jots programs, $verdict"
+    Write-Host "[pure] OK: fixed point reached from jot_genesis, twenty pure-.jots programs, $verdict"
 } finally {
     if (Test-Path $Tmp) { Remove-Item -Recurse -Force $Tmp }
 }

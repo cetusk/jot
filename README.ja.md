@@ -90,9 +90,9 @@
 | 項目 | 到達状況 | 備考・条件 |
 | :--- | :--- | :--- |
 | **3 段自己ホスト不動点** | `SHA-256(jotc2) == SHA-256(jotc3)` | Windows (`pe-exe`)・Linux (`elf-exe` 静的 PIE) クロス OS バイト一致 |
-| **純粋 `.jots` ツールチェーン** | **15 プログラム**（`stage1/jotc` + `tools/` 14 本） | 外部 libc / リンカなし、`scripts/bootstrap_pure` で C++ 破棄後に全構築 |
-| **標準ライブラリ (`lib/`)** | **19 モジュール**（`@import` 純粋 `.jots`） | 数学 (`1 ULP`)・暗号 (SHA-256/ChaCha20-Poly1305)・**TLS 1.3 (X25519 + RFC 8446 AEAD)**・DEFLATE・PNG・JSON・HTTP・ECS・2D/Audio/UI |
-| **自動検証スイート** | **89 / 89 スイート**・**0 警告** | Win MSVC (`/W4 /WX`)・Linux GCC 13 (`-Wall -Wextra -Werror`)、`--review` 3,607 / 3,604 検査 |
+| **純粋 `.jots` ツールチェーン** | **20 プログラム**（`stage1/jotc` + `tools/` 19 本） | 外部 libc / リンカなし、全 6 バックエンド（`x86-64`/`ARM64`/`RV64+RVV`/`PTX`/`SPIR-V 1.3`/`Wasm`）＋`jotlink`/`jotopt`/`jotmigrate` を C++ 破棄後に全構築 |
+| **標準ライブラリ (`lib/`)** | **23 モジュール**（`@import` 純粋 `.jots`） | 数学 (`1 ULP`)・暗号 (SHA-256/ChaCha20-Poly1305)・**TLS 1.3 + X.509 v3 PKI**・**UTF-8 (`RFC 3629`)**・**Bounded-Tick**・**ゼロ JS Text2D**・DEFLATE・PNG・JSON・HTTP・ECS・2D/Audio/UI |
+| **自動検証スイート** | **94 / 94 スイート**・**0 警告** | Win MSVC (`/W4 /WX`)・Linux GCC 13/14 (`-Wall -Wextra -Werror`)、`--review` 3,607 / 3,604 検査 |
 
 - **サンドボックス実行・説明性・記録再生**：`jot run --sandbox <dir>`、`jot run --record / --replay`（`JOT-TRACE/1`）、`jot view --explain [--json]`、`.jotmap`（PC → `file:line` 帰属）を備えています。
 - **検証済み動的再構成（`jot morph`）**：固定 `L0 @axiom` のもとでワークロード特性に応じて特化 AVX2 カーネルをバックグラウンド再合成 → 独立検証 → `RW→RX` 封印 → 原子ホットスワップを行います（不正候補 5/5 をライブ拒否）。
@@ -138,10 +138,10 @@ bash scripts/build_os_web.sh --tools-dir bin/pure --out-dir bin/web
 # 1. Stage 0 リファレンスビルド（/W4 /WX・警告 0）
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 
-# 2. 敵対的テストスイート（89 スイート、--suite <N> で個別実行可）
+# 2. 敵対的テストスイート（94 スイート、--suite <N> で個別実行可）
 .\bin\jot_tests.exe
 
-# 3. 最小 C++ ジェネシス種からの完全脱 C++ ブートストラップ（15 純粋 .jots ツール + 11 自走テスト）
+# 3. 最小 C++ ジェネシス種からの完全脱 C++ ブートストラップ（20 純粋 .jots プログラム + 11 自走テスト）
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap_pure.ps1 -OutDir bin\pure
 
 # 4. 検証・監査ビュー・サンドボックス実行・ゼロリンカ AOT ビルドの例
@@ -170,13 +170,13 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 | :--- | :--- |
 | `src/` | 最小 C++ ジェネシス種（`jot_genesis_main.cpp`）および Stage 0 C++23 リファレンス処理系・TCB・ランタイム |
 | `stage1/` | 純粋 `.jots` 自己ホスト最適化コンパイラ `jotc`（9 モジュール）および独立検証器 `JOT-S1-CERT/1` |
-| `tools/` | 純粋 `.jots` ツール群 14 本（`jotfmt`, `jotview`, `jotbuild`, `jotverify`, `jothybrid`, `jotc_arm64`, `jotc_ptx`, `jotc_wasm`, `jotrun`, `jotmorph`, `jotos`, `jotbridge`, `jottest`, `jot`） |
-| `lib/` | 純粋 `.jots` `@import` 標準ライブラリ 19 モジュール（`tls13.jots` 含む） |
-| `kernels/` | 検証済み HPC・AI・ハードリアルタイム・GPU PTX・動的再構成・マイクロカーネル用カーネル群（32 本、`os_ring3_virtio.jots` 含む） |
+| `tools/` | 純粋 `.jots` ツール群 19 本（`jotfmt`, `jotview`, `jotbuild`, `jotverify`, `jothybrid`, `jotc_arm64`, `jotc_rv64`, `jotc_ptx`, `jotc_spirv`, `jotc_wasm`, `jotlink`, `jotopt`, `jotmigrate`, `jotrun`, `jotmorph`, `jotos`, `jotbridge`, `jottest`, `jot`） |
+| `lib/` | 純粋 `.jots` `@import` 標準ライブラリ 23 モジュール（`tls13`, `x509`, `utf8`, `tick`, `text2d` 含む） |
+| `kernels/` | 検証済み HPC・AI・ハードリアルタイム・GPU PTX/SPIR-V・動的再構成・マイクロカーネル用カーネル群（32 本、`os_ring3_virtio.jots` 含む） |
 | `os/` & `web/` | ブラウザ版 `jot OS` の純粋 `.jots` カーネル・自律最適化器・Web Shield およびモジュラーゼロ CDN フロントエンド |
-| `examples/` | ゼロ libc 実行アプリ・TLS 1.3 HTTPS クライアント・ブラウザ OS アプリ・マイクロカーネル例（52 本） |
+| `examples/` | ゼロ libc 実行アプリ（`io_uring`/IOCP 固定バッファ非同期 I/O 含む）・TLS 1.3 PKI HTTPS クライアント・分割 Bounded-Tick アプリ・ベアメタル QEMU マイクロカーネル（`jot_os_kernel`〜`v8`） |
 | `stdlib/` | C++ ホスト連携向け検証済みコンテナ・アルゴリズム（`Vec`, `RingBuf`, `HashMap`, Sort, UTF-8） |
-| `tests/` | モジュラー敵対的検証スイート（`tests/jot_adversarial_tests.cpp` + `tests/jot_tests_phase5.cpp`, 89 スイート + `--review` 全検査） |
+| `tests/` | モジュラー敵対的検証スイート（`tests/jot_adversarial_tests.cpp` + `tests/jot_tests_phase5.cpp`, 94 スイート + `--review` 全検査） |
 | `scripts/` | Windows / Linux ビルド、3 段ブートストラップ、脱 C++ ブートストラップ、Wasm OS ビルド、衛生検査 |
 | `docs/` | 設計書・ベンチマーク総括レポート・フェーズ別仕様・図版アセット |
 

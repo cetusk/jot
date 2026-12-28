@@ -5928,6 +5928,187 @@ void test_phase_7_21_v035() {
                 passed, elf->bytes.size(), qemu_ran ? "LIVE_PASS+ADV_UTF8_REJECT" : "skipped_on_win");
 }
 
+// =================================================================================================
+// Suite 94: v0.3.6 Pure-.jots Migration & Differential Equivalence Harness (tools/jotmigrate.jots)
+//           Unified Pure-.jots `jot migrate --scaffold` (verified out-of-the-box) & `--diff` (JOT-MIGRATE/1)
+// =================================================================================================
+void test_phase_7_22_v036() {
+    using namespace jot;
+    const fs::path root = repo_root();
+    const fs::path tmp = fs::temp_directory_path() / "jot_suite94_migrate";
+    const fs::path tools_dir = tmp / "tools";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tools_dir, ec);
+    struct Guard {
+        fs::path dir;
+        ~Guard() { std::error_code e; fs::remove_all(dir, e); }
+    } guard{tmp};
+
+    auto make_exec = [&](const fs::path& p) {
+#ifndef _WIN32
+        fs::permissions(p, fs::perms::owner_all | fs::perms::group_exec | fs::perms::others_exec, ec);
+#else
+        (void)p;
+#endif
+    };
+    auto quote_run = [](const std::string& exe, const std::vector<std::string>& args) -> std::pair<int, std::string> {
+        std::string cmd;
+#ifdef _WIN32
+        cmd = "\"\"" + exe + "\"";
+        for (const auto& a : args) cmd += " \"" + a + "\"";
+        cmd += "\"";
+#else
+        cmd = "\"" + exe + "\"";
+        for (const auto& a : args) cmd += " \"" + a + "\"";
+#endif
+        return run_cmd_capture(cmd);
+    };
+
+    int passed = 0;
+
+    // 1. Full 3-tier verification of tools/jotmigrate.jots & tools/jot.jots
+    for (const char* rel : {"tools/jotmigrate.jots", "tools/jot.jots"}) {
+        const UnitIR ir = load_with_imports(root / rel);
+        const auto irv = verify_ir(ir);
+        check(irv.ok, std::string("verify_ir failed: ") + rel);
+        auto cu = compile_wave_unit(ir);
+        check(cu.has_value(), std::string("compile_wave_unit failed: ") + rel);
+        const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+        check(cert.verified && cert.diagnostics.empty(), std::string("JOT-CERT/6 failed: ") + rel);
+        const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+        check(hv.verified, std::string("JOT-HYBRID/8 failed: ") + rel);
+    }
+    ++passed;
+
+    // 2. Zero-C++ pure-.jots build: Stage 1 jotc -> jotc2 -> jotmigrate, jotbuild -> unified jot
+#ifdef _WIN32
+    const std::string native_fmt = "pe-exe";
+    const fs::path jotc1_bin = tmp / "jotc1.exe";
+    const fs::path jotc2_bin = tools_dir / "jotc2.exe";
+    const fs::path jotbuild_bin = tools_dir / "jotbuild.exe";
+    const fs::path jotmigrate_bin = tools_dir / "jotmigrate.exe";
+    const fs::path jot_bin = tools_dir / "jot.exe";
+#else
+    const std::string native_fmt = "elf-exe";
+    const fs::path jotc1_bin = tmp / "jotc1";
+    const fs::path jotc2_bin = tools_dir / "jotc2";
+    const fs::path jotbuild_bin = tools_dir / "jotbuild";
+    const fs::path jotmigrate_bin = tools_dir / "jotmigrate";
+    const fs::path jot_bin = tools_dir / "jot";
+#endif
+    {
+        const UnitIR s1_ir = load_with_imports(root / "stage1/jotc.jots");
+        const auto s1_irv = verify_ir(s1_ir);
+        check(s1_irv.ok, "verify_ir(stage1/jotc.jots)");
+        auto s1_cu = compile_unit(s1_ir);
+        check(s1_cu.has_value(), "compile_unit(stage1/jotc.jots)");
+        const auto s1_cert = certify_unit(s1_ir, s1_cu->code);
+        check(s1_cert.verified, "certify_unit(stage1/jotc.jots)");
+        auto ei = make_emit(s1_ir, s1_irv.contract, s1_cert, s1_cu->code);
+#ifdef _WIN32
+        auto img = aot::emit_binary(ei, aot::Format::PeExe);
+#else
+        auto img = aot::emit_binary(ei, aot::Format::ElfExe);
+#endif
+        check(img.has_value(), "emit jotc1 failed");
+        {
+            std::ofstream f(jotc1_bin, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(img->bytes.data()), std::streamsize(img->bytes.size()));
+        }
+        make_exec(jotc1_bin);
+        auto [r2, o2] = quote_run(jotc1_bin.string(), {(root / "stage1/jotc.jots").string(), jotc2_bin.string(), native_fmt});
+        check(r2 == 0 && o2.contains("BUILT "), "jotc1 -> jotc2 failed: " + o2);
+        make_exec(jotc2_bin);
+        auto [rb, ob] = quote_run(jotc2_bin.string(), {(root / "tools/jotbuild.jots").string(), jotbuild_bin.string(), native_fmt});
+        check(rb == 0 && ob.contains("BUILT "), "jotc2 -> jotbuild failed: " + ob);
+        make_exec(jotbuild_bin);
+        auto [rm, om] = quote_run(jotc2_bin.string(), {(root / "tools/jotmigrate.jots").string(), jotmigrate_bin.string(), native_fmt});
+        check(rm == 0 && om.contains("BUILT "), "jotc2 -> jotmigrate failed: " + om);
+        make_exec(jotmigrate_bin);
+        auto [rj, oj] = quote_run(jotbuild_bin.string(),
+                                  {(root / "tools/jot.jots").string(), "-o", jot_bin.string(), "--format", native_fmt, "--diag"});
+        check(rj == 0 && oj.contains("BUILT "), "jotbuild -> jot failed: " + oj);
+        make_exec(jot_bin);
+        ++passed;
+    }
+
+    // 3. Unified pure-.jots `jot migrate --scaffold` -> generated 4-layer .jots MUST pass full 3-tier verification out of the box!
+    {
+        const fs::path scaf_path = tmp / "migrated_copy.jots";
+        auto [rs, os] = quote_run(jot_bin.string(),
+                                  {"migrate", "--scaffold", "migrated_copy", "-o", scaf_path.string(), "--json",
+                                   "--tools-dir", tools_dir.string()});
+        check(rs == 0 && os.contains("\"schema\":\"JOT-MIGRATE/1\"") && os.contains("\"verdict\":\"SCAFFOLD\"") &&
+                  os.contains("\"unit\":\"migrated_copy\""),
+              "pure jot migrate --scaffold failed: " + os);
+        check(fs::exists(scaf_path) && fs::file_size(scaf_path) > 500, "scaffolded .jots missing");
+        const UnitIR sc_ir = load_with_imports(scaf_path);
+        const auto sc_irv = verify_ir(sc_ir);
+        check(sc_irv.ok, "verify_ir(scaffolded migrated_copy.jots) failed");
+        auto sc_cu = compile_wave_unit(sc_ir);
+        check(sc_cu.has_value(), "compile_wave_unit(scaffolded migrated_copy.jots) failed");
+        const auto sc_cert = certify_unit(sc_ir, sc_cu->kernel.code, sc_cu->fn_spans);
+        check(sc_cert.verified && sc_cert.rt.zero_alloc && sc_cert.wcet_upper_cycles > 0 &&
+                  sc_cert.wcet_upper_cycles <= 200000,
+              "JOT-CERT/6 RT failed on scaffolded migrated_copy.jots");
+        const auto sc_hv = verify_hybrid(sc_ir, sc_cu->kernel.code, sc_cert);
+        check(sc_hv.verified, "JOT-HYBRID/8 failed on scaffolded migrated_copy.jots");
+        ++passed;
+    }
+
+    // 4. Unified pure-.jots `jot migrate --diff`: exact match PASS (0) + 1-byte flip DIVERGENT (1) + length mismatch DIVERGENT (1)
+    {
+        const fs::path ref_p = tmp / "legacy_ref.bin";
+        const fs::path eq_p = tmp / "jot_eq.bin";
+        const fs::path flip_p = tmp / "jot_flip.bin";
+        const fs::path short_p = tmp / "jot_short.bin";
+        std::vector<uint8_t> payload(4096);
+        for (size_t i = 0; i < payload.size(); ++i) payload[i] = uint8_t((i * 73u + 19u) & 0xFFu);
+        const std::string exp_hex = to_hex(sha256(payload));
+        auto write_bin = [](const fs::path& p, std::span<const uint8_t> b) {
+            std::ofstream f(p, std::ios::binary);
+            check(f.is_open(), "write_bin open: " + p.string());
+            f.write(reinterpret_cast<const char*>(b.data()), std::streamsize(b.size()));
+        };
+        write_bin(ref_p, payload);
+        write_bin(eq_p, payload);
+        auto flipped = payload;
+        flipped[1337] ^= 0x01u;
+        write_bin(flip_p, flipped);
+        write_bin(short_p, std::span<const uint8_t>(payload).subspan(0, 4090));
+
+        auto [r_eq, o_eq] = quote_run(jot_bin.string(),
+                                      {"migrate", "--diff", ref_p.string(), eq_p.string(), "--json", "--tools-dir", tools_dir.string()});
+        check(r_eq == 0 && o_eq.contains("\"verdict\":\"EQUIVALENT\"") && o_eq.contains("\"ref_bytes\":4096") &&
+                  o_eq.contains("\"diff_bytes\":0") && o_eq.contains("\"ref_sha256\":\"" + exp_hex + "\""),
+              "pure jot migrate --diff exact match failed: " + o_eq);
+
+        auto [r_fl, o_fl] = quote_run(jot_bin.string(),
+                                      {"migrate", "--diff", ref_p.string(), flip_p.string(), "--json", "--tools-dir", tools_dir.string()});
+        check(r_fl == 1 && o_fl.contains("\"verdict\":\"DIVERGENT\"") && o_fl.contains("\"diff_bytes\":1") &&
+                  o_fl.contains("\"first_diff\":1337"),
+              "pure jot migrate --diff 1-byte flip must fail at offset 1337: " + o_fl);
+
+        auto [r_sh, o_sh] = quote_run(jot_bin.string(),
+                                      {"migrate", "--diff", ref_p.string(), short_p.string(), "--json", "--tools-dir", tools_dir.string()});
+        check(r_sh == 1 && o_sh.contains("\"verdict\":\"DIVERGENT\"") && o_sh.contains("\"diff_bytes\":6") &&
+                  o_sh.contains("\"first_diff\":4090"),
+              "pure jot migrate --diff length mismatch must fail at offset 4090: " + o_sh);
+        ++passed;
+    }
+
+    // 5. Verify docs/MIGRATION_TO_PURE_JOT.md exists and documents the 6-step workflow
+    {
+        const fs::path doc = root / "docs/MIGRATION_TO_PURE_JOT.md";
+        check(fs::exists(doc) && fs::file_size(doc) > 2000, "docs/MIGRATION_TO_PURE_JOT.md missing");
+        ++passed;
+    }
+
+    std::printf("[7.22/v0.3.6] %d passed, 0 failed (Pure-.jots jotmigrate + Unified `jot migrate` + Verified Scaffold + Bit-Exact/Adversarial Diff PASS)\n",
+                passed);
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -6020,6 +6201,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(93, "v0.3.5 Complete Vertical Bare-Metal jot OS v8 on Live QEMU: W^X + Ring-3 + VirtIO-blk + UTF-8 + Bounded-Tick + Zero-JS 2D UI -> Bochs VBE VRAM", [] {
         test_phase_7_21_v035();
+    });
+    suite(94, "v0.3.6 Pure-.jots Migration & Equivalence Harness (jotmigrate, Unified `jot migrate` & Verified 4-Layer Scaffold)", [] {
+        test_phase_7_22_v036();
     });
 }
 

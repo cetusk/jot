@@ -90,9 +90,9 @@ All `jot` numbers below come from pure-`.jots` outputs verified by independent M
 | Item | Status | Notes |
 | :--- | :--- | :--- |
 | **3-Stage Self-Hosting Fixed Point** | `SHA-256(jotc2) == SHA-256(jotc3)` | Bit-identical across Windows (`pe-exe`) and Linux (`elf-exe` static PIE) |
-| **Pure-`.jots` Toolchain** | **15 programs** (`stage1/jotc` + 14 `tools/`) | Zero libc / external linker; built after discarding C++ via `scripts/bootstrap_pure` |
-| **Standard Library (`lib/`)** | **19 modules** (`@import` pure `.jots`) | Math (`1 ULP`), Crypto (SHA-256/ChaCha20-Poly1305), **TLS 1.3 (X25519 + RFC 8446 AEAD)**, DEFLATE, PNG, JSON, HTTP, ECS, 2D/Audio/UI |
-| **Verification Suites** | **89 / 89 suites** · **0 warnings** | MSVC (`/W4 /WX`) & GCC 13 (`-Wall -Wextra -Werror`); `--review` 3,607 Win / 3,604 Linux checks |
+| **Pure-`.jots` Toolchain** | **20 programs** (`stage1/jotc` + 19 `tools/`) | Zero libc / external linker; all 6 backends (`x86-64`, `ARM64`, `RV64+RVV`, `PTX`, `SPIR-V 1.3`, `Wasm 1.0`) + `jotlink`/`jotopt`/`jotmigrate` built after discarding C++ |
+| **Standard Library (`lib/`)** | **23 modules** (`@import` pure `.jots`) | Math (`1 ULP`), Crypto (SHA-256/ChaCha20-Poly1305), **TLS 1.3 + X.509 v3 PKI**, **UTF-8 (`RFC 3629`)**, **Bounded-Tick**, **Zero-JS Text2D**, DEFLATE, PNG, JSON, HTTP, ECS, 2D/Audio/UI |
+| **Verification Suites** | **94 / 94 suites** · **0 warnings** | MSVC (`/W4 /WX`) & GCC 13/14 (`-Wall -Wextra -Werror`); `--review` 3,607 Win / 3,604 Linux checks |
 
 - **Sandboxing, Explainability, and Deterministic Replay**: `jot run --sandbox <dir>`, `jot run --record / --replay` (`JOT-TRACE/1`), `jot view --explain [--json]`, and `.jotmap` (PC → `file:line` fault attribution).
 - **Verified Live Binary Reconfiguration (`jot morph`)**: Re-synthesizes specialized AVX2 kernels in the background under a fixed `L0 @axiom`, runs full independent verification, seals `RW→RX`, and performs lock-free atomic hot-swaps (rejecting 5/5 injected sabotage cases live).
@@ -138,10 +138,10 @@ One-command launchers (`scripts/run_os_demo.ps1` / `scripts/run_os_demo.sh`) and
 # 1. Stage 0 reference build (/W4 /WX, 0 warnings)
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 
-# 2. Adversarial test suite (89 suites; use --suite <N> for a single suite)
+# 2. Adversarial test suite (94 suites; use --suite <N> for a single suite)
 .\bin\jot_tests.exe
 
-# 3. Zero-C++ bootstrap from minimal genesis seed (15 pure-.jots tools + 11 self-tests)
+# 3. Zero-C++ bootstrap from minimal genesis seed (20 pure-.jots programs + 11 self-tests)
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap_pure.ps1 -OutDir bin\pure
 
 # 4. Verify, explain, sandboxed record/replay, zero-linker AOT & live-morphing examples
@@ -170,13 +170,13 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 | :--- | :--- |
 | `src/` | Minimal C++ genesis seed (`jot_genesis_main.cpp`) and Stage 0 C++23 reference compiler, TCBs, and runtimes |
 | `stage1/` | Pure-`.jots` self-hosted optimizing compiler `jotc` (9 modules) and independent verifier `JOT-S1-CERT/1` |
-| `tools/` | 14 pure-`.jots` tools (`jotfmt`, `jotview`, `jotbuild`, `jotverify`, `jothybrid`, `jotc_arm64`, `jotc_ptx`, `jotc_wasm`, `jotrun`, `jotmorph`, `jotos`, `jotbridge`, `jottest`, `jot`) |
-| `lib/` | 19 pure-`.jots` `@import` standard library modules (incl. `tls13.jots`) |
-| `kernels/` | 32 verified HPC, AI, hard real-time, GPU PTX, live-morphing, and microkernel kernels (incl. `os_ring3_virtio.jots`) |
+| `tools/` | 19 pure-`.jots` tools (`jotfmt`, `jotview`, `jotbuild`, `jotverify`, `jothybrid`, `jotc_arm64`, `jotc_rv64`, `jotc_ptx`, `jotc_spirv`, `jotc_wasm`, `jotlink`, `jotopt`, `jotmigrate`, `jotrun`, `jotmorph`, `jotos`, `jotbridge`, `jottest`, `jot`) |
+| `lib/` | 23 pure-`.jots` `@import` standard library modules (incl. `tls13`, `x509`, `utf8`, `tick`, `text2d`) |
+| `kernels/` | 32 verified HPC, AI, hard real-time, GPU PTX/SPIR-V, live-morphing, and microkernel kernels (incl. `os_ring3_virtio.jots`) |
 | `os/` & `web/` | Pure-`.jots` browser `jot OS` kernels, self-optimizer, Web Shield, and modular zero-CDN desktop frontend |
-| `examples/` | 52 standalone zero-libc CLI apps, TLS 1.3 HTTPS client, browser OS apps, and microkernel units |
+| `examples/` | Standalone zero-libc CLI apps (incl. `io_uring`/IOCP fixed-buffer async I/O), TLS 1.3 PKI HTTPS client, modular Bounded-Tick apps, and bare-metal QEMU microkernels (`jot_os_kernel`..`v8`) |
 | `stdlib/` | Verified containers & algorithms for C++ hosts (`Vec`, `RingBuf`, `HashMap`, Sort, UTF-8) |
-| `tests/` | Modular adversarial verification suite (`tests/jot_adversarial_tests.cpp` + `tests/jot_tests_phase5.cpp`, 89 suites + `--review`) |
+| `tests/` | Modular adversarial verification suite (`tests/jot_adversarial_tests.cpp` + `tests/jot_tests_phase5.cpp`, 94 suites + `--review`) |
 | `scripts/` | Dual-OS builds, 3-stage bootstrap, pure zero-C++ bootstrap, Wasm OS build, and hygiene checks |
 | `docs/` | Architecture notes, benchmark report, phase specifications, and visual assets |
 

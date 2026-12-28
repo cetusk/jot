@@ -6,6 +6,23 @@
 
 ---
 
+## [v0.3.6] - 2026-12-29 — 純 `.jots` 移行・差分等価性検証ハーネス（`jotmigrate` / 統一 `jot migrate` CLI）
+
+`v0.3.6` では完全純 `jot` スタック構想（`v0.3.2`〜`v0.3.6`）の仕上げとして、既存ソフトウェアを 100% 純 `.jots` へ安全に置換するための自己ホスト型移行・差分等価性検証ツール（`tools/jotmigrate.jots`、純 `.jots` プログラム全 **20 本**体制）と統一 `jot migrate` CLI・移行ガイド（`docs/MIGRATION_TO_PURE_JOT.md`）を実装しました。
+
+### 主な変更点
+
+- **純 `.jots` 移行・ビット一致等価性検証器（`tools/jotmigrate.jots`, `JOT-MIGRATE/1`）**:
+  ゼロ C++ `jotc2` で直接 `pe-exe` / `elf-exe` へビルドされ、全 3 層 `JOT-HYBRID/8` 検証に合格：
+  - `jot migrate --scaffold <unit> -o <out.jots> [--json]`：`proof.zero_alloc()`・`proof.wcet_cycles` 付き 4 層 `.jots` 雛形を自動生成（生成直後にそのまま全 3 層 `jot verify` を通過）。
+  - `jot migrate --diff <legacy_ref.bin> <jot_cand.bin> [--json]`：既存参照出力と純 `.jots` 出力の厳密バイト一致・FIPS 180-4 SHA-256 照合（一致時 `EQUIVALENT` exit 0、不一致時 `DIVERGENT` exit 1 と正確な `diff_bytes` / `first_diff` オフセットを報告）。
+- **統一純 `.jots` CLI ＆ 脱 C++ ブートストラップ（全 20 プログラム）**:
+  `tools/run/proclib.jots`・`tools/jot.jots` へ `jot migrate` を統合し、`scripts/bootstrap_pure.{ps1,sh}` および Suite 58 を全 **20 本の純 `.jots` プログラム**（`stage1/jotc` + `tools/` 19 本）へ拡張。移行手順書 `docs/MIGRATION_TO_PURE_JOT.md` を追加。
+- **敵対的 Suite 94 ＆ Dual-OS 完全検証**:
+  **Suite 94**（全 94 スイート）を追加し、`jotmigrate`/`jot` 全 3 層検証・ゼロ C++ `jotc2` ビルド・`--scaffold` 生成ファイルの即時全 3 層検証・完全一致 `EQUIVALENT`・1 バイト反転 `DIVERGENT`（`first_diff=1337`）・長さ不一致 `DIVERGENT`（`first_diff=4090`）を実証。Windows MSVC `/W4 /WX`・Linux GCC 14.3.0 `-Wall -Wextra -Werror`（警告 0）および Linux `scripts/bootstrap_pure.sh`（20 純 `.jots` プログラム＋11 スイート脱 C++ `jot test`）で全合格。
+
+---
+
 ## [v0.3.5] - 2026-12-29 — 完全垂直ベアメタル `jot OS v8`：ゼロ JS 2D ウィンドウコンポジタ・UTF-8・Bounded-Tick 実機 QEMU 実証
 
 `v0.3.5` では、C/C++ ランタイム・JavaScript・ブラウザ・動的メモリ確保（`proof.zero_alloc()`）を一切介さず、ハードウェアから 2D グラフィカルウィンドウ描画までを **単一 45.6 KB・ゼロリンカ ELF64 カーネル（`examples/jot_os_kernel_v8.jots`）** に垂直統合し、実機 QEMU 10.1.2 上で実証しました。

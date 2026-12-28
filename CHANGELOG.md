@@ -6,6 +6,23 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.3.6] - 2026-12-29 — Pure-`.jots` Migration & Differential Equivalence Harness (`jotmigrate` / `jot migrate`)
+
+`v0.3.6` completes the 100% pure-`jot` stack roadmap (`v0.3.2`–`v0.3.6`), adding a self-hosted zero-C++ migration and bit-exact equivalence verification harness (`tools/jotmigrate.jots`, bringing the pure-`.jots` self-hosted suite to **20 programs**), integrated into the unified pure-`.jots` `jot` CLI (`jot migrate`) and documented in `docs/MIGRATION_TO_PURE_JOT.md`.
+
+### Highlights
+
+- **Pure-`.jots` Migration & Equivalence Verifier (`tools/jotmigrate.jots`, `JOT-MIGRATE/1`)**:
+  Built directly by zero-C++ `jotc2` into standalone zero-libc `pe-exe` / `elf-exe` and certified through full 3-tier `JOT-HYBRID/8`:
+  - `jot migrate --scaffold <unit> -o <out.jots> [--json]`: generates a complete 4-layer (`@axiom` / `@topology` / `@wave` / `@silicon`) real-time `proof.zero_alloc()` + `proof.wcet_cycles` `.jots` skeleton that passes full 3-tier verification immediately out of the box.
+  - `jot migrate --diff <legacy_ref.bin> <jot_cand.bin> [--json]`: performs exact byte-by-byte & FIPS 180-4 SHA-256 equivalence checking (`EQUIVALENT` exit 0 vs `DIVERGENT` exit 1 with exact `diff_bytes` and `first_diff` byte offset).
+- **Unified Pure-`.jots` CLI & Zero-C++ Pure Bootstrap (20 Programs)**:
+  Wired `jot migrate` into `tools/run/proclib.jots` and `tools/jot.jots`, updated `scripts/bootstrap_pure.{ps1,sh}` and Suite 58 to build and SHA-256-audit all **20 pure-`.jots` programs** (`stage1/jotc` + 19 `tools/`), and published `docs/MIGRATION_TO_PURE_JOT.md`.
+- **Adversarial Suite 94 & Full Dual-OS Verification**:
+  Added **Suite 94** (`kTotalSuites = 94`) verifying `tools/jotmigrate.jots` + `tools/jot.jots` 3-tier `JOT-HYBRID/8`, zero-C++ `jotc2` self-compilation, out-of-the-box 3-tier verification of `--scaffold` output, exact-match `EQUIVALENT`, 1-byte bit-flip `DIVERGENT` (`first_diff=1337`), and length-mismatch `DIVERGENT` (`first_diff=4090`). Verified on Windows MSVC `/W4 /WX` and Linux GCC 14.3.0 `-Wall -Wextra -Werror` (0 warnings) plus full Linux `scripts/bootstrap_pure.sh` (20 pure-`.jots` programs + 11-suite zero-C++ `jot test`).
+
+---
+
 ## [v0.3.5] - 2026-12-29 — Complete Vertical Bare-Metal `jot OS v8`: Zero-JS 2D Window Compositor, UTF-8 & Bounded-Tick on Live QEMU
 
 `v0.3.5` proves the complete 100% pure-`jot` vertical stack from bare-metal x86-64 hardware all the way to a graphical multi-window desktop in a single zero-linker `45.6 KB` ELF64 kernel (`examples/jot_os_kernel_v8.jots`) with zero C/C++ runtime, zero JavaScript, zero browser, and zero dynamic allocation (`proof.zero_alloc()`).
