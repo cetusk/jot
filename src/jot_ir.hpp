@@ -1632,6 +1632,12 @@ enum CapOpId : uint32_t {
     // ---- v0.2.6: bare-metal VirtIO-net legacy PCI split-virtqueue RX/TX DMA ----
     kOpHalNetTx = 92,
     kOpHalNetRx = 93,
+    // ---- v0.2.8: zero-libc kernel async I/O ring (Linux io_uring / Windows IOCP) ----
+    kOpIoRingOpen = 94,
+    kOpIoRingSubmitRead = 95,
+    kOpIoRingSubmitWrite = 96,
+    kOpIoRingWait = 97,
+    kOpIoRingClose = 98,
 };
 // The Phase 2.4 / S2 range (the standalone S1 permission mask and the Stage 1 runtime are defined over it) ...
 inline constexpr uint32_t kCapOpMin = kOpStdioWrite;
@@ -1645,9 +1651,9 @@ inline constexpr uint32_t kCapOpHalMin = kOpHalSerialWrite;
 inline constexpr uint32_t kCapOpHalLast = kOpHalHalt;
 inline constexpr uint32_t kCapOpHiMin = kOpProcSpawn;
 inline constexpr uint32_t kCapOpAotHiLast = kOpExecFree;  // last hi op supported by standalone zero-linker pe-exe/elf-exe
-inline constexpr uint32_t kCapOpLast = kOpHalNetRx;
+inline constexpr uint32_t kCapOpLast = kOpIoRingClose;
 static_assert(kCapOpHostedLast == 54 && kCapOpHalMin == kCapOpHostedLast + 1 && kCapOpHalLast == 63 && kCapOpHiMin == 64 &&
-              kCapOpAotHiLast == 71 && kCapOpLast == 93);
+              kCapOpAotHiLast == 71 && kCapOpLast == 98);
 inline constexpr bool cap_op_is_hal(uint32_t op) noexcept {
     return (op >= kCapOpHalMin && op <= kCapOpHalLast) || op == kOpHalRing3Exec ||
            op == kOpHalBlkRw || op == kOpHalFbBlit || op == kOpHalNetTx || op == kOpHalNetRx;
@@ -1797,6 +1803,12 @@ inline constexpr CapOpInfo kCapOps[] = {
     // v0.2.6: bare-metal VirtIO-net legacy PCI split-virtqueue RX/TX DMA
     {kOpHalNetTx, "hal_net_tx", kCapMmio, "Ru"},
     {kOpHalNetRx, "hal_net_rx", kCapMmio, "Wuu"},
+    // v0.2.8: zero-libc kernel async I/O ring (Linux io_uring / Windows IOCP)
+    {kOpIoRingOpen, "io_ring_open", kCapFsRead | kCapFsWrite, "u"},
+    {kOpIoRingSubmitRead, "io_ring_submit_read", kCapFsRead, "uuWuuu"},
+    {kOpIoRingSubmitWrite, "io_ring_submit_write", kCapFsWrite, "uuRuuu"},
+    {kOpIoRingWait, "io_ring_wait", kCapFsRead | kCapFsWrite, "uWuuu"},
+    {kOpIoRingClose, "io_ring_close", kCapFsRead | kCapFsWrite, "u"},
 };
 static_assert([] {
     uint32_t id = kCapOpMin;
@@ -1839,6 +1851,7 @@ inline constexpr CapExtent cap_extent(uint32_t op_id, std::string_view sig, size
     if (op_id == kOpWinPresent && k == 1) return {.len = 2, .shift = 2u};       // u32 pixels (4 B each)
     if (op_id == kOpWinAudioWrite && k == 1) return {.len = 2, .shift = 1u};    // i16 PCM samples (2 B each)
     if (op_id == kOpGpuDispatchPtx && k == 2) return {.len = 3, .shift = 4u};   // u64[2] (kind, val) arg records (16 B each)
+    if (op_id == kOpIoRingWait && k == 1) return {.len = 2, .shift = 4u};       // u64[2] (tag, bytes_or_err) completion events (16 B each)
     if ((op_id == kOpAtomicAdd || op_id == kOpAtomicCas) && k == 0) return {.off = 1, .fixed = 8};  // aligned u64 at byte off
     if (c == 'r' || c == 'w') return {.off = int(k) + 1, .len = int(k) + 2};
     return {.len = int(k) + 1, .shift = (op_id == kOpNetResolve && k == 2) || op_id == kOpHalIrqStats ? 3u : 0u};

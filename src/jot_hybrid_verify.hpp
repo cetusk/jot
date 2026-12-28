@@ -12194,7 +12194,14 @@ private:
     std::array<ModelSock, 64> socks_{};
     std::array<ModelWin, kWinSlots> wins_{};
     std::array<ModelMmap, kMmapSlots> mmaps_{};
+    struct ModelIoRing {
+        bool used = false;
+        uint64_t gen = 1;
+        uint32_t cap = 0;
+        std::deque<std::pair<uint64_t, uint64_t>> cq;  // (tag, bytes_or_err)
+    };
     std::array<ModelGpuBuf, kGpuBufSlots> gpu_bufs_{};
+    std::array<ModelIoRing, 8> io_rings_{};
     uint64_t gpu_bytes_ = 0, gpu_dispatches_ = 0;
     std::vector<ModelStream> streams_;
     std::set<std::string> removed_;
@@ -13008,6 +13015,67 @@ private:
                 }
                 ++gpu_dispatches_;
                 return (gx * gy * gz) * (bx * by * bz);
+            }
+            case kOpIoRingOpen: {
+                if (w[0] == 0 || w[0] > 64) return fail("cap.io_ring_args");
+                const size_t slot = claim(io_rings_);
+                if (slot == io_rings_.size()) return fail("cap.handles_exhausted");
+                io_rings_[slot] = ModelIoRing{true, io_rings_[slot].gen, uint32_t(w[0]), {}};
+                return cap_handle(io_rings_[slot].gen, slot + 1);
+            }
+            case kOpIoRingSubmitRead:
+            case kOpIoRingSubmitWrite: {
+                const bool is_wr = (op == kOpIoRingSubmitWrite);
+                if (!in_bounds(b[2], w[3], !is_wr)) return fail("cap.buffer_bounds");
+                if (w[3] > 0x40000000ULL) return fail("cap.io_ring_args");
+                ModelIoRing* ring = live(io_rings_, w[0]);
+                if (!ring) return fail("cap.bad_handle");
+                ModelFd* f = live(fds_, w[1]);
+                if (!f || (is_wr ? !(f->flags & 2u) : !(f->flags & 1u))) return fail("cap.bad_handle");
+                if (ring->cq.size() >= ring->cap) return fail("cap.io_ring_full");
+                if (!bytes_ok(w[3])) return fail("cap.quota_exceeded");
+                uint64_t res_bytes = 0;
+                if (is_wr) {
+                    auto& dst = written_[f->path];
+                    const uint64_t end = w[4] + w[3];
+                    if (end < w[4] || end > (1ULL << 24)) return fail("cap.io_error");
+                    if (dst.size() < end) dst.resize(size_t(end), 0);
+                    if (w[3]) std::memcpy(dst.data() + w[4], data(b[2]), size_t(w[3]));
+                    res_bytes = w[3];
+                } else {
+                    const auto fv = file_of(f->path);
+                    if (!fv) {
+                        res_bytes = ~uint64_t(0);
+                    } else if (w[4] < fv->size()) {
+                        const size_t take = std::min<size_t>(size_t(w[3]), fv->size() - size_t(w[4]));
+                        if (take) std::memcpy(data(b[2]), fv->data() + w[4], take);
+                        res_bytes = uint64_t(take);
+                    }
+                }
+                io_bytes += w[3];
+                ring->cq.emplace_back(w[5], res_bytes);
+                return 1;
+            }
+            case kOpIoRingWait: {
+                if (w[2] == 0 || w[2] > 64) return fail("cap.io_ring_args");
+                if (!in_bounds(b[1], w[2] << 4, true)) return fail("cap.buffer_bounds");
+                ModelIoRing* ring = live(io_rings_, w[0]);
+                if (!ring) return fail("cap.bad_handle");
+                uint64_t cnt = 0;
+                while (!ring->cq.empty() && cnt < w[2]) {
+                    const auto [tag, res] = ring->cq.front();
+                    ring->cq.pop_front();
+                    const uint64_t ev[2] = {tag, res};
+                    std::memcpy(data(b[1]) + cnt * 16, ev, 16);
+                    ++cnt;
+                }
+                return cnt;
+            }
+            case kOpIoRingClose: {
+                ModelIoRing* ring = live(io_rings_, w[0]);
+                if (!ring) return fail("cap.bad_handle");
+                *ring = ModelIoRing{false, ring->gen + 1, 0, {}};
+                return 0;
             }
             default: return fail("cap.permission_denied");
         }

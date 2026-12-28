@@ -21144,7 +21144,7 @@ void bootstrap(const Run& q) {
 
 void contracts(const Run& q) {
     q.test(kCapProc==(1u<<16) && kCapExec==(1u<<17) && kCapWin==(1u<<18) && kCapMmap==(1u<<19) && kCapGpu==(1u<<20) &&
-           kHostedCapsMask==0x1f1fff && kKnownCapsMask==0x1fffff && kCapOpAotHiLast==71 && kCapOpLast==93,"capability ABI");
+           kHostedCapsMask==0x1f1fff && kKnownCapsMask==0x1fffff && kCapOpAotHiLast==71 && kCapOpLast==98,"capability ABI");
     constexpr std::string_view calls[]{"proc_spawn(V, 1, B, 0, B, 0)","proc_io(1, 1, B, 8, 0)",
         "proc_wait(1, 0, M)","proc_kill(1)","proc_close(1)","exec_load(V, 64, B, 64)",
         "exec_call(1, M, 512)","exec_free(1)"};

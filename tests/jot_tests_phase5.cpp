@@ -4584,6 +4584,200 @@ void test_phase_7_13_v027() {
                 passed, live_qemu_rv64 ? "LIVE PASS" : "build-only", live_vlen_runs);
 }
 
+// ---- Suite 86 (v0.2.8): Zero-Libc Kernel Async I/O Ring (Linux io_uring / Windows IOCP) ----
+void test_phase_7_14_v028() {
+    using namespace jot;
+    int passed = 0;
+    const fs::path root = repo_root();
+
+    // 1. Full 3-tier verification (verify_ir + JOT-CERT/6 + JOT-HYBRID/8) of examples/cli_async_io_ring.jots
+    const UnitIR ir = load_with_imports(root / "examples/cli_async_io_ring.jots");
+    const auto irv = verify_ir(ir);
+    check(irv.ok, "verify_ir(examples/cli_async_io_ring.jots): " +
+                      (irv.diagnostics.empty() ? std::string{} : irv.diagnostics[0].message));
+    auto cu = compile_wave_unit(ir);
+    check(cu.has_value(), "compile_wave_unit(cli_async_io_ring): " + (cu ? std::string{} : cu.error()));
+    const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+    check(cert.verified && cert.diagnostics.empty(), "cli_async_io_ring JOT-CERT/6");
+    const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+    check(hv.verified, "cli_async_io_ring JOT-HYBRID/8 3-tier verification");
+    ++passed;
+
+    // 2. Adversarial fail-closed capability grant checks for cap.io_ring_*
+    {
+        auto make_bad = [](const char* grant, const char* body) {
+            return std::format(R"jot(
+@module bad_ior_mod
+@unit bad_ior
+@cap.grant({})
+@axiom spec(B:region_mut<u8,64>, Ev:region_mut<u64,4>) -> u64 {{
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: B -> Ev -> r, map: bad_ior(), oracle: spec(B, Ev) == 0)
+  req region.disjoint(B, Ev)
+  req proof.align(B, 64)
+  req proof.align(Ev, 64)
+  req proof.borrow(B, exclusive)
+  req proof.borrow(Ev, exclusive)
+  ensures writes(B, Ev)
+}}
+@topology topo(B, Ev) {{
+  tier.residency(B, l1_hot)
+  tier.residency(Ev, l1_hot)
+  layout.synthesize(B, contiguous<align=64>)
+  layout.synthesize(Ev, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}}
+@wave pipe<W=1>(B, Ev) verifies_algebraic(spec) {{
+  {}
+  wave.return(%r)
+}}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {{
+  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}}
+)jot", grant, body);
+        };
+        const auto p1 = parse_jots(make_bad("stdio", "%r:u64 = cap.io_ring_open(8)"));
+        check(p1.has_value() && !verify_ir(*p1).ok, "io_ring_open without fs_read/fs_write must fail verify_ir");
+        const auto p2 = parse_jots(make_bad("fs_read", "%r:u64 = cap.io_ring_submit_write(1, 1, B, 64, 0, 1)"));
+        check(p2.has_value() && !verify_ir(*p2).ok, "io_ring_submit_write without fs_write must fail verify_ir");
+        const auto p3 = parse_jots(make_bad("fs_write", "%r:u64 = cap.io_ring_submit_read(1, 1, B, 64, 0, 1)"));
+        check(p3.has_value() && !verify_ir(*p3).ok, "io_ring_submit_read without fs_read must fail verify_ir");
+        ++passed;
+    }
+
+    // 3. Live supervised W^X native execution of cli_async_io_ring.jots over real OS async ring (IOCP on Win / io_uring on Linux)
+    const fs::path sandbox = fs::temp_directory_path() / "jot_v028_io_ring_sandbox";
+    std::error_code ec;
+    fs::remove_all(sandbox, ec);
+    fs::create_directories(sandbox, ec);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() { std::error_code e; fs::remove_all(dir, e); }
+    } cleanup{sandbox};
+
+    uint8_t observed_backend = 0;
+    {
+        auto unit = ExecutableUnit::load(cu->kernel.code, cert, abi::KernelAbi::WaveGeneric, 64);
+        check(unit.has_value(), "ExecutableUnit::load(cli_async_io_ring): " + (unit ? "" : unit.error()));
+        alignas(64) std::array<uint8_t, 256> tx0{}, tx1{}, rx0{}, rx1{};
+        alignas(64) std::array<uint64_t, 32> ev{};
+        const GenericArg args[] = {
+            GenericArg::region_mut(tx0.data(), tx0.size(), 64),
+            GenericArg::region_mut(tx1.data(), tx1.size(), 64),
+            GenericArg::region_mut(rx0.data(), rx0.size(), 64),
+            GenericArg::region_mut(rx1.data(), rx1.size(), 64),
+            GenericArg::region_mut(ev.data(), ev.size(), 64),
+        };
+        CapPolicy pol{};
+        pol.allowed_caps = kCapStdio | kCapFsRead | kCapFsWrite;
+        pol.fs_sandbox_root = sandbox;
+        pol.capture_stdio = true;
+        WatchdogConfig wd{};
+        wd.deadline_ms = 5000;
+        const auto res = ffi_call_wave_supervised(*unit, irv.contract, args, pol, wd);
+        check(res.has_value() && res->value.gpr_bits == 0,
+              "cli_async_io_ring live supervised execution failed: " +
+                  (res ? ("rc=" + std::to_string(res->value.gpr_bits) + " err=" + res->io.last_error + " out=" + res->io.stdout_captured)
+                       : res.error()));
+        check(res->io.stdout_captured.contains("JOT-IO-RING/1 PASS blocks=2 bytes=512 sha256_match=1"),
+              "cli_async_io_ring stdout mismatch: " + res->io.stdout_captured);
+        check(res->io.io_ring_ops == 4, std::format("expected 4 async ring ops, got {}", res->io.io_ring_ops));
+        observed_backend = res->io.io_ring_backend;
+#ifdef _WIN32
+        check(observed_backend == uint8_t(cap_detail::IoRingBackend::Win32Iocp),
+              "Windows must use real Win32 IOCP backend");
+#else
+        check(observed_backend == uint8_t(cap_detail::IoRingBackend::LinuxIoUring) ||
+                  observed_backend == uint8_t(cap_detail::IoRingBackend::PreadPwriteFallback),
+              "Linux must use real kernel io_uring or seccomp fallback");
+#endif
+        // Independently verify all 512 bytes persisted on host disk match the exact deterministic async writes
+        std::ifstream f(sandbox / "ring_bench.bin", std::ios::binary);
+        check(f.is_open(), "ring_bench.bin not found on host disk");
+        std::vector<uint8_t> disk((std::istreambuf_iterator<char>(f)), {});
+        check(disk.size() == 512, std::format("expected 512 bytes on disk, got {}", disk.size()));
+        for (size_t i = 0; i < 256; ++i) {
+            check(disk[i] == uint8_t((i * 7 + 19) & 0xFFu), "block 0 disk byte mismatch");
+            check(disk[256 + i] == uint8_t((i * 13 + 97) & 0xFFu), "block 1 disk byte mismatch");
+        }
+        ++passed;
+    }
+
+    // 4. 16-op concurrent batched async scatter/gather stress test directly on cap_detail::IoRingSlot
+    {
+        const fs::path stress_file = sandbox / "stress16.bin";
+        cap_detail::IoRingSlot ring;
+        check(ring.open(32), "IoRingSlot::open(32) failed");
+        constexpr size_t kOps = 16;
+        constexpr size_t kBlk = 256;
+        std::array<std::array<uint8_t, kBlk>, kOps> wbuf{}, rbuf{};
+        for (size_t k = 0; k < kOps; ++k) {
+            for (size_t j = 0; j < kBlk; ++j) wbuf[k][j] = uint8_t((k * 37 + j * 11 + 5) & 0xFFu);
+        }
+#ifdef _WIN32
+        HANDLE fh = CreateFileW(stress_file.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(fh != INVALID_HANDLE_VALUE, "CreateFileW stress16.bin failed");
+#else
+        int fh = ::open(stress_file.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        check(fh >= 0, "open stress16.bin failed");
+#endif
+        for (size_t k = 0; k < kOps; ++k) {
+            check(ring.submit_rw(fh, true, true, wbuf[k].data(), uint32_t(kBlk), uint64_t(k * kBlk), 1000u + k, true),
+                  "16-op async write submit failed");
+        }
+        std::array<cap_detail::IoRingEvent, 32> evs{};
+        size_t wdone = 0;
+        uint64_t wtag_sum = 0;
+        for (int tries = 0; tries < 16 && wdone < kOps; ++tries) {
+            const uint32_t n = ring.wait(evs.data(), 32, uint32_t(kOps - wdone), 5000);
+            for (uint32_t i = 0; i < n; ++i) {
+                check(evs[i].res == kBlk, "async write completion byte count mismatch");
+                wtag_sum += evs[i].tag;
+                ++wdone;
+            }
+        }
+        check(wdone == kOps && wtag_sum == (kOps * 1000u + (kOps * (kOps - 1)) / 2), "16-op async write reap mismatch");
+
+        for (size_t k = 0; k < kOps; ++k) {
+            check(ring.submit_rw(fh, true, true, rbuf[k].data(), uint32_t(kBlk), uint64_t(k * kBlk), 2000u + k, false),
+                  "16-op async read submit failed");
+        }
+        size_t rdone = 0;
+        uint64_t rtag_sum = 0;
+        for (int tries = 0; tries < 16 && rdone < kOps; ++tries) {
+            const uint32_t n = ring.wait(evs.data(), 32, uint32_t(kOps - rdone), 5000);
+            for (uint32_t i = 0; i < n; ++i) {
+                check(evs[i].res == kBlk, "async read completion byte count mismatch");
+                rtag_sum += evs[i].tag;
+                ++rdone;
+            }
+        }
+        check(rdone == kOps && rtag_sum == (kOps * 2000u + (kOps * (kOps - 1)) / 2), "16-op async read reap mismatch");
+        for (size_t k = 0; k < kOps; ++k) {
+            check(rbuf[k] == wbuf[k], std::format("16-op async scatter/gather block {} mismatch", k));
+        }
+        ring.detach_fd(fh);
+        ring.close();
+#ifdef _WIN32
+        CloseHandle(fh);
+#else
+        ::close(fh);
+#endif
+        ++passed;
+    }
+
+    const char* bname = observed_backend == 1 ? "Linux io_uring (syscalls 425/426)"
+                        : observed_backend == 2 ? "Windows IOCP (CreateIoCompletionPort)"
+                                                : "pread/pwrite seccomp fallback";
+    std::printf("[7.14/v0.2.8] %d passed, 0 failed (Backend=%s + JOT-HYBRID/8 + 16-Op Async Scatter/Gather PASS)\n",
+                passed, bname);
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -4652,6 +4846,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(85, "v0.2.7 Pure-.jots Self-Hosted Next-Gen Tools (jotlink, jotopt, jotc_rv64) + Live qemu-riscv64 RVV Parity", [] {
         test_phase_7_13_v027();
+    });
+    suite(86, "v0.2.8 Zero-Libc Kernel Async I/O Ring (Linux io_uring / Windows IOCP) + 16-Op Scatter/Gather", [] {
+        test_phase_7_14_v028();
     });
 }
 

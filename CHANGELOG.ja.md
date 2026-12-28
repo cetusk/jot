@@ -6,6 +6,22 @@
 
 ---
 
+## [v0.2.8] - 2026-12-28 — ゼロ libc カーネル非同期 I/O リング（`cap.io_ring_*`：Linux `io_uring` / Windows `IOCP`）
+
+`v0.2.8` では、ホステッド実行基盤に残っていた非同期 I/O の制約を解消し、外部ライブラリ一切不要のケイパビリティゲート付き **カーネル非同期 I/O リング（`cap.io_ring_*`）** を実装しました。Linux では生システムコール `SYS_io_uring_setup (425)` / `SYS_io_uring_enter (426)` + `mmap` による実機 **`io_uring`**（`liburing` 非依存）、Windows ではネイティブ **`IOCP`**（`CreateIoCompletionPort` + `ReOpenFile(..., FILE_FLAG_OVERLAPPED)` + `GetQueuedCompletionStatusEx`）を直接駆動し、`JOT-CERT/6` + `JOT-HYBRID/8` 全 3 層で形式検証します。
+
+### 主な変更点
+
+- **ゼロ依存カーネル非同期 I/O リングバックエンド（`src/jot_io_ring.hpp`）**:
+  - **Linux**：`liburing` ヘッダに一切依存せず 64 バイト `IoUringSqe` / 16 バイト `IoUringCqe` UAPI 構造体を直接定義し、SQ/CQ/SQE リングを `mmap`（`IORING_FEAT_SINGLE_MMAP` 対応）、`std::atomic_ref` による release/acquire メモリバリアでバッチ化された `IORING_OP_READ (22)` / `IORING_OP_WRITE (23)` を投入して `SYS_io_uring_enter` で回収します（seccomp で `io_uring_setup` が拒否された環境のみ `pread`/`pwrite` 完了キューへ透過フォールバック）。
+  - **Windows**：ネイティブ `CreateIoCompletionPort (IOCP)` を生成し、サンドボックス隔離済みのファイルハンドルを `ReOpenFile(..., FILE_FLAG_OVERLAPPED)` で同一カーネルオブジェクトのまま非同期再オープン（TOCTOU シンボリックリンク競合ゼロ）、真の overlapped `ReadFile` / `WriteFile` と `GetQueuedCompletionStatusEx` によるバッチ完了回収を行います。
+- **ケイパビリティ語彙と `JOT-HYBRID/8` 検証（`src/jot_ir.hpp`, `src/jot_cap_io.hpp`, `src/jot_hybrid_verify.hpp`）**:
+  5 つの非同期リング操作（`CapOpId 94..98`）：`cap.io_ring_open(entries)`、`cap.io_ring_submit_read(ring, fd, Buf, len, offset, tag)`（`@cap.grant(fs_read)`）、`cap.io_ring_submit_write(ring, fd, Buf, len, offset, tag)`（`@cap.grant(fs_write)`）、`cap.io_ring_wait(ring, OutEvents, max_events, min_complete, timeout_ms)`（Tier 2 SMT が 16 バイトイベント配列境界を自動証明）、`cap.io_ring_close(ring)` を追加しました。既存 `kCapFsRead | kCapFsWrite` を再利用することで `kHostedCapsMask == 0x1f1fff` / `kKnownCapsMask == 0x1fffff` を完全維持しています。
+- **認証済み非同期 I/O リングデモ（`examples/cli_async_io_ring.jots`）＆ 敵対的 Suite 86**:
+  `cli_async_io_ring.jots` は `JOT-CERT/6` + `JOT-HYBRID/8` 全 3 層を通過し（`2,521` 命令、診断 0）、バッチ非同期書込／読込＋純粋 `.jots` RFC 6234 SHA-256（`crypto_ct_eq`）照合＋ホストディスク永続性確認まで完走します。権限不足拒否および 16 並列スキャッタ／ギャザー非同期 I/O ストレステストを含む **Suite 86**（全 86 スイート、Suite 57 `kCapOpLast == 98` 同期済み）を追加し、Windows MSVC `/W4 /WX`（**実機 `Windows IOCP`** + Suite 57 `208/208 PASS`、警告 0）および Linux GCC 14.3.0 `-Wall -Wextra -Werror`（**実機 `Linux io_uring (syscalls 425/426)`** + Suite 57、警告 0）双方で合格しました。
+
+---
+
 ## [v0.2.7] - 2026-12-28 — 純粋 `.jots` 自己ホスト次世代ツール群（`jotlink`・`jotopt`・`jotc_rv64`）＆ ゼロ C++ 実機 `qemu-riscv64` ビット一致実証
 
 `v0.2.7` では、次世代主力ツール 3 本を純粋 `.jots` のみで新規実装し、ゼロ C++ の Stage 1 コンパイラ `jotc2` から自己ビルド・自己認証（計 **18 純粋 `.jots` プログラム**、C++・LLVM・リンカ一切不使用）する体制へ拡張しました。さらに、純粋 `.jots` 版 `jotc_rv64` が生成した RISC-V 64 + RVV 1.0（`LMUL=m2, tu, mu`）機械語が、独立 TCB 交差検証のうえ公式 `qemu-riscv64 10.1.2`（`VLEN=128/256/512`）上でビット完全一致で動作することを実証しました。

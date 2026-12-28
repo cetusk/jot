@@ -1,0 +1,192 @@
+@import "lib/crypto.jots"
+@module cli_async_io_ring_mod
+@unit cli_async_io_ring
+@cap.grant(stdio, fs_read, fs_write)
+
+@const bytes IOR_FNAME = utf8("ring_bench.bin")
+@const bytes IOR_OK = utf8("JOT-IO-RING/1 PASS blocks=2 bytes=512 sha256_match=1\n")
+@const bytes IOR_FAIL = utf8("JOT-IO-RING/1 FAIL\n")
+
+@fn ior_reap_two(ring:u64, Ev:region_mut<u64,32>) -> u64 {
+  proof.stack_bound(512)
+  %z0:u64 = const.u64(0)
+  wave.while iter(%done = %z0, %tag_sum = %z0, %byte_sum = %z0, %it = %z0) -> (%doneE, %tagE, %byteE, %itE) {
+    proof.terminates(max_steps = 8)
+    %g0:bool = cmp.lt(%done, 2)
+    %g1:bool = cmp.lt(%it, 8)
+    %go:bool = bit.and(%g0, %g1)
+    wave.cond(%go)
+    %need:u64 = isub(2, %done)
+    %got:u64 = cap.io_ring_wait(ring, Ev, 8, %need, 5000)
+    %ok_got:bool = cmp.le(%got, 8)
+    %cnt:u64 = select.scalar(%ok_got, %got, 0)
+    wave.while iter(%j = %z0, %ts = %tag_sum, %bs = %byte_sum) -> (%jE, %tsE, %bsE) {
+      proof.terminates(max_steps = 8)
+      %cg:bool = cmp.lt(%j, %cnt)
+      wave.cond(%cg)
+      %idx0:u64 = bit.shl(%j, 1)
+      %idx1:u64 = iadd(%idx0, 1)
+      %ok1:bool = cmp.lt(%idx1, 32)
+      %s0:u64 = select.scalar(%ok1, %idx0, 0)
+      %s1:u64 = select.scalar(%ok1, %idx1, 1)
+      proof.bounds(%s0 < 32)
+      proof.bounds(%s1 < 32)
+      %tg:u64 = load.scalar<u64>(Ev, %s0)
+      %nb:u64 = load.scalar<u64>(Ev, %s1)
+      %nts:u64 = iadd(%ts, %tg)
+      %nbs:u64 = iadd(%bs, %nb)
+      %nj:u64 = iadd(%j, 1)
+      wave.yield(%nj, %nts, %nbs)
+    }
+    %ndone:u64 = iadd(%done, %cnt)
+    %nit:u64 = iadd(%it, 1)
+    %zj:u64 = bit.and(%jE, 0)
+    %nit2:u64 = bit.or(%nit, %zj)
+    wave.yield(%ndone, %tsE, %bsE, %nit2)
+  }
+  %ok_d:bool = cmp.eq(%doneE, 2)
+  %ok_b:bool = cmp.eq(%byteE, 512)
+  %ok_all:bool = bit.and(%ok_d, %ok_b)
+  %res:u64 = select.scalar(%ok_all, %tagE, 0)
+  %zi:u64 = bit.and(%itE, 0)
+  %out:u64 = bit.or(%res, %zi)
+  wave.return(%out)
+}
+
+@fn ior_main(Tx0:region_mut<u8,256>, Tx1:region_mut<u8,256>, Rx0:region_mut<u8,256>, Rx1:region_mut<u8,256>, Ev:region_mut<u64,32>) -> u64 {
+  proof.stack_bound(4096)
+  %D0:local_mut<u8,32> = local.buf<u8,32>()
+  %D1:local_mut<u8,32> = local.buf<u8,32>()
+  %D2:local_mut<u8,32> = local.buf<u8,32>()
+  %D3:local_mut<u8,32> = local.buf<u8,32>()
+  wave.for %i = 0 to 256 step 1 unroll(1) {
+    proof.terminates(steps = 256)
+    proof.affine_bounds(%i < 256)
+    %m0:u64 = imul(%i, 7)
+    %v0:u64 = iadd(%m0, 19)
+    %b0:u8 = cast.trunc<u8>(%v0)
+    %m1:u64 = imul(%i, 13)
+    %v1:u64 = iadd(%m1, 97)
+    %b1:u8 = cast.trunc<u8>(%v1)
+    %z8:u8 = const.u8(0)
+    store.scalar(Tx0, %i, %b0)
+    store.scalar(Tx1, %i, %b1)
+    store.scalar(Rx0, %i, %z8)
+    store.scalar(Rx1, %i, %z8)
+  }
+  %fail_v:u64 = const.u64(18446744073709551615)
+  %fd:u64 = cap.fs_open(IOR_FNAME, 14, 15)
+  %ring:u64 = cap.io_ring_open(16)
+  %ok_fd:bool = cmp.ne(%fd, %fail_v)
+  %ok_rg:bool = cmp.ne(%ring, %fail_v)
+  %opened:bool = bit.and(%ok_fd, %ok_rg)
+  wave.if (%opened) -> (%rc:u64) {
+    %sw0:u64 = cap.io_ring_submit_write(%ring, %fd, Tx0, 256, 0, 101)
+    %sw1:u64 = cap.io_ring_submit_write(%ring, %fd, Tx1, 256, 256, 102)
+    %wtags:u64 = call.direct(ior_reap_two, %ring, Ev)
+    %sr0:u64 = cap.io_ring_submit_read(%ring, %fd, Rx0, 256, 0, 201)
+    %sr1:u64 = cap.io_ring_submit_read(%ring, %fd, Rx1, 256, 256, 202)
+    %rtags:u64 = call.direct(ior_reap_two, %ring, Ev)
+    %cr:u64 = cap.io_ring_close(%ring)
+    %cf:u64 = cap.fs_close(%fd)
+    call.direct(crypto_sha256, Tx0, 256, 256, %D0)
+    call.direct(crypto_sha256, Rx0, 256, 256, %D1)
+    call.direct(crypto_sha256, Tx1, 256, 256, %D2)
+    call.direct(crypto_sha256, Rx1, 256, 256, %D3)
+    %eq0:u64 = call.direct(crypto_ct_eq, %D0, 32, %D1, 32, 32)
+    %eq1:u64 = call.direct(crypto_ct_eq, %D2, 32, %D3, 32, 32)
+    %c0:bool = cmp.eq(%sw0, 1)
+    %c1:bool = cmp.eq(%sw1, 1)
+    %c2:bool = cmp.eq(%sr0, 1)
+    %c3:bool = cmp.eq(%sr1, 1)
+    %c4:bool = cmp.eq(%wtags, 203)
+    %c5:bool = cmp.eq(%rtags, 403)
+    %c6:bool = cmp.eq(%eq0, 1)
+    %c7:bool = cmp.eq(%eq1, 1)
+    %a0:bool = bit.and(%c0, %c1)
+    %a1:bool = bit.and(%c2, %c3)
+    %a2:bool = bit.and(%c4, %c5)
+    %a3:bool = bit.and(%c6, %c7)
+    %ab0:bool = bit.and(%a0, %a1)
+    %ab1:bool = bit.and(%a2, %a3)
+    %all_ok:bool = bit.and(%ab0, %ab1)
+    wave.if (%all_ok) -> (%r1:u64) {
+      %wo:u64 = cap.stdio_write(IOR_OK, 53)
+      %z0:u64 = const.u64(0)
+      %zw0:u64 = bit.and(%wo, 0)
+      %r0_ok:u64 = bit.or(%z0, %zw0)
+      wave.yield(%r0_ok)
+    }
+    wave.else {
+      %wf:u64 = cap.stdio_write(IOR_FAIL, 19)
+      %e1:u64 = const.u64(1)
+      %zw1:u64 = bit.and(%wf, 0)
+      %r0_fl:u64 = bit.or(%e1, %zw1)
+      wave.yield(%r0_fl)
+    }
+    %zcr:u64 = bit.and(%cr, 0)
+    %zcf:u64 = bit.and(%cf, 0)
+    %zc:u64 = bit.or(%zcr, %zcf)
+    %r2_ok:u64 = bit.or(%r1, %zc)
+    wave.yield(%r2_ok)
+  }
+  wave.else {
+    %wf2:u64 = cap.stdio_write(IOR_FAIL, 19)
+    %e2:u64 = const.u64(1)
+    %zw2:u64 = bit.and(%wf2, 0)
+    %r2_fl:u64 = bit.or(%e2, %zw2)
+    wave.yield(%r2_fl)
+  }
+  wave.return(%rc)
+}
+
+@axiom spec(Tx0:region_mut<u8,256>, Tx1:region_mut<u8,256>, Rx0:region_mut<u8,256>, Rx1:region_mut<u8,256>, Ev:region_mut<u64,32>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: Tx0 -> Tx1 -> Rx0 -> Rx1 -> Ev -> status, map: cli_async_io_ring(), oracle: spec(Tx0, Tx1, Rx0, Rx1, Ev) == 0)
+  req region.disjoint_all(Tx0, Tx1, Rx0, Rx1, Ev)
+  req proof.align(Tx0, 64)
+  req proof.align(Tx1, 64)
+  req proof.align(Rx0, 64)
+  req proof.align(Rx1, 64)
+  req proof.align(Ev, 64)
+  req proof.borrow(Tx0, exclusive)
+  req proof.borrow(Tx1, exclusive)
+  req proof.borrow(Rx0, exclusive)
+  req proof.borrow(Rx1, exclusive)
+  req proof.borrow(Ev, exclusive)
+  ensures writes(Tx0, Tx1, Rx0, Rx1, Ev)
+}
+
+@topology topo(Tx0, Tx1, Rx0, Rx1, Ev) {
+  tier.residency(Tx0, l1_hot)
+  tier.residency(Tx1, l1_hot)
+  tier.residency(Rx0, l1_hot)
+  tier.residency(Rx1, l1_hot)
+  tier.residency(Ev, l1_hot)
+  layout.synthesize(Tx0, contiguous<align=64>)
+  layout.synthesize(Tx1, contiguous<align=64>)
+  layout.synthesize(Rx0, contiguous<align=64>)
+  layout.synthesize(Rx1, contiguous<align=64>)
+  layout.synthesize(Ev, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}
+
+@wave pipe<W=1>(Tx0, Tx1, Rx0, Rx1, Ev) verifies_algebraic(spec) {
+  %z0:u64 = const.u64(0)
+  wave.for %i = 0 to 32 step 1 unroll(1) {
+    proof.terminates(steps = 32)
+    proof.affine_bounds(%i < 32)
+    store.scalar(Ev, %i, %z0)
+  }
+  %rc:u64 = call.direct(ior_main, Tx0, Tx1, Rx0, Rx1, Ev)
+  wave.return(%rc)
+}
+
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=2048)
+  abi.call_graph(max_depth=14, max_stack_bytes=16384, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

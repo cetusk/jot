@@ -38,6 +38,7 @@
 #pragma once
 
 #include "jot_ir.hpp"
+#include "jot_io_ring.hpp"
 #include "jot_watchdog.hpp"
 
 #ifdef _WIN32
@@ -386,6 +387,9 @@ struct CapTelemetry {
     // v0.1.4: zero-trust GPU telemetry
     uint64_t gpu_dispatches = 0;
     uint64_t gpu_threads = 0;
+    // v0.2.8: zero-libc kernel async I/O ring (Linux io_uring / Windows IOCP) telemetry
+    uint64_t io_ring_ops = 0;
+    uint8_t io_ring_backend = 0;  // 1=LinuxIoUring, 2=Win32Iocp, 3=PreadPwriteFallback
 };
 
 // =====================================================================================
@@ -446,6 +450,8 @@ struct CapResources {
     std::array<cap_detail::MmapView, kMmapSlots> mmaps{};
     // v0.1.4: zero-trust device buffer table
     std::array<cap_detail::GpuBuffer, kGpuBufSlots> gpu_bufs{};
+    // v0.2.8: zero-libc kernel async I/O rings (Linux io_uring / Windows IOCP)
+    std::array<cap_detail::IoRingSlot, cap_detail::kIoRingSlots> io_rings{};
     uint64_t gpu_bytes = 0;
     uint64_t alloc_bytes = 0;  // committed bytes (whole pages) over every live arena
     CapResources() {
@@ -493,6 +499,7 @@ struct CapResources {
         for (cap_detail::NativeWindow& w : wins) w.close();
         for (cap_detail::MmapView& mm : mmaps) mm.close();
         for (cap_detail::GpuBuffer& g : gpu_bufs) g.free_slot();
+        for (cap_detail::IoRingSlot& r : io_rings) r.close();
         gpu_bytes = 0;
         alloc_bytes = 0;
     }
@@ -1332,6 +1339,9 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
             case kOpFsClose: {  // (fd) -> 0
                 CapResources::File* f = file(a[0]);
                 if (!f) return fail(c, "cap.bad_handle");
+                if (c.res) {
+                    for (cap_detail::IoRingSlot& r : c.res->io_rings) r.detach_fd(f->h);
+                }
                 CapResources::close_file(f->h);
                 f->h = CapResources::kNoFile;
                 f->flags = 0;
@@ -2289,6 +2299,61 @@ inline uint64_t dispatch_hi(CapContext& c, uint32_t op_id, const std::array<uint
                 ++c.telemetry.gpu_dispatches;
                 c.telemetry.gpu_threads += dr.threads;
                 return dr.threads;
+            }
+            // ---- v0.2.8: zero-libc kernel async I/O ring (Linux io_uring / Windows IOCP) ----
+            case kOpIoRingOpen: {  // (entries) -> ring_handle
+                if (a[0] == 0 || a[0] > cap_detail::kIoRingMaxEntries) return fail(c, "cap.io_ring_args");
+                auto& T = res().io_rings;
+                const auto it = std::ranges::find_if(T, [](const cap_detail::IoRingSlot& r) { return !r.used; });
+                if (it == T.end()) return fail(c, "cap.handles_exhausted");
+                if (!it->open(uint32_t(a[0]))) return fail(c, "cap.io_error");
+                c.telemetry.io_ring_backend = uint8_t(it->backend);
+                return cap_handle(it->gen, uint64_t(it - T.begin()) + 1);
+            }
+            case kOpIoRingSubmitRead:
+            case kOpIoRingSubmitWrite: {  // (ring, fd, buf, len, offset, tag) -> 1
+                const bool is_wr = (op_id == kOpIoRingSubmitWrite);
+                if (!in_bounds(c, a[2], a[3], !is_wr)) return fail(c, "cap.buffer_bounds");
+                if (a[3] > 0x40000000ULL) return fail(c, "cap.io_ring_args");
+                const uint64_t rslot = cap_handle_slot(a[0]);
+                cap_detail::IoRingSlot* ring =
+                    c.res && rslot >= 1 && rslot <= cap_detail::kIoRingSlots ? &c.res->io_rings[size_t(rslot - 1)] : nullptr;
+                if (ring == nullptr || !ring->used || a[0] != cap_handle(ring->gen, rslot)) return fail(c, "cap.bad_handle");
+                const uint64_t fslot = cap_handle_slot(a[1]);
+                CapResources::File* f =
+                    c.res && fslot >= 1 && fslot <= kCapHandleSlots ? &c.res->files[size_t(fslot - 1)] : nullptr;
+                if (f == nullptr || f->h == CapResources::kNoFile || a[1] != cap_handle(f->gen, fslot) ||
+                    (is_wr ? !(f->flags & kFsOpenWrite) : !(f->flags & kFsOpenRead))) {
+                    return fail(c, "cap.bad_handle");
+                }
+                if (!bytes_ok(a[3])) return fail(c, "cap.quota_exceeded");
+                if (!ring->submit_rw(f->h, (f->flags & kFsOpenRead) != 0, (f->flags & kFsOpenWrite) != 0,
+                                     ptr(a[2]), uint32_t(a[3]), a[4], a[5], is_wr)) {
+                    return fail(c, "cap.io_ring_full");
+                }
+                c.telemetry.io_bytes += a[3];
+                ++c.telemetry.io_ring_ops;
+                return 1;
+            }
+            case kOpIoRingWait: {  // (ring, out_events_u64x2, max_events, min_complete, timeout_ms) -> completed_count
+                if (a[2] == 0 || a[2] > cap_detail::kIoRingMaxEntries) return fail(c, "cap.io_ring_args");
+                if (!in_bounds(c, a[1], a[2] << 4, true)) return fail(c, "cap.buffer_bounds");
+                const uint64_t rslot = cap_handle_slot(a[0]);
+                cap_detail::IoRingSlot* ring =
+                    c.res && rslot >= 1 && rslot <= cap_detail::kIoRingSlots ? &c.res->io_rings[size_t(rslot - 1)] : nullptr;
+                if (ring == nullptr || !ring->used || a[0] != cap_handle(ring->gen, rslot)) return fail(c, "cap.bad_handle");
+                const uint32_t tms = uint32_t(std::min<uint64_t>(a[4], 60000ULL));
+                const uint32_t got = ring->wait(reinterpret_cast<cap_detail::IoRingEvent*>(ptr(a[1])),
+                                                uint32_t(a[2]), uint32_t(std::min<uint64_t>(a[3], a[2])), tms);
+                return uint64_t(got);
+            }
+            case kOpIoRingClose: {  // (ring) -> 0
+                const uint64_t rslot = cap_handle_slot(a[0]);
+                cap_detail::IoRingSlot* ring =
+                    c.res && rslot >= 1 && rslot <= cap_detail::kIoRingSlots ? &c.res->io_rings[size_t(rslot - 1)] : nullptr;
+                if (ring == nullptr || !ring->used || a[0] != cap_handle(ring->gen, rslot)) return fail(c, "cap.bad_handle");
+                ring->close();
+                return 0;
             }
             default: return fail(c, "cap.permission_denied");
         }

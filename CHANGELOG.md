@@ -6,6 +6,22 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.2.8] - 2026-12-28 — Zero-Libc Kernel Async I/O Rings (`cap.io_ring_*`: Linux `io_uring` / Windows `IOCP`)
+
+`v0.2.8` closes the remaining async I/O limitation in `jot`'s hosted runtime by introducing capability-gated, zero-dependency **kernel asynchronous I/O rings (`cap.io_ring_*`)**—backed directly by **Linux kernel `io_uring`** (raw syscalls `SYS_io_uring_setup 425` / `SYS_io_uring_enter 426` + `mmap` SQ/CQ/SQE rings with zero `liburing` dependency) and **Windows `IOCP`** (`CreateIoCompletionPort` + `ReOpenFile(..., FILE_FLAG_OVERLAPPED)` + `GetQueuedCompletionStatusEx`)—fully certified under `JOT-CERT/6` + `JOT-HYBRID/8`.
+
+### Highlights
+
+- **Zero-Dependency Kernel Async I/O Ring Backend (`src/jot_io_ring.hpp`)**:
+  - **Linux**: Defines exact 64-byte `IoUringSqe` / 16-byte `IoUringCqe` kernel UAPI structures directly without `liburing`, maps SQ/CQ/SQE rings (supporting `IORING_FEAT_SINGLE_MMAP`), submits batched `IORING_OP_READ` (`22`) / `IORING_OP_WRITE` (`23`) requests with release/acquire ring barriers (`std::atomic_ref`), and reaps kernel completions via `SYS_io_uring_enter` (falling back gracefully to a `pread`/`pwrite` completion queue only if seccomp denies `io_uring_setup`).
+  - **Windows**: Creates a native `CreateIoCompletionPort` (`IOCP`), reopens sandbox-confined file handles with `ReOpenFile(..., FILE_FLAG_OVERLAPPED)` (reopening the exact same kernel file object with zero TOCTOU symlink risk), dispatches true overlapped `ReadFile` / `WriteFile` operations, and reaps batched completions via `GetQueuedCompletionStatusEx`.
+- **Capability Vocabulary & `JOT-HYBRID/8` Verification (`src/jot_ir.hpp`, `src/jot_cap_io.hpp`, `src/jot_hybrid_verify.hpp`)**:
+  Added 5 capability-gated async ring operations (`CapOpId 94..98`): `cap.io_ring_open(entries)`, `cap.io_ring_submit_read(ring, fd, Buf, len, offset, tag)` (`@cap.grant(fs_read)`), `cap.io_ring_submit_write(ring, fd, Buf, len, offset, tag)` (`@cap.grant(fs_write)`), `cap.io_ring_wait(ring, OutEvents, max_events, min_complete, timeout_ms)` (`cap_extent` 16-byte event stride proven by Tier 2 SMT), and `cap.io_ring_close(ring)`. Reusing `kCapFsRead | kCapFsWrite` preserves `kHostedCapsMask == 0x1f1fff` and `kKnownCapsMask == 0x1fffff` unchanged.
+- **Verified Async I/O Ring Demo (`examples/cli_async_io_ring.jots`) & Adversarial Suite 86**:
+  `cli_async_io_ring.jots` passes all 3 tiers (`JOT-CERT/6` + `JOT-HYBRID/8`, `2,521` insts, 0 diagnostics), submits concurrent batched async writes and reads over `cap.io_ring_*`, validates all 512 bytes with pure-`.jots` RFC 6234 SHA-256 (`crypto_ct_eq`), and verifies host disk persistence. Added **Suite 86** (`kTotalSuites = 86`, synced Suite 57 `kCapOpLast == 98`) including fail-closed capability grant tests and a 16-op concurrent scatter/gather stress test, passing both Windows MSVC `/W4 /WX` (**live `Windows IOCP`** + Suite 57 `208/208 PASS`, 0 warnings) and Linux GCC 14.3.0 `-Wall -Wextra -Werror` (**live `Linux io_uring (syscalls 425/426)`** + Suite 57, 0 warnings).
+
+---
+
 ## [v0.2.7] - 2026-12-28 — Pure-`.jots` Self-Hosted Next-Gen Toolchain (`jotlink`, `jotopt`, `jotc_rv64`) & Zero-C++ Live `qemu-riscv64` Parity
 
 `v0.2.7` advances `jot` toward 100% self-hosted independence by implementing three flagship next-generation tools directly in pure `.jots`—compiled and certified by the zero-C++ Stage 1 compiler `jotc2` (18 pure-`.jots` programs total, zero C++, zero LLVM, zero linker)—and proving that RISC-V 64 + RVV 1.0 (`LMUL=m2, tu, mu`) machine code emitted by pure-`.jots` `jotc_rv64` executes live and bit-exact on official `qemu-riscv64 10.1.2` across `VLEN=128/256/512`.
