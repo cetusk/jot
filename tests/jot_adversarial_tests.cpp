@@ -23017,11 +23017,19 @@ async function main() {
         active[s] = { alg: 0, mod: r.mod, us: r.us, wcet: r.wcet };
     }
 
-    function writeTel(reg) {
+    function writeTel(reg, samples = 1) {
         const wl = w.optMakeWorkload(reg);
         const dv = new DataView(ox.memory.buffer, memP + 131072, 128);
-        const baseUs = [0, 1, 2].map(s => w.measureOptModule(base[s], s, reg).tick_us);
-        const curUs = [0, 1, 2].map(s => w.measureOptModule(active[s].mod, s, reg).tick_us);
+        const med = arr => { const s = arr.slice().sort((a, b) => a - b); return s[s.length >> 1]; };
+        const baseSamples = [[], [], []], curSamples = [[], [], []];
+        for (let k = 0; k < samples; k++) {
+            for (let s = 0; s < 3; s++) {
+                baseSamples[s].push(w.measureOptModule(base[s], s, reg).tick_us);
+                curSamples[s].push(w.measureOptModule(active[s].mod, s, reg).tick_us);
+            }
+        }
+        const baseUs = [0, 1, 2].map(s => med(baseSamples[s]));
+        const curUs = [0, 1, 2].map(s => med(curSamples[s]));
         const vec = [curUs[0], curUs[1], curUs[2], active[0].wcet, active[1].wcet, active[2].wcet,
             wl.sched.readyPct, wl.sched.starveCnt, wl.ipc.samePct, wl.ipc.rejPct, wl.compute.hitPct,
             baseUs[0], baseUs[1], baseUs[2], 0, 0];
@@ -23031,7 +23039,7 @@ async function main() {
     // 2. Closed-loop regime tour + global WCET compliance + archive recall + real speedup
     for (const reg of [1, 2, 3, 4, 5, 3]) {
         for (let step = 0; step < 10; step++) {
-            writeTel(reg);
+            writeTel(reg, 1);
             const want = Number(call(2, reg, 99, 1));
             if (want === 1) {
                 const sub = Number(optV[34]), alg = Number(optV[35]), bgt = Number(optV[36]);
@@ -23040,7 +23048,7 @@ async function main() {
                 if (r.gate === 0 && prom === 1) active[sub] = { alg, mod: r.mod, us: r.us, wcet: r.wcet };
             }
         }
-        writeTel(reg);
+        writeTel(reg, 5);
         call(2, reg, 99, 0);
         assert.equal(Number(optV[45]), 1, 'global WCET budget compliance in regime ' + reg);
     }
