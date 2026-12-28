@@ -4932,6 +4932,143 @@ void test_phase_7_15_v029() {
     std::printf("[7.15/v0.2.9] %d passed, 0 failed (Unified Pure-.jots `jot` Driver: link + opt + verify/build --arch rv64 PASS)\n", passed);
 }
 
+// ---- Suite 88 (v0.3.0): Bare-Metal jot OS v7 on Live QEMU — Pure-.jots TCP + RFC 8446 TLS 1.3 HTTPS over VirtIO-net DMA ----
+void test_phase_7_16_v030() {
+    using namespace jot;
+    int passed = 0;
+    const fs::path root = repo_root();
+
+    // 1. Verify examples/jot_os_kernel_v7.jots (IR + JOT-CERT/6 zero_alloc + freestanding caps) & emit zero-linker ElfKernel
+    const UnitIR ir = load_with_imports(root / "examples/jot_os_kernel_v7.jots");
+    const auto irv = verify_ir(ir);
+    check(irv.ok, "verify_ir(examples/jot_os_kernel_v7.jots): " +
+                      (irv.diagnostics.empty() ? std::string{} : irv.diagnostics[0].message));
+    auto cu = compile_wave_unit(ir);
+    check(cu.has_value(), "compile_wave_unit(jot_os_kernel_v7): " + (cu ? std::string{} : cu.error()));
+    const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+    check(cert.verified && cert.rt.zero_alloc && cert.granted_caps == kFreestandingCapsMask && cert.inst_count > 8000,
+          "jot_os_kernel_v7 JOT-CERT/6 + proof.zero_alloc() + freestanding caps");
+    ++passed;
+
+    aot::EmitInput ei;
+    ei.arch = aot::Arch::X86_64;
+    ei.unit_name = ir.find("unit") ? ir.find("unit")->header : std::string("jot_os_kernel_v7");
+    ei.ir = &ir;
+    ei.contract = irv.contract;
+    ei.code = cu->kernel.code;
+    ei.ir_root = cert.sha256_ir;
+    ei.sha256_code = cert.sha256_code;
+    ei.cert_digest = cert.cert_digest;
+    ei.cert_schema = std::string(kCertSchema);
+    ei.hybrid_schema = std::string(kHybridVerifierSchema.substr(0, kHybridVerifierSchema.find(' ')));
+    ei.verified = cert.verified;
+    ei.uses_cap_gate = cert.uses_cap_gate;
+    ei.cap_slot_offset = cert.cap_slot_offset;
+    ei.max_stack_bytes = cert.call_graph_max_stack;
+    const auto elf = aot::emit_binary(ei, aot::Format::ElfKernel);
+    check(elf.has_value() && elf->bytes.size() > 32768,
+          "emit_binary(ElfKernel, jot_os_kernel_v7): " + (elf ? std::string{} : elf.error()));
+    check(elf->bytes[0] == 0x7F && elf->bytes[1] == 'E' && elf->bytes[2] == 'L' && elf->bytes[3] == 'F',
+          "jot_os_kernel_v7 valid ELF64 magic");
+    ++passed;
+
+    // 2. Live QEMU bare-metal boot + real host OpenSSL 3 TLS 1.3 HTTPS server over SLIRP guestfwd (10.0.2.100:443):
+    //    Ethernet -> ARP -> RFC 793 TCP -> RFC 8446 TLS 1.3 (X25519 + HKDF-SHA256 + ChaCha20-Poly1305) -> HTTPS 200 OK
+    bool qemu_https_ran = false;
+#ifndef _WIN32
+    std::string qemu_exe = get_env_str("JOT_QEMU");
+    if (qemu_exe.empty()) qemu_exe = find_on_path("qemu-system-x86_64");
+    const std::string node_exe = find_on_path("node");
+    if (!qemu_exe.empty() && !node_exe.empty()) {
+        const fs::path tmp_elf = fs::temp_directory_path() / "jot_os_kernel_v7_test.elf";
+        const fs::path js_path = fs::temp_directory_path() / "jot_v030_tls13_srv.cjs";
+        {
+            std::ofstream out(tmp_elf, std::ios::binary);
+            check(out.is_open(), "cannot write temp jot_os_kernel_v7.elf");
+            out.write(reinterpret_cast<const char*>(elf->bytes.data()), std::streamsize(elf->bytes.size()));
+        }
+        {
+            std::ofstream out(js_path, std::ios::binary);
+            check(out.is_open(), "cannot write temp v0.3.0 TLS 1.3 server script");
+            out << R"js(
+const crypto = require('crypto'), https = require('https');
+const dl = n => n < 128 ? Buffer.from([n]) : n < 256 ? Buffer.from([0x81, n]) : Buffer.from([0x82, n >> 8, n & 255]);
+const dt = (t, b) => Buffer.concat([Buffer.from([t]), dl(b.length), b]);
+const dsq = (...xs) => dt(0x30, Buffer.concat(xs));
+const dst = (...xs) => dt(0x31, Buffer.concat(xs));
+const din = b => dt(0x02, (b[0] & 0x80) ? Buffer.concat([Buffer.from([0]), b]) : b);
+const dbi = b => dt(0x03, Buffer.concat([Buffer.from([0]), b]));
+const doi = ns => { const o = [ns[0]*40+ns[1]]; for (let i=2;i<ns.length;i++){ let v=ns[i], p=[v&0x7f]; while((v>>=7)>0) p.unshift((v&0x7f)|0x80); o.push(...p);} return dt(0x06, Buffer.from(o)); };
+const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const alg = dsq(doi([1,2,840,10045,4,3,2]));
+const cn = dsq(dst(dsq(doi([2,5,4,3]), dt(0x13, Buffer.from('10.0.2.100')))));
+const val = dsq(dt(0x17, Buffer.from('240101000000Z')), dt(0x17, Buffer.from('351231235959Z')));
+const tbs = dsq(dt(0xa0, din(Buffer.from([2]))), din(Buffer.from([1])), alg, cn, val, cn, publicKey.export({type:'spki',format:'der'}));
+const certDer = dsq(tbs, alg, dbi(crypto.sign('sha256', tbs, privateKey)));
+const cert = '-----BEGIN CERTIFICATE-----\n' + certDer.toString('base64').match(/.{1,64}/g).join('\n') + '\n-----END CERTIFICATE-----\n';
+const key = privateKey.export({ type: 'pkcs8', format: 'pem' });
+const srv = https.createServer({ key, cert, minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', ciphers: 'TLS_CHACHA20_POLY1305_SHA256' }, (req, res) => {
+  const c = req.socket.getCipher();
+  const body = 'JOT-OS-V7-BAREMETAL-HTTPS-OK\n';
+  process.stdout.write('SERVED proto=' + req.socket.getProtocol() + ' cipher=' + (c ? c.name : '?') + ' method=' + req.method + ' url=' + req.url + '\n');
+  res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': Buffer.byteLength(body), 'Connection': 'close' });
+  res.end(body, () => setTimeout(() => { srv.close(); process.exit(0); }, 250));
+});
+setTimeout(() => { srv.close(); process.exit(2); }, 20000).unref();
+srv.listen(0, '127.0.0.1', () => process.stdout.write('PORT=' + srv.address().port + '\n'));
+)js";
+        }
+        const std::string srv_cmd = std::format("\"{}\" \"{}\"", node_exe, js_path.string());
+        FILE* srv_fp = popen(srv_cmd.c_str(), "r");
+        check(srv_fp != nullptr, "failed to start ephemeral OpenSSL 3 TLS 1.3 HTTPS server");
+        char line_buf[256]{};
+        const bool got_port = std::fgets(line_buf, sizeof(line_buf), srv_fp) != nullptr;
+        std::string port_line = got_port ? std::string(line_buf) : std::string{};
+        while (!port_line.empty() && (port_line.back() == '\n' || port_line.back() == '\r')) port_line.pop_back();
+        check(port_line.starts_with("PORT="), "v0.3.0 TLS 1.3 server did not report PORT=: " + port_line);
+        const std::string port_str = port_line.substr(5);
+
+        const std::string qemu_cmd = std::format(
+            "timeout 20 \"{}\" -kernel \"{}\" -cpu max -m 128M -nographic -monitor none -serial stdio -no-reboot "
+            "-device isa-debug-exit,iobase=0xf4,iosize=0x04 "
+            "-netdev user,id=n0,guestfwd=tcp:10.0.2.100:443-tcp:127.0.0.1:{} "
+            "-device virtio-net-pci,netdev=n0,disable-modern=on,mac=52:54:00:12:34:56 2>&1",
+            qemu_exe, tmp_elf.string(), port_str);
+        const auto [q_rc, q_log] = run_cmd_capture(qemu_cmd);
+
+        std::string srv_log;
+        while (std::fgets(line_buf, sizeof(line_buf), srv_fp) != nullptr) srv_log += line_buf;
+        const int srv_raw = pclose(srv_fp);
+        const int srv_rc = WIFEXITED(srv_raw) ? WEXITSTATUS(srv_raw) : -1;
+        std::error_code ec;
+        fs::remove(tmp_elf, ec);
+        fs::remove(js_path, ec);
+
+        check(q_rc == 1, std::format("QEMU jot_os_kernel_v7 expected isa-debug-exit rc=1, got {} (srv_rc={}, srv_log={}): {}",
+                                     q_rc, srv_rc, srv_log, q_log));
+        check(q_log.find("[P1][P2]") != std::string::npos,
+              "QEMU jot_os_kernel_v7 missing multi-process Ring-3 IPC markers [P1][P2]: " + q_log);
+        check(q_log.find("[JOT-OS-V7] BOOT cr3=0x") != std::string::npos &&
+                  q_log.find("wx=1") != std::string::npos &&
+                  q_log.find("arp_ok=1") != std::string::npos &&
+                  q_log.find("tcp_ok=1") != std::string::npos &&
+                  q_log.find("tls13_ok=1") != std::string::npos &&
+                  q_log.find("https_ok=1") != std::string::npos &&
+                  q_log.find("p1_exit=1042") != std::string::npos &&
+                  q_log.find("p2_ipc=966 PASS") != std::string::npos,
+              "QEMU jot_os_kernel_v7 serial output mismatch: " + q_log);
+        check(srv_rc == 0 &&
+                  srv_log.find("SERVED proto=TLSv1.3 cipher=TLS_CHACHA20_POLY1305_SHA256 method=GET url=/") != std::string::npos,
+              std::format("Host OpenSSL 3 TLS 1.3 server mismatch (rc={}): {}", srv_rc, srv_log));
+        qemu_https_ran = true;
+        ++passed;
+    }
+#endif
+    std::printf("[7.16/v0.3.0] %d passed, 0 failed (ElfKernel=%zu B, insts=%zu, zero_alloc=PASS + Bare-Metal VirtIO-net TCP + RFC 8446 TLS 1.3 HTTPS QEMU=%s)\n",
+                passed, size_t(elf->bytes.size()), size_t(cert.inst_count),
+                qemu_https_ran ? "LIVE OPENSSL3 TLS1.3 HTTPS PASS" : "build-only (no qemu)");
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -5006,6 +5143,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(87, "v0.2.9 Unified Pure-.jots `jot` Driver: link, opt & verify/build --arch rv64", [] {
         test_phase_7_15_v029();
+    });
+    suite(88, "v0.3.0 Bare-Metal jot OS v7 on Live QEMU: Pure-.jots TCP + RFC 8446 TLS 1.3 HTTPS over VirtIO-net DMA", [] {
+        test_phase_7_16_v030();
     });
 }
 

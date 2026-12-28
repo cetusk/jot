@@ -6,6 +6,21 @@
 
 ---
 
+## [v0.3.0] - 2026-12-28 — ベアメタル `jot OS v7` 実機 QEMU 上での純粋 `.jots` TCP + RFC 8446 TLS 1.3 HTTPS 通信
+
+`v0.3.0` では、ベアメタル検証済みネットワークの決定的なマイルストーンを達成しました。単一 **57,504 バイト・ゼロリンカ・ゼロ libc・`proof.zero_alloc()` の x86-64 ELF64 マイクロカーネル（`examples/jot_os_kernel_v7.jots`）** が実機 QEMU 10.1.2 上で直接起動し、ハードウェア W^X ページング・PIT タイマ IRQ0・マルチプロセス Ring-3 `iretq`/`syscall`/`sysret` IPC（`[P1][P2]`）・実 VirtIO-net Legacy PCI Split-Virtqueue RX/TX DMA を駆動した上で、**純粋 `.jots` 実装の Ethernet + ARP + IPv4 + RFC 793 TCP + RFC 8446 TLS 1.3（`X25519` + `HKDF-SHA256` + `ChaCha20-Poly1305`）** によりホスト側の実 OpenSSL 3 TLS 1.3 HTTPS サーバから暗号化 HTTP/1.1 200 OK を取得・復号検証します。
+
+### 主な変更点
+
+- **純粋 `.jots` ベアメタル RFC 793 TCP + RFC 8446 TLS 1.3 マイクロカーネル（`examples/jot_os_kernel_v7.jots`）**:
+  - `cap.hal_net_tx` / `cap.hal_net_rx` 上に、ゼロアロケーションの Ethernet/ARP（ARP 要求への応答含む）、RFC 1071 IPv4/TCP 疑似ヘッダチェックサム、RFC 793 TCP 3 ウェイハンドシェイク（`SYN` → `SYN-ACK` → `ACK`）、分割 `PSH+ACK` 送信、8 KiB `RxQ` 順序保証ストリーム再構成、および `FIN+ACK` クローズを純粋 `.jots` で実装しました。
+  - `lib/tls13.jots`（`lib/crypto.jots`）を `proof.zero_alloc()` のまま Ring-0 カーネルへ直接組み込み、RFC 7748 X25519 鍵交換・SHA-256 トランスクリプト・HKDF-SHA256 鍵導出・`TLS_CHACHA20_POLY1305_SHA256` AEAD 暗号化／復号・定時間 Server `Finished` MAC 検証・暗号化 `GET / HTTP/1.1`・`HTTP/1.1 200 OK` ＆ `"JOT-OS-V7-BAREMETAL-HTTPS-OK"` 本文検証まで完結させます。
+  - `JOT-CERT/6` 認定（x86-64 `9,266` 命令・診断 `0`・`proof.zero_alloc() = PASS`・コールグラフ深度 `13`・最悪スタック `3,248 B`・`ElfKernel = 57,504 B`）。
+- **実機 QEMU 10.1.2 ＆ 実 OpenSSL 3 TLS 1.3 HTTPS 相互運用検証（敵対的 Suite 88）**:
+  **Suite 88**（全 88 スイート）を追加し、ホスト側で Node.js OpenSSL 3 `TLSv1.3`（`TLS_CHACHA20_POLY1305_SHA256`）HTTPS サーバを起動して QEMU SLIRP `guestfwd=tcp:10.0.2.100:443-tcp:127.0.0.1:<port>` 経由で `jot_os_kernel_v7.elf` を実機起動しました。カーネルシリアル出力（`[P1][P2]`＋`[JOT-OS-V7] BOOT ... wx=1 arp_ok=1 tcp_ok=1 tls13_ok=1 https_ok=1 p1_exit=1042 p2_ipc=966 PASS`、`isa-debug-exit rc=1`）とホスト OpenSSL 3 サーバログ（`SERVED proto=TLSv1.3 cipher=TLS_CHACHA20_POLY1305_SHA256 method=GET url=/`）双方の一致を、Windows MSVC `/W4 /WX`（警告 0）および Linux GCC 14.3.0 `-Wall -Wextra -Werror`（Suite 88 + Suite 84 実機 QEMU PASS、警告 0）で実証しました。
+
+---
+
 ## [v0.2.9] - 2026-12-28 — 純粋 `.jots` 統一 `jot` CLI ドライバー拡張（`link`・`opt`・`--arch rv64`）
 
 `v0.2.9` では、`v0.2.7` で純粋 `.jots` 化した次世代ツール 3 本（`jotlink`・`jotopt`・`jotc_rv64`）をゼロ C++ 統一 CLI ドライバー（`tools/jot.jots` + `tools/run/proclib.jots`）へ直接統合し、公式リリース配布の純粋 `.jots` `jot` / `jot.exe` 単体から `jot link`・`jot opt`・`jot verify --arch rv64`・`jot build --arch rv64` を実行可能にしました。

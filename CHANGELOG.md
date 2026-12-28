@@ -6,6 +6,21 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.3.0] - 2026-12-28 — Bare-Metal `jot OS v7` Live TCP + RFC 8446 TLS 1.3 HTTPS over VirtIO-net DMA
+
+`v0.3.0` achieves a bare-metal verified networking milestone: a single **57,504-byte zero-linker, zero-libc, `proof.zero_alloc()` x86-64 ELF64 kernel (`examples/jot_os_kernel_v7.jots`)** boots directly on live QEMU 10.1.2, brings up hardware W^X paging, PIT timer IRQ0, multi-process Ring-3 `iretq`/`syscall`/`sysret` IPC (`[P1][P2]`), and real VirtIO-net Legacy PCI Split-Virtqueue RX/TX DMA, then runs a **pure-`.jots` Ethernet + ARP + IPv4 + RFC 793 TCP + RFC 8446 TLS 1.3 (`X25519` + `HKDF-SHA256` + `ChaCha20-Poly1305`) HTTPS client** against a real host OpenSSL 3 TLS 1.3 HTTPS server.
+
+### Highlights
+
+- **Pure-`.jots` Bare-Metal RFC 793 TCP + RFC 8446 TLS 1.3 Microkernel (`examples/jot_os_kernel_v7.jots`)**:
+  - Implements zero-allocation Ethernet/ARP (including live ARP request reply), RFC 1071 IPv4/TCP pseudo-header checksums, full RFC 793 TCP 3-way handshake (`SYN` → `SYN-ACK` → `ACK`), segmented `PSH+ACK` transmission, in-order `RxQ` stream reassembly (`8 KiB`), and `FIN+ACK` teardown over `cap.hal_net_tx` / `cap.hal_net_rx`.
+  - Imports `lib/tls13.jots` (`lib/crypto.jots`) directly into Ring-0 with `proof.zero_alloc()`, executing RFC 7748 X25519 ECDHE key exchange, SHA-256 transcript hashing, HKDF-SHA256 key schedule, `TLS_CHACHA20_POLY1305_SHA256` AEAD record sealing/opening, constant-time Server `Finished` MAC verification, encrypted `GET / HTTP/1.1`, and `HTTP/1.1 200 OK` + `"JOT-OS-V7-BAREMETAL-HTTPS-OK"` payload verification.
+  - Certified by `JOT-CERT/6` (`9,266` x86-64 instructions, `0` diagnostics, `proof.zero_alloc() = PASS`, call-graph depth `13`, worst-case stack `3,248 B`, `ElfKernel = 57,504 B`).
+- **Live QEMU 10.1.2 + Host OpenSSL 3 TLS 1.3 Verification (Adversarial Suite 88)**:
+  Added **Suite 88** (`kTotalSuites = 88`): spawns an ephemeral Node.js OpenSSL 3 `TLSv1.3` (`TLS_CHACHA20_POLY1305_SHA256`) HTTPS server, boots `jot_os_kernel_v7.elf` in live `qemu-system-x86_64` via SLIRP `guestfwd=tcp:10.0.2.100:443-tcp:127.0.0.1:<port>`, and confirms both kernel serial telemetry (`[P1][P2]` + `[JOT-OS-V7] BOOT ... wx=1 arp_ok=1 tcp_ok=1 tls13_ok=1 https_ok=1 p1_exit=1042 p2_ipc=966 PASS`, `isa-debug-exit rc=1`) and host OpenSSL 3 server logs (`SERVED proto=TLSv1.3 cipher=TLS_CHACHA20_POLY1305_SHA256 method=GET url=/`). Verified on Windows MSVC `/W4 /WX` (0 warnings) and Linux GCC 14.3.0 `-Wall -Wextra -Werror` (Suite 88 + Suite 84 live QEMU PASS, 0 warnings).
+
+---
+
 ## [v0.2.9] - 2026-12-28 — Unified Pure-`.jots` `jot` CLI Driver (`link`, `opt`, `--arch rv64`)
 
 `v0.2.9` wires the three pure-`.jots` next-generation tools (`jotlink`, `jotopt`, `jotc_rv64`) directly into the zero-C++ unified pure-`.jots` `jot` CLI driver (`tools/jot.jots` + `tools/run/proclib.jots`), so the standalone zero-C++ release binary (`jot` / `jot.exe`) now dispatches `jot link`, `jot opt`, `jot verify --arch rv64`, and `jot build --arch rv64` natively with zero C++ toolchain involvement.
