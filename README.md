@@ -10,7 +10,7 @@
 
 **jot** is a **4-layer synthesis language and self-hosted native toolchain designed for AI (LLMs and program-synthesis agents)** to generate, optimize, and repair low-level code safely. It separates hardware-agnostic contracts (`L0 @axiom`) from replaceable lowering layers (`L1 @topology` → `L2 @wave` → `L3 @silicon`), and audits emitted machine code with independent Minimal Trusted Computing Bases (TCBs).
 
-Without relying on LLVM or external linkers, `jot` emits directly to **x86-64 AVX2**, **ARM64 NEON**, **NVIDIA PTX**, and **WebAssembly 1.0**. Rather than replacing mature general-purpose ecosystems such as C, C++, Rust, Fortran, GCC, or Clang, `jot` explores a different point in the design space: intentionally narrowing language syntax and IR to combine **AI-friendly canonical representation**, **independent raw machine-code verification**, and a **lightweight self-hosted toolchain**.
+Without relying on LLVM or external linkers, `jot` emits directly to **x86-64 AVX2**, **ARM64 NEON**, **RISC-V 64 (`RV64GC` + `RVV 1.0`)**, **NVIDIA PTX**, **Vulkan SPIR-V 1.3**, and **WebAssembly 1.0**. Rather than replacing mature general-purpose ecosystems such as C, C++, Rust, Fortran, GCC, or Clang, `jot` explores a different point in the design space: intentionally narrowing language syntax and IR to combine **AI-friendly canonical representation**, **independent raw machine-code verification**, and a **lightweight self-hosted toolchain**.
 
 ---
 
@@ -91,13 +91,15 @@ All `jot` numbers below come from pure-`.jots` outputs verified by independent M
 | :--- | :--- | :--- |
 | **3-Stage Self-Hosting Fixed Point** | `SHA-256(jotc2) == SHA-256(jotc3)` | Bit-identical across Windows (`pe-exe`) and Linux (`elf-exe` static PIE) |
 | **Pure-`.jots` Toolchain** | **20 programs** (`stage1/jotc` + 19 `tools/`) | Zero libc / external linker; all 6 backends (`x86-64`, `ARM64`, `RV64+RVV`, `PTX`, `SPIR-V 1.3`, `Wasm 1.0`) + `jotlink`/`jotopt`/`jotmigrate` built after discarding C++ |
-| **Standard Library (`lib/`)** | **23 modules** (`@import` pure `.jots`) | Math (`1 ULP`), Crypto (SHA-256/ChaCha20-Poly1305), **TLS 1.3 + X.509 v3 PKI**, **UTF-8 (`RFC 3629`)**, **Bounded-Tick**, **Zero-JS Text2D**, DEFLATE, PNG, JSON, HTTP, ECS, 2D/Audio/UI |
-| **Verification Suites** | **94 / 94 suites** · **0 warnings** | MSVC (`/W4 /WX`) & GCC 13/14 (`-Wall -Wextra -Werror`); `--review` 3,607 Win / 3,604 Linux checks |
+| **Standard Library (`lib/`)** | **26 modules** (`@import` pure `.jots`) | Math (`1 ULP`), Crypto (SHA-256/ChaCha20-Poly1305), **TLS 1.3 + X.509 v3 PKI + Bare-Metal Net (`net_baremetal`)**, **UTF-8 (`RFC 3629`)**, **B-Tree**, **Vector Font (`vfont`)**, **Bounded-Tick**, **Zero-JS Text2D**, DEFLATE, PNG, JSON, HTTP, ECS, 2D/Audio/UI |
+| **Verification Suites** | **98 / 98 suites** · **0 warnings** | MSVC (`/W4 /WX`) & GCC 13/14 (`-Wall -Wextra -Werror`); `--review` 3,607 Win / 3,604 Linux checks |
 
 - **Sandboxing, Explainability, and Deterministic Replay**: `jot run --sandbox <dir>`, `jot run --record / --replay` (`JOT-TRACE/1`), `jot view --explain [--json]`, and `.jotmap` (PC → `file:line` fault attribution).
 - **Verified Live Binary Reconfiguration (`jot morph`)**: Re-synthesizes specialized AVX2 kernels in the background under a fixed `L0 @axiom`, runs full independent verification, seals `RW→RX`, and performs lock-free atomic hot-swaps (rejecting 5/5 injected sabotage cases live).
-- **Bare-Metal ELF64 Microkernel (`examples/jot_os_kernel.jots` & `examples/jot_os_kernel_v2.jots`)**: Zero-linker, zero-GRUB verified ELF64 microkernels booting live on QEMU x86-64 (`cr3=0x105000`, strict 4 KiB W^X paging, PIT interrupts, capability IPC, Ring-0 AVX2, verified W^X `#PF` trapping, plus certified Ring-3 W^X page-table isolation, syscall capability gate, and VirtIO 1.2 split-virtqueue core `kernels/os_ring3_virtio.jots`).
-- **Zero-Linker ARM64 AOT (`tools/jotc_arm64.jots`)**: Emits `EM_AARCH64` `elf-obj`, `elf-so`, and `elf-exe` from the same IR, verified by `JOT-ARM64-CERT/2` static WCET and executed on `qemu-aarch64-static`.
+- **Bare-Metal ELF64 Microkernels (`examples/jot_os_kernel.jots` .. `v9.jots`)**: Zero-linker, zero-GRUB verified ELF64 microkernels booting live on QEMU x86-64 — strict 4 KiB W^X paging, PIT interrupts, multi-process Ring-3 `iretq`/`syscall`/`sysret` IPC, PS/2 i8042 hardware input (`cap.hal_input_poll`), VirtIO-blk DMA + B-Tree Merkle-FS, VirtIO-net DMA + live RFC 8446 TLS 1.3 HTTPS (`lib/net_baremetal.jots`), and zero-JS anti-aliased vector-font 2D desktop blitted to Bochs VBE LFB VRAM (`jot OS v9`, `78 KB`, `proof.zero_alloc()`).
+- **Standalone Zero-Libc Native Desktop GUI & Audio AOT (`examples/app_standalone_desktop.jots`)**: Pure-`.jots` `@cap.grant(win)` apps compile directly into self-contained zero-libc `pe-exe` (Win32 GDI + WaveOut) and `elf-exe` (Linux Framebuffer/Audio) binaries without `jot run`, libc, or browsers.
+- **Generic Pure-`.jots` GPU Lowering (`tools/jotc_spirv.jots` + `tools/jotc_ptx.jots`)**: Compiles arbitrary unseen 1D `@wave` `.jots` kernels into `JOT-SPIRV-CERT/1`-verified Vulkan SPIR-V 1.3 and `JOT-PTX-CERT/1`-verified PTX with 3-way 0-ULP CPU/SPIR-V/PTX parity.
+- **Zero-Linker ARM64 & RISC-V 64 AOT (`tools/jotc_arm64.jots`, `tools/jotc_rv64.jots`)**: Emits `EM_AARCH64` (NEON, `JOT-ARM64-CERT/2`) and `EM_RISCV` (`RV64GC + RVV 1.0`, `JOT-RV64-CERT/1`) `elf-obj`/`elf-so`/`elf-exe` from the same IR, verified bit-identical live on `qemu-aarch64` and `qemu-riscv64` (`VLEN=128/256/512`).
 
 ---
 
@@ -138,7 +140,7 @@ One-command launchers (`scripts/run_os_demo.ps1` / `scripts/run_os_demo.sh`) and
 # 1. Stage 0 reference build (/W4 /WX, 0 warnings)
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 
-# 2. Adversarial test suite (94 suites; use --suite <N> for a single suite)
+# 2. Adversarial test suite (98 suites; use --suite <N> for a single suite)
 .\bin\jot_tests.exe
 
 # 3. Zero-C++ bootstrap from minimal genesis seed (20 pure-.jots programs + 11 self-tests)
@@ -171,12 +173,12 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 | `src/` | Minimal C++ genesis seed (`jot_genesis_main.cpp`) and Stage 0 C++23 reference compiler, TCBs, and runtimes |
 | `stage1/` | Pure-`.jots` self-hosted optimizing compiler `jotc` (9 modules) and independent verifier `JOT-S1-CERT/1` |
 | `tools/` | 19 pure-`.jots` tools (`jotfmt`, `jotview`, `jotbuild`, `jotverify`, `jothybrid`, `jotc_arm64`, `jotc_rv64`, `jotc_ptx`, `jotc_spirv`, `jotc_wasm`, `jotlink`, `jotopt`, `jotmigrate`, `jotrun`, `jotmorph`, `jotos`, `jotbridge`, `jottest`, `jot`) |
-| `lib/` | 23 pure-`.jots` `@import` standard library modules (incl. `tls13`, `x509`, `utf8`, `tick`, `text2d`) |
-| `kernels/` | 32 verified HPC, AI, hard real-time, GPU PTX/SPIR-V, live-morphing, and microkernel kernels (incl. `os_ring3_virtio.jots`) |
+| `lib/` | 26 pure-`.jots` `@import` standard library modules (incl. `tls13`, `x509`, `net_baremetal`, `utf8`, `btree`, `vfont`, `tick`, `text2d`) |
+| `kernels/` | 33 verified HPC, AI, hard real-time, GPU PTX/SPIR-V (incl. `gpu_custom_relu_fma_f32`), live-morphing, and microkernel kernels (`os_ring3_virtio.jots`) |
 | `os/` & `web/` | Pure-`.jots` browser `jot OS` kernels, self-optimizer, Web Shield, and modular zero-CDN desktop frontend |
-| `examples/` | Standalone zero-libc CLI apps (incl. `io_uring`/IOCP fixed-buffer async I/O), TLS 1.3 PKI HTTPS client, modular Bounded-Tick apps, and bare-metal QEMU microkernels (`jot_os_kernel`..`v8`) |
+| `examples/` | Standalone zero-libc CLI & native GUI/audio apps (`app_standalone_desktop`, `cli_async_io_ring_fixed`), TLS 1.3 PKI HTTPS client, B-Tree/Vector-Font & Bounded-Tick apps, and bare-metal QEMU microkernels (`jot_os_kernel`..`v9`) |
 | `stdlib/` | Verified containers & algorithms for C++ hosts (`Vec`, `RingBuf`, `HashMap`, Sort, UTF-8) |
-| `tests/` | Modular adversarial verification suite (`tests/jot_adversarial_tests.cpp` + `tests/jot_tests_phase5.cpp`, 94 suites + `--review`) |
+| `tests/` | Modular 3-TU parallel adversarial verification suite (`jot_adversarial_tests.cpp` + `jot_tests_phase5.cpp` + `jot_tests_phase7.cpp` + `jot_test_helpers.hpp`, 98 suites + `--review`) |
 | `scripts/` | Dual-OS builds, 3-stage bootstrap, pure zero-C++ bootstrap, Wasm OS build, and hygiene checks |
 | `docs/` | Architecture notes, benchmark report, phase specifications, and visual assets |
 

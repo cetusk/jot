@@ -25,5 +25,6 @@ inline std::filesystem::path repo_root() {
 using SuiteFn = std::function<void(unsigned, const char*, const std::function<void()>&)>;
 
 void run_phase5_suites(const std::filesystem::path& bootstrap_dir, const SuiteFn& suite);
+void run_phase7_suites(const std::filesystem::path& bootstrap_dir, const SuiteFn& suite);
 
 }  // namespace jot_tests

@@ -6,6 +6,23 @@
 
 ---
 
+## [v0.4.1] - 2026-12-29 — リポジトリ全体最適化：`lib/net_baremetal.jots` 抽出・5-TU 並列ビルド・`PureToolsCache`
+
+`v0.4.1` では、これまでの大幅な機能追加に伴うリポジトリ全体の重複とビルド／検証コストを棚卸し・最適化しました。独立 Minimal TCB や検証条件を一切緩めず、Stage 1 / ベアメタル不動点 SHA-256 を完全維持したまま、重複コード約 2,020 行を削減し、ビルド並列化・テスト高速化・ドキュメント完全同期を実施しました。
+
+### 主な変更点
+
+- **ベアメタル通信標準ライブラリの共通化（`lib/net_baremetal.jots`・26 番目の `@import` モジュール）**:
+  `examples/jot_os_kernel_v7.jots`（**1,766 行 → 255 行、-85.6%**）と `examples/jot_os_kernel_v9.jots`（**2,087 行 → 577 行、-72.4%**）に重複していたゼロアロケーション Ethernet + ARP + RFC 793 TCP + RFC 8446 TLS 1.3（`X25519` + `HKDF-SHA256` + `ChaCha20-Poly1305`）HTTPS クライアントを `lib/net_baremetal.jots`（1,510 行）へ抽出し、**約 1,510 行の重複 `.jots` コードを削減**。生成 ELF64 バイナリサイズ（`57,504 B` / `78,048 B`）と実機 QEMU 10.1.2 OpenSSL 3 TLS 1.3 HTTPS 検証（Suites 88 / 97）を完全維持。
+- **テスト 3-TU 分割 ＆ プロセス横断 `PureToolsCache`（`tests/jot_test_helpers.hpp`, `tests/jot_tests_phase5.cpp`, `tests/jot_tests_phase7.cpp`）**:
+  7,100 行に達していた `tests/jot_tests_phase5.cpp` を `phase5`（Suites 64–79, 2,874 行）と `phase7`（Suites 80–98, 3,605 行）へ分割し、共通ヘルパと `PureToolsCache` を `tests/jot_test_helpers.hpp` へ集約。重複ボイラープレート **約 510 行を削減**するとともに、9 スイートで重複実行されていた `stage1/jotc.jots` のハイブリッド検証＋ブートストラップをプロセス単位 1 回（遅延キャッシュ）へ統合（個別 `--suite <N>` 単独実行の独立性は完全維持）。
+- **Windows MSVC 5-TU 一括並列ビルド（`scripts/build.ps1`）＆ ドキュメント完全同期**:
+  `scripts/build.ps1` を 5 つの翻訳単位（`jot_main.cpp`, `jot_bench.cpp`, `jot_adversarial_tests.cpp`, `jot_tests_phase5.cpp`, `jot_tests_phase7.cpp`）の一括 `/MP5` 並列コンパイル＋分離リンクへ最適化（Windows MSVC `/W4 /WX` `160.2 s`・警告 0）。`README.md`・`README.ja.md`・`AGENTS.md` を 26 標準ライブラリ・33 カーネル・98 スイート体制へ同期。
+- **Dual-OS ＆ 脱 C++ フル検証**:
+  Windows MSVC（`/W4 /WX` 警告 0・対象 15 スイート＋Suite 32 PASS）および Linux GCC 14.3.0（`-Wall -Wextra -Werror` 警告 0・対象 15 スイート全 PASS、実機 QEMU 10.1.2 での `lib/net_baremetal.jots` 統合版 `jot OS v7/v9` ライブ TLS 1.3 HTTPS・`jot OS v4/v5/v6/v8`・実機 `qemu-riscv64` 7 回実行 PASS、および脱 C++ `scripts/bootstrap_pure.sh` 不動点 SHA-256 不変＋11 スイート `jot test` PASS）を実証。
+
+---
+
 ## [v0.4.0] - 2026-12-29 — 汎用純 `.jots` GPU `@wave` ロワリング（`jotc_spirv` + `jotc_ptx`）＆ 未知カーネル 3 系統 0-ULP 完全一致
 
 `v0.4.0` では純 `.jots` GPU ツールチェーンに残っていたハードコード境界を完全に解消し、`tools/jotc_spirv.jots` へ **汎用純 `.jots` `@wave` 算術ロワリングパス** を実装しました。任意の未知 1D 要素別 `.jots` GPU カーネルから `JOT-SPIRV-CERT/1` 認定 Vulkan SPIR-V 1.3 バイナリを直接生成し、純 `.jots` `jotc_ptx` および IEEE-754 CPU 参照と **3 系統 0-ULP ビット完全一致** を実証しました。

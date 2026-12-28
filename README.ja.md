@@ -10,7 +10,7 @@
 
 **jot** は、**AI（LLM・プログラム合成エージェント）による生成・最適化・自動修復に適した設計**を採る **4 層合成言語および自己ホスト・ネイティブツールチェーン** です。仕様契約（`L0 @axiom`）と低レベル最適化（`L1 @topology` → `L2 @wave` → `L3 @silicon`）を明確に分離し、生成された機械語を独立した極小検証器（Minimal TCB）で監査します。
 
-外部のコンパイラ基盤（LLVM など）や外部リンカに依存せず、**x86-64 AVX2**・**ARM64 NEON**・**NVIDIA PTX**・**WebAssembly 1.0** へ直接出力します。C / C++ / Rust / Fortran や GCC / Clang といった成熟した汎用エコシステムを置き換えるのではなく、**表現範囲と IR を意図的に絞ることで「AI にとって生成・修正しやすい正規化表現」「機械語レベルの独立検証」「軽量な自己ホスト」を両立させる**という別の設計点を探求しています。
+外部のコンパイラ基盤（LLVM など）や外部リンカに依存せず、**x86-64 AVX2**・**ARM64 NEON**・**RISC-V 64（`RV64GC` + `RVV 1.0`）**・**NVIDIA PTX**・**Vulkan SPIR-V 1.3**・**WebAssembly 1.0** へ直接出力します。C / C++ / Rust / Fortran や GCC / Clang といった成熟した汎用エコシステムを置き換えるのではなく、**表現範囲と IR を意図的に絞ることで「AI にとって生成・修正しやすい正規化表現」「機械語レベルの独立検証」「軽量な自己ホスト」を両立させる**という別の設計点を探求しています。
 
 ---
 
@@ -91,13 +91,15 @@
 | :--- | :--- | :--- |
 | **3 段自己ホスト不動点** | `SHA-256(jotc2) == SHA-256(jotc3)` | Windows (`pe-exe`)・Linux (`elf-exe` 静的 PIE) クロス OS バイト一致 |
 | **純粋 `.jots` ツールチェーン** | **20 プログラム**（`stage1/jotc` + `tools/` 19 本） | 外部 libc / リンカなし、全 6 バックエンド（`x86-64`/`ARM64`/`RV64+RVV`/`PTX`/`SPIR-V 1.3`/`Wasm`）＋`jotlink`/`jotopt`/`jotmigrate` を C++ 破棄後に全構築 |
-| **標準ライブラリ (`lib/`)** | **23 モジュール**（`@import` 純粋 `.jots`） | 数学 (`1 ULP`)・暗号 (SHA-256/ChaCha20-Poly1305)・**TLS 1.3 + X.509 v3 PKI**・**UTF-8 (`RFC 3629`)**・**Bounded-Tick**・**ゼロ JS Text2D**・DEFLATE・PNG・JSON・HTTP・ECS・2D/Audio/UI |
-| **自動検証スイート** | **94 / 94 スイート**・**0 警告** | Win MSVC (`/W4 /WX`)・Linux GCC 13/14 (`-Wall -Wextra -Werror`)、`--review` 3,607 / 3,604 検査 |
+| **標準ライブラリ (`lib/`)** | **26 モジュール**（`@import` 純粋 `.jots`） | 数学 (`1 ULP`)・暗号 (SHA-256/ChaCha20-Poly1305)・**TLS 1.3 + X.509 v3 PKI + ベアメタル通信 (`net_baremetal`)**・**UTF-8 (`RFC 3629`)**・**B-Tree**・**ベクタフォント (`vfont`)**・**Bounded-Tick**・**ゼロ JS Text2D**・DEFLATE・PNG・JSON・HTTP・ECS・2D/Audio/UI |
+| **自動検証スイート** | **98 / 98 スイート**・**0 警告** | Win MSVC (`/W4 /WX`)・Linux GCC 13/14 (`-Wall -Wextra -Werror`)、`--review` 3,607 / 3,604 検査 |
 
 - **サンドボックス実行・説明性・記録再生**：`jot run --sandbox <dir>`、`jot run --record / --replay`（`JOT-TRACE/1`）、`jot view --explain [--json]`、`.jotmap`（PC → `file:line` 帰属）を備えています。
 - **検証済み動的再構成（`jot morph`）**：固定 `L0 @axiom` のもとでワークロード特性に応じて特化 AVX2 カーネルをバックグラウンド再合成 → 独立検証 → `RW→RX` 封印 → 原子ホットスワップを行います（不正候補 5/5 をライブ拒否）。
-- **ベアメタル ELF64 マイクロカーネル（`examples/jot_os_kernel.jots` / `examples/jot_os_kernel_v2.jots`）**：外部リンカ・GRUB なしで QEMU x86-64 上で実機起動する検証済み ELF64 マイクロカーネル（厳格 W^X ページング、PIT 割込、Capability IPC、Ring-0 AVX2、W^X `#PF` 捕捉に加え、Ring-3 W^X ページテーブル隔離・システムコール権限ゲート・VirtIO 1.2 Split-Virtqueue 核 `kernels/os_ring3_virtio.jots` の QEMU 実機起動を確認済み）。
-- **ARM64 クロス AOT（`tools/jotc_arm64.jots`）**：同一 IR から AArch64 NEON の `elf-obj` / `elf-so` / `elf-exe` を直接生成し、`JOT-ARM64-CERT/2` 静的 WCET 解析と `qemu-aarch64-static` 上での実行を確認済みです。
+- **ベアメタル ELF64 マイクロカーネル（`examples/jot_os_kernel.jots`〜`v9.jots`）**：外部リンカ・GRUB なしで QEMU x86-64 上で実機起動する検証済み ELF64 マイクロカーネル群。厳格 W^X ページング、PIT 割込、マルチプロセス Ring-3 `iretq`/`syscall`/`sysret` IPC、PS/2 i8042 ハードウェア入力（`cap.hal_input_poll`）、実 VirtIO-blk DMA＋B-Tree Merkle-FS、実 VirtIO-net DMA＋ライブ RFC 8446 TLS 1.3 HTTPS（`lib/net_baremetal.jots`）、およびゼロ JS AA ベクタフォント 2D デスクトップ → Bochs VBE VRAM 転送を単一カーネル（`jot OS v9`, `78 KB`, `proof.zero_alloc()`）で実証済み。
+- **スタンドアロン ゼロ libc ネイティブデスクトップ GUI ＆ 音声 AOT（`examples/app_standalone_desktop.jots`）**：`@cap.grant(win)` を使う純粋 `.jots` アプリを、ブラウザ・JS・`jot run` ホスト・libc なしの単独 `pe-exe`（Win32 GDI + WaveOut）/ `elf-exe`（Linux FB/Audio）へ直接 AOT コンパイル。
+- **汎用純粋 `.jots` GPU `@wave` ロワリング（`tools/jotc_spirv.jots` + `tools/jotc_ptx.jots`）**：任意の未知 1D `@wave` カーネルから `JOT-SPIRV-CERT/1` 認定 SPIR-V 1.3 および `JOT-PTX-CERT/1` 認定 PTX を直接生成し、CPU / SPIR-V / PTX の 3 系統 0-ULP ビット完全一致を実証。
+- **ARM64 ＆ RISC-V 64 クロス AOT（`tools/jotc_arm64.jots`, `tools/jotc_rv64.jots`）**：同一 IR から AArch64 NEON（`JOT-ARM64-CERT/2`）および RISC-V 64 (`RV64GC + RVV 1.0`, `JOT-RV64-CERT/1`) の `elf-obj` / `elf-so` / `elf-exe` を直接生成し、実機 `qemu-aarch64` / `qemu-riscv64`（`VLEN=128/256/512`）での 0-ULP ビット一致を実証済みです。
 
 ---
 
@@ -138,7 +140,7 @@ bash scripts/build_os_web.sh --tools-dir bin/pure --out-dir bin/web
 # 1. Stage 0 リファレンスビルド（/W4 /WX・警告 0）
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 
-# 2. 敵対的テストスイート（94 スイート、--suite <N> で個別実行可）
+# 2. 敵対的テストスイート（98 スイート、--suite <N> で個別実行可）
 .\bin\jot_tests.exe
 
 # 3. 最小 C++ ジェネシス種からの完全脱 C++ ブートストラップ（20 純粋 .jots プログラム + 11 自走テスト）
@@ -171,12 +173,12 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 | `src/` | 最小 C++ ジェネシス種（`jot_genesis_main.cpp`）および Stage 0 C++23 リファレンス処理系・TCB・ランタイム |
 | `stage1/` | 純粋 `.jots` 自己ホスト最適化コンパイラ `jotc`（9 モジュール）および独立検証器 `JOT-S1-CERT/1` |
 | `tools/` | 純粋 `.jots` ツール群 19 本（`jotfmt`, `jotview`, `jotbuild`, `jotverify`, `jothybrid`, `jotc_arm64`, `jotc_rv64`, `jotc_ptx`, `jotc_spirv`, `jotc_wasm`, `jotlink`, `jotopt`, `jotmigrate`, `jotrun`, `jotmorph`, `jotos`, `jotbridge`, `jottest`, `jot`） |
-| `lib/` | 純粋 `.jots` `@import` 標準ライブラリ 23 モジュール（`tls13`, `x509`, `utf8`, `tick`, `text2d` 含む） |
-| `kernels/` | 検証済み HPC・AI・ハードリアルタイム・GPU PTX/SPIR-V・動的再構成・マイクロカーネル用カーネル群（32 本、`os_ring3_virtio.jots` 含む） |
+| `lib/` | 純粋 `.jots` `@import` 標準ライブラリ 26 モジュール（`tls13`, `x509`, `net_baremetal`, `utf8`, `btree`, `vfont`, `tick`, `text2d` 含む） |
+| `kernels/` | 検証済み HPC・AI・ハードリアルタイム・GPU PTX/SPIR-V（`gpu_custom_relu_fma_f32` 含む）・動的再構成・マイクロカーネル用カーネル群（33 本、`os_ring3_virtio.jots` 含む） |
 | `os/` & `web/` | ブラウザ版 `jot OS` の純粋 `.jots` カーネル・自律最適化器・Web Shield およびモジュラーゼロ CDN フロントエンド |
-| `examples/` | ゼロ libc 実行アプリ（`io_uring`/IOCP 固定バッファ非同期 I/O 含む）・TLS 1.3 PKI HTTPS クライアント・分割 Bounded-Tick アプリ・ベアメタル QEMU マイクロカーネル（`jot_os_kernel`〜`v8`） |
+| `examples/` | ゼロ libc 実行アプリ（`app_standalone_desktop`, `cli_async_io_ring_fixed` 含む）・TLS 1.3 PKI HTTPS クライアント・B-Tree/ベクタフォント＆Bounded-Tick アプリ・ベアメタル QEMU マイクロカーネル（`jot_os_kernel`〜`v9`） |
 | `stdlib/` | C++ ホスト連携向け検証済みコンテナ・アルゴリズム（`Vec`, `RingBuf`, `HashMap`, Sort, UTF-8） |
-| `tests/` | モジュラー敵対的検証スイート（`tests/jot_adversarial_tests.cpp` + `tests/jot_tests_phase5.cpp`, 94 スイート + `--review` 全検査） |
+| `tests/` | モジュラー 3-TU 並列敵対的検証スイート（`jot_adversarial_tests.cpp` + `jot_tests_phase5.cpp` + `jot_tests_phase7.cpp` + `jot_test_helpers.hpp`, 98 スイート + `--review` 全検査） |
 | `scripts/` | Windows / Linux ビルド、3 段ブートストラップ、脱 C++ ブートストラップ、Wasm OS ビルド、衛生検査 |
 | `docs/` | 設計書・ベンチマーク総括レポート・フェーズ別仕様・図版アセット |
 

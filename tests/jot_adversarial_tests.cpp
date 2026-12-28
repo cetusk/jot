@@ -24420,6 +24420,9 @@ int main(int argc, char** argv) {
         jot_tests::run_phase5_suites(bootstrap.path, [&](unsigned n, const char* name, const std::function<void()>& fn) {
             suite(n, name, fn);
         });
+        jot_tests::run_phase7_suites(bootstrap.path, [&](unsigned n, const char* name, const std::function<void()>& fn) {
+            suite(n, name, fn);
+        });
         if (review && !review_checks(dot, filter, filters, wave(), gemm(), profile(), nt(), p(), q(), lib(), caps(), standalone(), table(), bench(), bootstrap.path)) return 1;
         return 0;
     } catch (const std::exception& e) {

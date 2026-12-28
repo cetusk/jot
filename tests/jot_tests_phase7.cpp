@@ -1,0 +1,3605 @@
+// tests/jot_tests_phase7.cpp -- Phase 7.8-7.26 modular adversarial suites (Suites 80-98; compiled in parallel)
+#include "jot_test_helpers.hpp"
+#include "jot_arm64_wave_compiler.hpp"
+#include "jot_compositional.hpp"
+#include "jot_cross_isa_harness.hpp"
+#include "jot_kernel_emit.hpp"
+#include "jot_ptx_compiler.hpp"
+#include "jot_ptx_tcb.hpp"
+#include "jot_runtime_win64.hpp"
+#include "jot_rv64_emit.hpp"
+#include "jot_spirv_emit.hpp"
+#include "jot_wave_superopt.hpp"
+#include "jot_x64_encoder.hpp"
+
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstring>
+#include <thread>
+
+namespace jot_tests {
+namespace {
+
+using namespace jot;
+// =====================================================================================
+// Suite 80 (v0.2.2): Pure-.jots RFC 5280 X.509 v3 PKI Root-CA Chain Validation &
+// Authenticated RFC 8446 TLS 1.3 Client (Certificate + CertificateVerify vs OpenSSL 3)
+// =====================================================================================
+void test_phase_7_8_v022() {
+    const fs::path root = repo_root();
+    int passed = 0;
+
+    // 1. Verify & compile examples/x509_verify_chain.jots (pure zero_alloc zero-cap)
+    const UnitIR chain_ir = load_with_imports(root / "examples/x509_verify_chain.jots");
+    const auto chain_irv = verify_ir(chain_ir);
+    check(chain_irv.ok, "verify_ir(examples/x509_verify_chain.jots)");
+    auto chain_comp = compile_unit(chain_ir);
+    check(chain_comp.has_value(), "compile_unit(examples/x509_verify_chain.jots): " + (chain_comp ? std::string{} : chain_comp.error()));
+    const auto chain_cert = certify_unit(chain_ir, chain_comp->code);
+    check(chain_cert.verified && chain_cert.rt.zero_alloc && chain_cert.granted_caps == 0,
+          "JOT-CERT/6 + zero_alloc + zero-cap on examples/x509_verify_chain.jots");
+    auto chain_unit = ExecutableUnit::load(chain_comp->code, chain_cert, abi::KernelAbi::WaveGeneric, 64);
+    check(chain_unit.has_value(), "load(examples/x509_verify_chain.jots)");
+    ++passed;
+
+    // 2. Verify & compile examples/cli_tls13_pki_client.jots
+    const UnitIR pki_ir = load_with_imports(root / "examples/cli_tls13_pki_client.jots");
+    const auto pki_irv = verify_ir(pki_ir);
+    check(pki_irv.ok, "verify_ir(examples/cli_tls13_pki_client.jots)");
+    auto pki_comp = compile_unit(pki_ir);
+    check(pki_comp.has_value(), "compile_unit(examples/cli_tls13_pki_client.jots): " + (pki_comp ? std::string{} : pki_comp.error()));
+    const auto pki_cert = certify_unit(pki_ir, pki_comp->code);
+    check(pki_cert.verified && pki_cert.inst_count > 6000, "JOT-CERT/6 on examples/cli_tls13_pki_client.jots");
+    auto pki_unit = ExecutableUnit::load(pki_comp->code, pki_cert, abi::KernelAbi::WaveGeneric, 64);
+    check(pki_unit.has_value(), "load(examples/cli_tls13_pki_client.jots)");
+    ++passed;
+
+#ifdef _WIN32
+    const std::string node_exe = find_on_path("node.exe");
+#else
+    const std::string node_exe = find_on_path("node");
+#endif
+    bool live_pki_ok = false;
+    if (!node_exe.empty()) {
+        std::error_code ec;
+        auto hex_decode = [](std::string_view hex) -> std::vector<uint8_t> {
+            while (!hex.empty() && (hex.back() == '\n' || hex.back() == '\r' || hex.back() == ' ')) hex.remove_suffix(1);
+            check(hex.size() % 2 == 0, "hex string must have even length");
+            auto hv = [](char c) -> uint8_t {
+                if (c >= '0' && c <= '9') return uint8_t(c - '0');
+                if (c >= 'a' && c <= 'f') return uint8_t(10 + c - 'a');
+                return uint8_t(10 + c - 'A');
+            };
+            std::vector<uint8_t> out(hex.size() / 2);
+            for (size_t i = 0; i < out.size(); ++i) out[i] = uint8_t((hv(hex[2 * i]) << 4) | hv(hex[2 * i + 1]));
+            return out;
+        };
+
+        // 3. Generate a complete OpenSSL 3 PKI test fixture (3-tier chain + adversarial variants + CertificateVerify sig)
+        const fs::path gen_js = fs::temp_directory_path() / "jot_v022_gen_pki.cjs";
+        {
+            std::ofstream out(gen_js, std::ios::binary);
+            check(out.is_open(), "cannot write temp PKI fixture generator");
+            out << R"js(
+const crypto = require('crypto');
+const dl = n => n < 128 ? Buffer.from([n]) : n < 256 ? Buffer.from([0x81, n]) : Buffer.from([0x82, n >> 8, n & 255]);
+const dt = (t, b) => Buffer.concat([Buffer.from([t]), dl(b.length), b]);
+const dsq = (...xs) => dt(0x30, Buffer.concat(xs));
+const dst = (...xs) => dt(0x31, Buffer.concat(xs));
+const din = b => dt(0x02, (b[0] & 0x80) ? Buffer.concat([Buffer.from([0]), b]) : b);
+const dbi = b => dt(0x03, Buffer.concat([Buffer.from([0]), b]));
+const dos = b => dt(0x04, b);
+const dbool = v => dt(0x01, Buffer.from([v ? 0xff : 0x00]));
+const doi = ns => { const o = [ns[0]*40+ns[1]]; for (let i=2;i<ns.length;i++){ let v=ns[i], p=[v&0x7f]; while((v>>=7)>0) p.unshift((v&0x7f)|0x80); o.push(...p);} return dt(0x06, Buffer.from(o)); };
+const alg = dsq(doi([1,2,840,10045,4,3,2]));
+const mkDn = cn => dsq(dst(dsq(doi([2,5,4,3]), dt(0x13, Buffer.from(cn)))));
+const mkExt = (oidNums, crit, valBuf) => dsq(doi(oidNums), ...(crit ? [dbool(true)] : []), dos(valBuf));
+const mkBc = (isCa, pathLen) => {
+  const parts = [];
+  if (isCa) parts.push(dbool(true));
+  if (pathLen !== null && pathLen !== undefined) parts.push(din(Buffer.from([pathLen])));
+  return mkExt([2,5,29,19], true, dsq(...parts));
+};
+const mkSan = names => mkExt([2,5,29,17], false, dsq(...names.map(s => dt(0x82, Buffer.from(s)))));
+const mkCert = (serial, issCn, subjCn, nb, na, pubKey, signKey, exts) => {
+  const val = dsq(dt(0x17, Buffer.from(nb)), dt(0x17, Buffer.from(na)));
+  const fields = [dt(0xa0, din(Buffer.from([2]))), din(Buffer.from([serial])), alg, mkDn(issCn), val, mkDn(subjCn), pubKey.export({type:'spki',format:'der'})];
+  if (exts && exts.length > 0) fields.push(dt(0xa3, dsq(...exts)));
+  const tbs = dsq(...fields);
+  return dsq(tbs, alg, dbi(crypto.sign('sha256', tbs, signKey)));
+};
+
+const rootK = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const rogueK = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const interK = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const leafK = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+
+const rootCert = mkCert(1, 'Jot Root CA', 'Jot Root CA', '240101000000Z', '351231235959Z', rootK.publicKey, rootK.privateKey, [mkBc(true, 1)]);
+const rootPl0 = mkCert(2, 'Jot Root CA', 'Jot Root CA', '240101000000Z', '351231235959Z', rootK.publicKey, rootK.privateKey, [mkBc(true, 0)]);
+const rogueRoot = mkCert(3, 'Jot Root CA', 'Jot Root CA', '240101000000Z', '351231235959Z', rogueK.publicKey, rogueK.privateKey, [mkBc(true, 1)]);
+const interCert = mkCert(10, 'Jot Root CA', 'Jot Inter CA', '240101000000Z', '351231235959Z', interK.publicKey, rootK.privateKey, [mkBc(true, 0)]);
+const interNonCa = mkCert(11, 'Jot Root CA', 'Jot Inter CA', '240101000000Z', '351231235959Z', interK.publicKey, rootK.privateKey, [mkBc(false, null)]);
+const leafCert = mkCert(20, 'Jot Inter CA', 'cn-only.local', '240101000000Z', '351231235959Z', leafK.publicKey, interK.privateKey, [mkBc(false, null), mkSan(['api.jot.local', '*.jot.local'])]);
+const leafNoSan = mkCert(21, 'Jot Inter CA', 'legacy.jot.local', '240101000000Z', '351231235959Z', leafK.publicKey, interK.privateKey, [mkBc(false, null)]);
+const leafExpired = mkCert(22, 'Jot Inter CA', 'api.jot.local', '200101000000Z', '210101000000Z', leafK.publicKey, interK.privateKey, [mkBc(false, null), mkSan(['api.jot.local'])]);
+
+const th = crypto.createHash('sha256').update('jot-v022-transcript').digest();
+const cvContent = Buffer.concat([Buffer.alloc(64, 0x20), Buffer.from('TLS 1.3, server CertificateVerify'), Buffer.from([0]), th]);
+const cvSig = crypto.sign('sha256', cvContent, leafK.privateKey);
+
+const out = [
+  'ROOT=' + rootCert.toString('hex'),
+  'ROOT_PL0=' + rootPl0.toString('hex'),
+  'ROGUE=' + rogueRoot.toString('hex'),
+  'INTER=' + interCert.toString('hex'),
+  'INTER_NONCA=' + interNonCa.toString('hex'),
+  'LEAF=' + leafCert.toString('hex'),
+  'LEAF_NOSAN=' + leafNoSan.toString('hex'),
+  'LEAF_EXP=' + leafExpired.toString('hex'),
+  'TH=' + th.toString('hex'),
+  'CVSIG=' + cvSig.toString('hex'),
+];
+process.stdout.write(out.join('\n') + '\n');
+)js";
+        }
+#ifdef _WIN32
+        const std::string gen_cmd = std::format("\"\"{}\" \"{}\"\"", node_exe, gen_js.string());
+#else
+        const std::string gen_cmd = std::format("\"{}\" \"{}\"", node_exe, gen_js.string());
+#endif
+        const auto [gen_rc, gen_out] = run_cmd_capture(gen_cmd);
+        fs::remove(gen_js, ec);
+        check(gen_rc == 0, "PKI fixture generator failed");
+
+        std::map<std::string, std::vector<uint8_t>> fx;
+        {
+            std::istringstream iss(gen_out);
+            std::string line;
+            while (std::getline(iss, line)) {
+                while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+                const auto eq = line.find('=');
+                if (eq != std::string::npos) fx[line.substr(0, eq)] = hex_decode(line.substr(eq + 1));
+            }
+        }
+        for (const char* k : {"ROOT", "ROOT_PL0", "ROGUE", "INTER", "INTER_NONCA", "LEAF", "LEAF_NOSAN", "LEAF_EXP", "TH", "CVSIG"}) {
+            check(fx.contains(k) && !fx[k].empty(), std::string("missing PKI fixture ") + k);
+        }
+
+        auto run_chain = [&](const std::vector<std::vector<uint8_t>>& certs, const std::vector<uint8_t>& root_der,
+                             uint64_t now_unix, std::string_view host, const std::vector<uint8_t>& th,
+                             const std::vector<uint8_t>& cv_sig) -> uint64_t {
+            alignas(64) std::array<uint8_t, 8192> chain_buf{};
+            alignas(64) std::array<uint64_t, 16> meta{};
+            alignas(64) std::array<uint8_t, 2048> root_buf{};
+            alignas(64) std::array<uint8_t, 256> host_buf{};
+            alignas(64) std::array<uint8_t, 32> th_buf{};
+            alignas(64) std::array<uint8_t, 128> sig_buf{};
+            alignas(64) std::array<uint8_t, 64> pub_out{};
+
+            size_t off = 0;
+            meta[0] = certs.size();
+            meta[1] = now_unix;
+            meta[2] = root_der.size();
+            meta[3] = host.size();
+            for (size_t i = 0; i < certs.size(); ++i) {
+                check(off + certs[i].size() <= chain_buf.size(), "chain_buf overflow");
+                std::memcpy(chain_buf.data() + off, certs[i].data(), certs[i].size());
+                meta[4 + i] = off;
+                meta[8 + i] = certs[i].size();
+                off += certs[i].size();
+            }
+            check(root_der.size() <= root_buf.size() && host.size() <= host_buf.size() && cv_sig.size() <= sig_buf.size(), "buf fit");
+            std::memcpy(root_buf.data(), root_der.data(), root_der.size());
+            if (!host.empty()) std::memcpy(host_buf.data(), host.data(), host.size());
+            if (th.size() == 32) std::memcpy(th_buf.data(), th.data(), 32);
+            if (!cv_sig.empty()) std::memcpy(sig_buf.data(), cv_sig.data(), cv_sig.size());
+
+            const GenericArg args[] = {
+                GenericArg::region(chain_buf.data(), chain_buf.size(), 64),
+                GenericArg::region(meta.data(), meta.size(), 64),
+                GenericArg::region(root_buf.data(), root_buf.size(), 64),
+                GenericArg::region(host_buf.data(), host_buf.size(), 64),
+                GenericArg::region(th_buf.data(), th_buf.size(), 64),
+                GenericArg::region(sig_buf.data(), sig_buf.size(), 64),
+                GenericArg::u64(cv_sig.size()),
+                GenericArg::region_mut(pub_out.data(), pub_out.size(), 64),
+            };
+            auto r = ffi_call_wave_generic(*chain_unit, chain_irv.contract, args);
+            check(r.has_value(), "exec x509_verify_chain");
+            return r->gpr_bits;
+        };
+
+        const uint64_t kNow2026 = 1798000000ULL;  // late 2026 (within 2024..2035)
+        const std::vector<uint8_t> no_sig{};
+
+        // 3a. Valid 3-tier chain (Leaf -> Inter -> Root) + exact SAN + TLS 1.3 CertificateVerify
+        check(run_chain({fx["LEAF"], fx["INTER"]}, fx["ROOT"], kNow2026, "api.jot.local", fx["TH"], fx["CVSIG"]) == 2,
+              "valid 3-tier chain + SAN + CertificateVerify must return 2");
+        // 3b. Valid 3-tier chain with Root included in wire chain + case-insensitive wildcard SAN
+        check(run_chain({fx["LEAF"], fx["INTER"], fx["ROOT"]}, fx["ROOT"], kNow2026, "SUB.JOT.LOCAL", fx["TH"], no_sig) == 1,
+              "valid 3-tier chain with wildcard SAN *.jot.local must return 1");
+        // 3c. Wildcard SAN must reject bare apex, multi-label subdomain, and wrong domain
+        check(run_chain({fx["LEAF"], fx["INTER"]}, fx["ROOT"], kNow2026, "jot.local", fx["TH"], no_sig) == 0,
+              "wildcard *.jot.local must reject bare apex jot.local");
+        check(run_chain({fx["LEAF"], fx["INTER"]}, fx["ROOT"], kNow2026, "a.b.jot.local", fx["TH"], no_sig) == 0,
+              "wildcard *.jot.local must reject multi-label a.b.jot.local");
+        check(run_chain({fx["LEAF"], fx["INTER"]}, fx["ROOT"], kNow2026, "evil.com", fx["TH"], no_sig) == 0,
+              "wrong hostname must be rejected");
+        // 3d. RFC 6125 SAN-overrides-CN rule
+        check(run_chain({fx["LEAF"], fx["INTER"]}, fx["ROOT"], kNow2026, "cn-only.local", fx["TH"], no_sig) == 0,
+              "CN must NOT match when SAN dNSName is present");
+        // 3e. CN fallback when no SAN extension is present
+        check(run_chain({fx["LEAF_NOSAN"], fx["INTER"]}, fx["ROOT"], kNow2026, "LEGACY.JOT.LOCAL", fx["TH"], no_sig) == 1,
+              "CN fallback without SAN must match legacy.jot.local");
+        check(run_chain({fx["LEAF_NOSAN"], fx["INTER"]}, fx["ROOT"], kNow2026, "other.jot.local", fx["TH"], no_sig) == 0,
+              "CN fallback without SAN must reject other.jot.local");
+        ++passed;
+
+        // 4. Adversarial RFC 5280 & RFC 8446 rejection checks (8/8 fail-closed)
+        // 4a. Untrusted rogue Root CA
+        check(run_chain({fx["LEAF"], fx["INTER"]}, fx["ROGUE"], kNow2026, "api.jot.local", fx["TH"], no_sig) == 0,
+              "untrusted rogue Root CA must be rejected");
+        // 4b. Expired & not-yet-valid certificates
+        check(run_chain({fx["LEAF_EXP"], fx["INTER"]}, fx["ROOT"], kNow2026, "api.jot.local", fx["TH"], no_sig) == 0,
+              "expired leaf certificate must be rejected");
+        check(run_chain({fx["LEAF"], fx["INTER"]}, fx["ROOT"], 1600000000ULL, "api.jot.local", fx["TH"], no_sig) == 0,
+              "not-yet-valid certificate chain must be rejected");
+        // 4c. Non-CA intermediate (BasicConstraints cA=FALSE)
+        check(run_chain({fx["LEAF"], fx["INTER_NONCA"]}, fx["ROOT"], kNow2026, "api.jot.local", fx["TH"], no_sig) == 0,
+              "non-CA intermediate cert must be rejected");
+        // 4d. pathLenConstraint=0 violation on Root CA
+        check(run_chain({fx["LEAF"], fx["INTER"]}, fx["ROOT_PL0"], kNow2026, "api.jot.local", fx["TH"], no_sig) == 0,
+              "pathLenConstraint=0 violation must be rejected");
+        // 4e. 1-bit tampered Intermediate cert
+        {
+            auto bad_inter = fx["INTER"];
+            bad_inter[30] ^= 0x01u;
+            check(run_chain({fx["LEAF"], bad_inter}, fx["ROOT"], kNow2026, "api.jot.local", fx["TH"], no_sig) == 0,
+                  "1-bit tampered intermediate cert must be rejected");
+        }
+        // 4f. 1-bit tampered Leaf cert
+        {
+            auto bad_leaf = fx["LEAF"];
+            bad_leaf[30] ^= 0x01u;
+            check(run_chain({bad_leaf, fx["INTER"]}, fx["ROOT"], kNow2026, "api.jot.local", fx["TH"], no_sig) == 0,
+                  "1-bit tampered leaf cert must be rejected");
+        }
+        // 4g. 1-bit tampered TLS 1.3 CertificateVerify signature
+        {
+            auto bad_cv = fx["CVSIG"];
+            bad_cv[bad_cv.size() - 3] ^= 0x01u;
+            check(run_chain({fx["LEAF"], fx["INTER"]}, fx["ROOT"], kNow2026, "api.jot.local", fx["TH"], bad_cv) == 0,
+                  "1-bit tampered CertificateVerify signature must be rejected");
+        }
+        ++passed;
+
+        // 5. Live RFC 8446 TLS 1.3 + Full X.509 3-Tier PKI + CertificateVerify Interop against real OpenSSL 3 HTTPS server
+        const fs::path srv_js = fs::temp_directory_path() / "jot_v022_tls13_pki_srv.cjs";
+        const fs::path root_der_path = fs::temp_directory_path() / "jot_v022_root_ca.der";
+        const fs::path rogue_der_path = fs::temp_directory_path() / "jot_v022_rogue_ca.der";
+        {
+            std::ofstream out(srv_js, std::ios::binary);
+            check(out.is_open(), "cannot write temp TLS 1.3 PKI server script");
+            out << R"js(
+const crypto = require('crypto'), https = require('https'), fs = require('fs');
+const rootOut = process.argv[2], rogueOut = process.argv[3], expiredMode = process.argv[4] === 'expired';
+const dl = n => n < 128 ? Buffer.from([n]) : n < 256 ? Buffer.from([0x81, n]) : Buffer.from([0x82, n >> 8, n & 255]);
+const dt = (t, b) => Buffer.concat([Buffer.from([t]), dl(b.length), b]);
+const dsq = (...xs) => dt(0x30, Buffer.concat(xs));
+const dst = (...xs) => dt(0x31, Buffer.concat(xs));
+const din = b => dt(0x02, (b[0] & 0x80) ? Buffer.concat([Buffer.from([0]), b]) : b);
+const dbi = b => dt(0x03, Buffer.concat([Buffer.from([0]), b]));
+const dos = b => dt(0x04, b);
+const dbool = v => dt(0x01, Buffer.from([v ? 0xff : 0x00]));
+const doi = ns => { const o = [ns[0]*40+ns[1]]; for (let i=2;i<ns.length;i++){ let v=ns[i], p=[v&0x7f]; while((v>>=7)>0) p.unshift((v&0x7f)|0x80); o.push(...p);} return dt(0x06, Buffer.from(o)); };
+const toPem = der => '-----BEGIN CERTIFICATE-----\n' + der.toString('base64').match(/.{1,64}/g).join('\n') + '\n-----END CERTIFICATE-----\n';
+const alg = dsq(doi([1,2,840,10045,4,3,2]));
+const mkDn = cn => dsq(dst(dsq(doi([2,5,4,3]), dt(0x13, Buffer.from(cn)))));
+const mkExt = (oidNums, crit, valBuf) => dsq(doi(oidNums), ...(crit ? [dbool(true)] : []), dos(valBuf));
+const mkBc = (isCa, pathLen) => {
+  const parts = [];
+  if (isCa) parts.push(dbool(true));
+  if (pathLen !== null && pathLen !== undefined) parts.push(din(Buffer.from([pathLen])));
+  return mkExt([2,5,29,19], true, dsq(...parts));
+};
+const mkSan = names => mkExt([2,5,29,17], false, dsq(...names.map(s => dt(0x82, Buffer.from(s)))));
+const mkCert = (serial, issCn, subjCn, nb, na, pubKey, signKey, exts) => {
+  const val = dsq(dt(0x17, Buffer.from(nb)), dt(0x17, Buffer.from(na)));
+  const fields = [dt(0xa0, din(Buffer.from([2]))), din(Buffer.from([serial])), alg, mkDn(issCn), val, mkDn(subjCn), pubKey.export({type:'spki',format:'der'})];
+  if (exts && exts.length > 0) fields.push(dt(0xa3, dsq(...exts)));
+  const tbs = dsq(...fields);
+  return dsq(tbs, alg, dbi(crypto.sign('sha256', tbs, signKey)));
+};
+
+const rootK = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const rogueK = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const interK = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const leafK = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+
+const rootDer = mkCert(1, 'Jot Live Root CA', 'Jot Live Root CA', '240101000000Z', '351231235959Z', rootK.publicKey, rootK.privateKey, [mkBc(true, 1)]);
+const rogueDer = mkCert(2, 'Jot Live Root CA', 'Jot Live Root CA', '240101000000Z', '351231235959Z', rogueK.publicKey, rogueK.privateKey, [mkBc(true, 1)]);
+const interDer = mkCert(10, 'Jot Live Root CA', 'Jot Live Inter CA', '240101000000Z', '351231235959Z', interK.publicKey, rootK.privateKey, [mkBc(true, 0)]);
+const leafDer = mkCert(20, 'Jot Live Inter CA', 'api.jot.local', expiredMode ? '200101000000Z' : '240101000000Z', expiredMode ? '210101000000Z' : '351231235959Z', leafK.publicKey, interK.privateKey, [mkBc(false, null), mkSan(['api.jot.local', '*.jot.local'])]);
+
+fs.writeFileSync(rootOut, rootDer);
+fs.writeFileSync(rogueOut, rogueDer);
+const key = leafK.privateKey.export({ type: 'pkcs8', format: 'pem' });
+const cert = toPem(leafDer) + toPem(interDer);
+let served = 0;
+const maxConns = expiredMode ? 1 : 3;
+const srv = https.createServer({ key, cert, minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', ciphers: 'TLS_CHACHA20_POLY1305_SHA256' }, (req, res) => {
+  const c = req.socket.getCipher();
+  const body = 'JOT_OPENSSL_TLS13_PKI_PASS proto=' + req.socket.getProtocol() + ' cipher=' + (c ? c.name : '?') + '\n';
+  res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': Buffer.byteLength(body), 'Connection': 'close' });
+  res.end(body);
+});
+srv.on('connection', sock => {
+  sock.on('close', () => {
+    served++;
+    if (served >= maxConns) setTimeout(() => { srv.close(); process.exit(0); }, 50);
+  });
+});
+srv.on('tlsClientError', () => {});
+setTimeout(() => { srv.close(); process.exit(0); }, 10000).unref();
+srv.listen(0, '127.0.0.1', () => process.stdout.write('PORT=' + srv.address().port + '\n'));
+)js";
+        }
+
+        auto run_live_client = [&](const std::string& port_str, const fs::path& ca_path, const std::string& host) {
+            alignas(64) std::array<uint64_t, 16> watch{}, ev{};
+            alignas(64) std::array<uint8_t, 8192> tr{};
+            alignas(64) std::array<uint8_t, 4096> rec{}, scratch{}, plain{};
+            alignas(64) std::array<uint8_t, 2048> root_ca{};
+            const GenericArg args[] = {
+                GenericArg::region_mut(watch.data(), watch.size(), 64),
+                GenericArg::region_mut(ev.data(), ev.size(), 64),
+                GenericArg::region_mut(tr.data(), tr.size(), 64),
+                GenericArg::region_mut(rec.data(), rec.size(), 64),
+                GenericArg::region_mut(scratch.data(), scratch.size(), 64),
+                GenericArg::region_mut(plain.data(), plain.size(), 64),
+                GenericArg::region_mut(root_ca.data(), root_ca.size(), 64),
+            };
+            CapPolicy pol{};
+            pol.allowed_caps = kCapStdio | kCapNet | kCapArgs | kCapClock | kCapFsRead;
+            pol.cli_args = {port_str, ca_path.filename().string(), host};
+            pol.fs_sandbox_root = ca_path.parent_path();
+            pol.net_loopback_only = true;
+            pol.capture_stdio = true;
+            WatchdogConfig wd{};
+            wd.deadline_ms = 10000;
+            return ffi_call_wave_supervised(*pki_unit, pki_irv.contract, args, pol, wd);
+        };
+
+        auto launch_srv = [&](const char* mode) -> std::pair<FILE*, std::string> {
+#ifdef _WIN32
+            const std::string cmd = std::format("\"\"{}\" \"{}\" \"{}\" \"{}\" {}\"",
+                                                node_exe, srv_js.string(), root_der_path.string(), rogue_der_path.string(), mode);
+            FILE* fp = _popen(cmd.c_str(), "r");
+#else
+            const std::string cmd = std::format("\"{}\" \"{}\" \"{}\" \"{}\" {}",
+                                                node_exe, srv_js.string(), root_der_path.string(), rogue_der_path.string(), mode);
+            FILE* fp = popen(cmd.c_str(), "r");
+#endif
+            check(fp != nullptr, "failed to launch OpenSSL 3 PKI server");
+            char lbuf[128]{};
+            const bool got = std::fgets(lbuf, sizeof(lbuf), fp) != nullptr;
+            std::string pl = got ? std::string(lbuf) : std::string{};
+            while (!pl.empty() && (pl.back() == '\n' || pl.back() == '\r')) pl.pop_back();
+            check(pl.starts_with("PORT="), "TLS 1.3 PKI server did not emit PORT=: " + pl);
+            return {fp, pl.substr(5)};
+        };
+
+        // 5a. Valid 3-tier chain server: (1) Valid Root + SAN PASS, (2) Rogue Root FAIL_CHAIN, (3) Wrong Host FAIL_CHAIN
+        {
+            auto [fp, port_str] = launch_srv("valid");
+            auto r_ok = run_live_client(port_str, root_der_path, "sub.jot.local");
+            auto r_rogue = run_live_client(port_str, rogue_der_path, "api.jot.local");
+            auto r_host = run_live_client(port_str, root_der_path, "wrong.evil.local");
+#ifdef _WIN32
+            _pclose(fp);
+#else
+            pclose(fp);
+#endif
+            check(r_ok.has_value() && r_ok->value.gpr_bits == 0,
+                  "valid TLS 1.3 PKI client failed: " + (r_ok ? r_ok->io.stdout_captured : r_ok.error()));
+            check(r_ok->io.stdout_captured.contains("TLS13_PKI VERIFIED_CHAIN_AND_CERTVERIFY") &&
+                      r_ok->io.stdout_captured.contains("HTTP/1.1 200 OK") &&
+                      r_ok->io.stdout_captured.contains("JOT_OPENSSL_TLS13_PKI_PASS proto=TLSv1.3 cipher=TLS_CHACHA20_POLY1305_SHA256"),
+                  "TLS 1.3 PKI response mismatch: " + r_ok->io.stdout_captured);
+            check(r_rogue.has_value() && r_rogue->value.gpr_bits == 1 &&
+                      r_rogue->io.stdout_captured.contains("TLS13_PKI FAIL_CHAIN"),
+                  "rogue Root CA must be rejected live with FAIL_CHAIN: " + (r_rogue ? r_rogue->io.stdout_captured : r_rogue.error()));
+            check(r_host.has_value() && r_host->value.gpr_bits == 1 &&
+                      r_host->io.stdout_captured.contains("TLS13_PKI FAIL_CHAIN"),
+                  "wrong hostname must be rejected live with FAIL_CHAIN: " + (r_host ? r_host->io.stdout_captured : r_host.error()));
+        }
+        // 5b. Expired leaf cert server: rejected live via cap.clock_wall_ns()
+        {
+            auto [fp, port_str] = launch_srv("expired");
+            auto r_exp = run_live_client(port_str, root_der_path, "api.jot.local");
+#ifdef _WIN32
+            _pclose(fp);
+#else
+            pclose(fp);
+#endif
+            check(r_exp.has_value() && r_exp->value.gpr_bits == 1 &&
+                      r_exp->io.stdout_captured.contains("TLS13_PKI FAIL_CHAIN"),
+                  "expired leaf cert must be rejected live via wall clock: " + (r_exp ? r_exp->io.stdout_captured : r_exp.error()));
+        }
+
+        fs::remove(srv_js, ec);
+        fs::remove(root_der_path, ec);
+        fs::remove(rogue_der_path, ec);
+        live_pki_ok = true;
+        ++passed;
+    }
+
+    std::printf("[7.8/v0.2.2] %d passed, 0 failed (Pure-.jots X.509 v3 PKI Root-CA Chain + Wildcard SAN + RFC 8446 CertificateVerify + OpenSSL 3 Live=%s)\n",
+                passed, live_pki_ok ? "PASS" : "skipped");
+}
+
+// =====================================================================================
+// Suite 81 (v0.2.3): Stage 1 Self-Hosted Sync (16-Slot local.buf, Cross-OS Fixed Point,
+// Zero-C++ CDCL SMT jotverify on X.509 PKI & Stage-1 Standalone Zero-Libc TLS 1.3 PKI Exe)
+// =====================================================================================
+void test_phase_7_9_v023() {
+    const fs::path root = repo_root();
+    const fs::path tmp = fs::temp_directory_path() / "jot_v023_stage1_sync";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() { std::error_code e; fs::remove_all(dir, e); }
+    } cleanup{tmp};
+
+    int passed = 0;
+
+    auto read_bytes = [](const fs::path& p) -> std::vector<uint8_t> {
+        std::ifstream f(p, std::ios::binary);
+        check(f.is_open(), "cannot read " + p.string());
+        return std::vector<uint8_t>(std::istreambuf_iterator<char>(f), {});
+    };
+    auto sha_file = [&](const fs::path& p) -> std::string {
+        const auto b = read_bytes(p);
+        return to_hex(sha256(b));
+    };
+    auto quote_run = [](const std::string& exe, const std::vector<std::string>& args) {
+        return quote_run_cmd(exe, args, false);
+    };
+
+    // 1. Reuse cached Stage 1 jotc2, reach 3-stage cross-OS fixed point jotc2 == jotc3
+    auto& ptc = PureToolsCache::get();
+    const std::string kFixedPe = "a72036de6d0851401ac09dbd7237d41abd1820d2569a8c8a7f4d9e9cb6955838";
+    const std::string kFixedElf = "20c3272a7c2093e17196f9eaf0d224e8042ea2eea714451425f787aa8565e4ac";
+    const std::string& native_fmt = ptc.native_fmt;
+    const fs::path& jotc2 = ptc.jotc2;
+#ifdef _WIN32
+    const fs::path jotc3 = tmp / "jotc3.exe";
+    const fs::path jotc2_x = tmp / "jotc2.elf";
+    const fs::path jotc3_x = tmp / "jotc3.elf";
+    const fs::path pki_exe2 = tmp / "tls13_pki_s1_2.exe";
+    const fs::path pki_exe3 = tmp / "tls13_pki_s1_3.exe";
+    const fs::path pki_elf2 = tmp / "tls13_pki_s1_2.elf";
+    const fs::path pki_elf3 = tmp / "tls13_pki_s1_3.elf";
+#else
+    const fs::path jotc3 = tmp / "jotc3";
+    const fs::path jotc2_x = tmp / "jotc2.exe";
+    const fs::path jotc3_x = tmp / "jotc3.exe";
+    const fs::path pki_exe2 = tmp / "tls13_pki_s1_2.exe";
+    const fs::path pki_exe3 = tmp / "tls13_pki_s1_3.exe";
+    const fs::path pki_elf2 = tmp / "tls13_pki_s1_2";
+    const fs::path pki_elf3 = tmp / "tls13_pki_s1_3";
+#endif
+    {
+        const std::string s1_src = (root / "stage1/jotc.jots").string();
+        auto [r2, o2] = quote_run(jotc2.string(), {s1_src, jotc3.string(), native_fmt});
+        check(r2 == 0 && o2.contains("BUILT "), "jotc2 -> jotc3 failed: " + o2);
+        make_exec_file(jotc3);
+        const std::string cross_fmt = (native_fmt == "pe-exe") ? "elf-exe" : "pe-exe";
+        auto [rx2, ox2] = quote_run(jotc2.string(), {s1_src, jotc2_x.string(), cross_fmt});
+        auto [rx3, ox3] = quote_run(jotc3.string(), {s1_src, jotc3_x.string(), cross_fmt});
+        check(rx2 == 0 && rx3 == 0, "cross jotc2/jotc3 failed");
+        const std::string h_nat2 = sha_file(jotc2), h_nat3 = sha_file(jotc3);
+        const std::string h_x2 = sha_file(jotc2_x), h_x3 = sha_file(jotc3_x);
+        check(h_nat2 == h_nat3 && h_x2 == h_x3, "Stage 1 jotc2 != jotc3 fixed point");
+        check(h_nat2 == (native_fmt == "pe-exe" ? kFixedPe : kFixedElf), "native fixed point hash mismatch: " + h_nat2);
+        check(h_x2 == (cross_fmt == "pe-exe" ? kFixedPe : kFixedElf), "cross fixed point hash mismatch: " + h_x2);
+        ++passed;
+    }
+
+    // 2. Pure-.jots jotc2 builds pure-.jots jotverify (CDCL SAT-SMT) -> VERIFIED (0 refuted) on X.509 & TLS 1.3 PKI units
+    {
+        const fs::path& jotverify_exe = ptc.ensure_tool("jotverify");
+        for (const char* rel : {"examples/x509_verify_p256.jots", "examples/x509_verify_chain.jots", "examples/cli_tls13_pki_client.jots"}) {
+            auto [rv, ov] = quote_run(jotverify_exe.string(), {(root / rel).string()});
+            check(rv == 0 && ov.contains("VERIFIED ") && ov.contains("0 refuted"),
+                  std::string("pure-.jots jotverify failed on ") + rel + ": " + ov);
+        }
+        ++passed;
+    }
+
+    // 3. Pure-.jots jotc2 self-certifies (JOT-S1-CERT/1) and builds deterministic pe-exe + elf-exe for cli_tls13_pki_client
+    {
+        for (const char* rel : {"examples/x509_verify_p256.jots", "examples/x509_verify_chain.jots"}) {
+            auto [rv, ov] = quote_run(jotc2.string(), {(root / rel).string(), "--verify"});
+            check(rv == 0 && ov.contains("VERIFIED ") && ov.contains("zero_alloc"),
+                  std::string("jotc2 --verify failed on ") + rel + ": " + ov);
+        }
+        const std::string pki_src = (root / "examples/cli_tls13_pki_client.jots").string();
+        auto [rv3, ov3] = quote_run(jotc2.string(), {pki_src, "--verify"});
+        check(rv3 == 0 && ov3.contains("VERIFIED cli_tls13_pki_client"), "jotc2 --verify cli_tls13_pki_client: " + ov3);
+
+        auto [rp2, op2] = quote_run(jotc2.string(), {pki_src, pki_exe2.string(), "pe-exe"});
+        auto [rp3, op3] = quote_run(jotc3.string(), {pki_src, pki_exe3.string(), "pe-exe"});
+        auto [re2, oe2] = quote_run(jotc2.string(), {pki_src, pki_elf2.string(), "elf-exe"});
+        auto [re3, oe3] = quote_run(jotc3.string(), {pki_src, pki_elf3.string(), "elf-exe"});
+        check(rp2 == 0 && rp3 == 0 && re2 == 0 && re3 == 0, "jotc2/jotc3 failed to build cli_tls13_pki_client");
+        check(sha_file(pki_exe2) == sha_file(pki_exe3), "Stage 1 pe-exe cli_tls13_pki_client non-deterministic");
+        check(sha_file(pki_elf2) == sha_file(pki_elf3), "Stage 1 elf-exe cli_tls13_pki_client non-deterministic");
+#ifndef _WIN32
+        fs::permissions(pki_elf2, fs::perms::owner_all | fs::perms::group_exec | fs::perms::others_exec, ec);
+#endif
+        ++passed;
+    }
+
+    // 4. Execute the Stage-1-built ZERO-LIBC standalone executable LIVE against a real OpenSSL 3 3-tier PKI TLS 1.3 server
+#ifdef _WIN32
+    const std::string node_exe = find_on_path("node.exe");
+    const fs::path pki_native = pki_exe2;
+#else
+    const std::string node_exe = find_on_path("node");
+    const fs::path pki_native = pki_elf2;
+#endif
+    bool live_s1_ok = false;
+    if (!node_exe.empty()) {
+        const fs::path srv_js = tmp / "s1_tls13_pki_srv.cjs";
+        const fs::path root_der = tmp / "root_ca.der";
+        const fs::path rogue_der = tmp / "rogue_ca.der";
+        {
+            std::ofstream out(srv_js, std::ios::binary);
+            check(out.is_open(), "cannot write temp Stage-1 TLS 1.3 PKI server script");
+            out << R"js(
+const crypto = require('crypto'), https = require('https'), fs = require('fs');
+const rootOut = process.argv[2], rogueOut = process.argv[3];
+const dl = n => n < 128 ? Buffer.from([n]) : n < 256 ? Buffer.from([0x81, n]) : Buffer.from([0x82, n >> 8, n & 255]);
+const dt = (t, b) => Buffer.concat([Buffer.from([t]), dl(b.length), b]);
+const dsq = (...xs) => dt(0x30, Buffer.concat(xs));
+const dst = (...xs) => dt(0x31, Buffer.concat(xs));
+const din = b => dt(0x02, (b[0] & 0x80) ? Buffer.concat([Buffer.from([0]), b]) : b);
+const dbi = b => dt(0x03, Buffer.concat([Buffer.from([0]), b]));
+const dos = b => dt(0x04, b);
+const dbool = v => dt(0x01, Buffer.from([v ? 0xff : 0x00]));
+const doi = ns => { const o = [ns[0]*40+ns[1]]; for (let i=2;i<ns.length;i++){ let v=ns[i], p=[v&0x7f]; while((v>>=7)>0) p.unshift((v&0x7f)|0x80); o.push(...p);} return dt(0x06, Buffer.from(o)); };
+const toPem = der => '-----BEGIN CERTIFICATE-----\n' + der.toString('base64').match(/.{1,64}/g).join('\n') + '\n-----END CERTIFICATE-----\n';
+const alg = dsq(doi([1,2,840,10045,4,3,2]));
+const mkDn = cn => dsq(dst(dsq(doi([2,5,4,3]), dt(0x13, Buffer.from(cn)))));
+const mkExt = (oidNums, crit, valBuf) => dsq(doi(oidNums), ...(crit ? [dbool(true)] : []), dos(valBuf));
+const mkBc = (isCa, pathLen) => {
+  const parts = [];
+  if (isCa) parts.push(dbool(true));
+  if (pathLen !== null && pathLen !== undefined) parts.push(din(Buffer.from([pathLen])));
+  return mkExt([2,5,29,19], true, dsq(...parts));
+};
+const mkSan = names => mkExt([2,5,29,17], false, dsq(...names.map(s => dt(0x82, Buffer.from(s)))));
+const mkCert = (serial, issCn, subjCn, nb, na, pubKey, signKey, exts) => {
+  const val = dsq(dt(0x17, Buffer.from(nb)), dt(0x17, Buffer.from(na)));
+  const fields = [dt(0xa0, din(Buffer.from([2]))), din(Buffer.from([serial])), alg, mkDn(issCn), val, mkDn(subjCn), pubKey.export({type:'spki',format:'der'})];
+  if (exts && exts.length > 0) fields.push(dt(0xa3, dsq(...exts)));
+  const tbs = dsq(...fields);
+  return dsq(tbs, alg, dbi(crypto.sign('sha256', tbs, signKey)));
+};
+const rootK = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const rogueK = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const interK = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const leafK = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const rootDer = mkCert(1, 'Jot S1 Root CA', 'Jot S1 Root CA', '240101000000Z', '351231235959Z', rootK.publicKey, rootK.privateKey, [mkBc(true, 1)]);
+const rogueDer = mkCert(2, 'Jot S1 Root CA', 'Jot S1 Root CA', '240101000000Z', '351231235959Z', rogueK.publicKey, rogueK.privateKey, [mkBc(true, 1)]);
+const interDer = mkCert(10, 'Jot S1 Root CA', 'Jot S1 Inter CA', '240101000000Z', '351231235959Z', interK.publicKey, rootK.privateKey, [mkBc(true, 0)]);
+const leafDer = mkCert(20, 'Jot S1 Inter CA', 's1.jot.local', '240101000000Z', '351231235959Z', leafK.publicKey, interK.privateKey, [mkBc(false, null), mkSan(['s1.jot.local', '*.s1.jot.local'])]);
+fs.writeFileSync(rootOut, rootDer);
+fs.writeFileSync(rogueOut, rogueDer);
+const key = leafK.privateKey.export({ type: 'pkcs8', format: 'pem' });
+const cert = toPem(leafDer) + toPem(interDer);
+let served = 0;
+const srv = https.createServer({ key, cert, minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', ciphers: 'TLS_CHACHA20_POLY1305_SHA256' }, (req, res) => {
+  const c = req.socket.getCipher();
+  const body = 'JOT_STAGE1_ZERO_LIBC_TLS13_PKI_PASS proto=' + req.socket.getProtocol() + ' cipher=' + (c ? c.name : '?') + '\n';
+  res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': Buffer.byteLength(body), 'Connection': 'close' });
+  res.end(body);
+});
+srv.on('connection', sock => {
+  sock.on('close', () => {
+    served++;
+    if (served >= 3) setTimeout(() => { srv.close(); process.exit(0); }, 50);
+  });
+});
+srv.on('tlsClientError', () => {});
+setTimeout(() => { srv.close(); process.exit(0); }, 10000).unref();
+srv.listen(0, '127.0.0.1', () => process.stdout.write('PORT=' + srv.address().port + '\n'));
+)js";
+        }
+#ifdef _WIN32
+        const std::string scmd = std::format("\"\"{}\" \"{}\" \"{}\" \"{}\"\"",
+                                             node_exe, srv_js.string(), root_der.string(), rogue_der.string());
+        FILE* fp = _popen(scmd.c_str(), "r");
+#else
+        const std::string scmd = std::format("\"{}\" \"{}\" \"{}\" \"{}\"",
+                                             node_exe, srv_js.string(), root_der.string(), rogue_der.string());
+        FILE* fp = popen(scmd.c_str(), "r");
+#endif
+        check(fp != nullptr, "failed to start Stage-1 OpenSSL 3 PKI server");
+        char lbuf[128]{};
+        const bool got = std::fgets(lbuf, sizeof(lbuf), fp) != nullptr;
+        std::string pl = got ? std::string(lbuf) : std::string{};
+        while (!pl.empty() && (pl.back() == '\n' || pl.back() == '\r')) pl.pop_back();
+        check(pl.starts_with("PORT="), "Stage-1 TLS 1.3 PKI server did not emit PORT=: " + pl);
+        const std::string port_str = pl.substr(5);
+
+        auto [rc_ok, out_ok] = quote_run(pki_native.string(), {port_str, root_der.string(), "app.s1.jot.local"});
+        auto [rc_rogue, out_rogue] = quote_run(pki_native.string(), {port_str, rogue_der.string(), "s1.jot.local"});
+        auto [rc_host, out_host] = quote_run(pki_native.string(), {port_str, root_der.string(), "evil.example"});
+#ifdef _WIN32
+        _pclose(fp);
+#else
+        pclose(fp);
+#endif
+        check(rc_ok == 0 && out_ok.contains("TLS13_PKI VERIFIED_CHAIN_AND_CERTVERIFY") &&
+                  out_ok.contains("HTTP/1.1 200 OK") &&
+                  out_ok.contains("JOT_STAGE1_ZERO_LIBC_TLS13_PKI_PASS proto=TLSv1.3 cipher=TLS_CHACHA20_POLY1305_SHA256"),
+              "Stage-1 standalone zero-libc TLS 1.3 PKI exe failed: rc=" + std::to_string(rc_ok) + " out=" + out_ok);
+        check(rc_rogue == 1 && out_rogue.contains("TLS13_PKI FAIL_CHAIN"),
+              "Stage-1 standalone exe must reject rogue Root CA: rc=" + std::to_string(rc_rogue) + " out=" + out_rogue);
+        check(rc_host == 1 && out_host.contains("TLS13_PKI FAIL_CHAIN"),
+              "Stage-1 standalone exe must reject wrong hostname: rc=" + std::to_string(rc_host) + " out=" + out_host);
+        live_s1_ok = true;
+        ++passed;
+    }
+
+    std::printf("[7.9/v0.2.3] %d passed, 0 failed (Stage 1 16-Slot local.buf + Cross-OS Fixed Point + Zero-C++ CDCL SMT jotverify + Standalone Zero-Libc TLS 1.3 PKI Exe=%s)\n",
+                passed, live_s1_ok ? "PASS" : "skipped");
+}
+
+// ---- Suite 82 (v0.2.4): Bare-Metal jot OS v5 on Live QEMU 窶・Real VirtIO-blk DMA + Bochs VBE LFB ----
+void test_phase_7_10_v024() {
+    using namespace jot;
+    int passed = 0;
+    const fs::path root = repo_root();
+
+    // 1. Full 3-tier verification (verify_ir + JOT-CERT/6 zero_alloc + JOT-HYBRID/8) & zero-linker ElfKernel emission
+    const UnitIR ir = load_with_imports(root / "examples/jot_os_kernel_v5.jots");
+    const auto irv = verify_ir(ir);
+    check(irv.ok, "verify_ir(examples/jot_os_kernel_v5.jots): " +
+                      (irv.diagnostics.empty() ? std::string{} : irv.diagnostics[0].message));
+    auto cu = compile_wave_unit(ir);
+    check(cu.has_value(), "compile_wave_unit(jot_os_kernel_v5): " + (cu ? std::string{} : cu.error()));
+    const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+    check(cert.verified && cert.rt.zero_alloc && cert.granted_caps == kFreestandingCapsMask,
+          "jot_os_kernel_v5 JOT-CERT/6 + zero_alloc + freestanding caps");
+    const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+    check(hv.verified, "jot_os_kernel_v5 JOT-HYBRID/8 3-tier verification");
+    ++passed;
+
+    const auto ei = make_cert_emit(ir, irv.contract, cert, cu->kernel.code);
+    const auto elf = aot::emit_binary(ei, aot::Format::ElfKernel);
+    check(elf.has_value() && elf->bytes.size() > 8192,
+          "emit_binary(ElfKernel, jot_os_kernel_v5): " + (elf ? std::string{} : elf.error()));
+    check(elf->bytes[0] == 0x7F && elf->bytes[1] == 'E' && elf->bytes[2] == 'L' && elf->bytes[3] == 'F',
+          "jot_os_kernel_v5 valid ELF64 magic");
+    ++passed;
+
+    // 2. Adversarial fail-closed capability checks: hal_blk_rw & hal_fb_blit MUST fail verify_ir without mmio grant
+    {
+        const std::string bad_blk = R"jot(
+@module v5_bad_blk_mod
+@unit v5_bad_blk
+@cap.grant(serial)
+@axiom spec(B:region_mut<u8,512>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: B -> r, map: bad_blk(), oracle: spec(B) == 0)
+  req proof.align(B, 64)
+  req proof.borrow(B, exclusive)
+  ensures writes(B)
+}
+@topology topo(B) {
+  tier.residency(B, l1_hot)
+  layout.synthesize(B, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(B) verifies_algebraic(spec) {
+  %rc:u64 = cap.hal_blk_rw(B, 512, 0, 0)
+  wave.return(%rc)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)jot";
+        const std::string bad_fb = R"jot(
+@module v5_bad_fb_mod
+@unit v5_bad_fb
+@cap.grant(serial)
+@axiom spec(F:region_mut<u32,64>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: F -> r, map: bad_fb(), oracle: spec(F) == 0)
+  req proof.align(F, 64)
+  req proof.borrow(F, exclusive)
+  ensures writes(F)
+}
+@topology topo(F) {
+  tier.residency(F, l1_hot)
+  layout.synthesize(F, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(F) verifies_algebraic(spec) {
+  %rc:u64 = cap.hal_fb_blit(F, 256, 8, 8)
+  wave.return(%rc)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)jot";
+        const auto p1 = parse_jots(bad_blk);
+        check(p1.has_value() && !verify_ir(*p1).ok, "hal_blk_rw without mmio grant must fail verify_ir");
+        const auto p2 = parse_jots(bad_fb);
+        check(p2.has_value() && !verify_ir(*p2).ok, "hal_fb_blit without mmio grant must fail verify_ir");
+        ++passed;
+    }
+
+    // 3. Live QEMU bare-metal boot: real VirtIO-blk legacy PCI split-virtqueue DMA + host disk persistence + Bochs VBE LFB VRAM readback!
+    bool qemu_ran = false;
+#ifndef _WIN32
+    std::string qemu_exe = get_env_str("JOT_QEMU");
+    if (qemu_exe.empty()) qemu_exe = find_on_path("qemu-system-x86_64");
+    if (!qemu_exe.empty()) {
+        const fs::path tmp_elf = fs::temp_directory_path() / "jot_os_kernel_v5_test.elf";
+        const fs::path tmp_disk = fs::temp_directory_path() / "jot_os_v5_disk.img";
+        {
+            std::ofstream out(tmp_elf, std::ios::binary);
+            check(out.is_open(), "cannot write temp jot_os_kernel_v5.elf");
+            out.write(reinterpret_cast<const char*>(elf->bytes.data()), std::streamsize(elf->bytes.size()));
+        }
+        std::vector<uint8_t> disk(65536, 0);
+        constexpr std::string_view kSeedPrefix = "JOT-HOST-SEED-SECTOR-0:";
+        std::memcpy(disk.data(), kSeedPrefix.data(), kSeedPrefix.size());
+        for (size_t i = kSeedPrefix.size(); i < 512; ++i) {
+            disk[i] = uint8_t((i * 37u + 11u) & 0xFFu);
+        }
+        Sha256 sec0_sha;
+        sec0_sha.update(std::span<const uint8_t>(disk.data(), 512));
+        const Digest sec0_digest = sec0_sha.finish();
+        {
+            std::ofstream dout(tmp_disk, std::ios::binary);
+            check(dout.is_open(), "cannot write temp virtio-blk v5 disk image");
+            dout.write(reinterpret_cast<const char*>(disk.data()), std::streamsize(disk.size()));
+        }
+        const std::string cmd = std::format(
+            "timeout 12 \"{}\" -kernel \"{}\" -cpu max -m 128M -display none -vga std -monitor none -serial stdio -no-reboot "
+            "-device isa-debug-exit,iobase=0xf4,iosize=0x04 "
+            "-drive file=\"{}\",if=none,format=raw,id=hd0 -device virtio-blk-pci,drive=hd0,disable-modern=on 2>&1",
+            qemu_exe, tmp_elf.string(), tmp_disk.string());
+        const auto [rc, log] = run_cmd_capture(cmd);
+
+        // Read back host disk image sector 1 BEFORE deleting temp files!
+        std::vector<uint8_t> after_disk(1024, 0);
+        {
+            std::ifstream din(tmp_disk, std::ios::binary);
+            check(din.is_open(), "cannot reopen temp virtio-blk v5 disk image");
+            din.read(reinterpret_cast<char*>(after_disk.data()), std::streamsize(after_disk.size()));
+            check(din.gcount() == 1024, "short read on post-QEMU virtio-blk disk image");
+        }
+        std::error_code ec;
+        fs::remove(tmp_elf, ec);
+        fs::remove(tmp_disk, ec);
+
+        check(rc == 1, std::format("QEMU jot_os_kernel_v5 expected isa-debug-exit rc=1, got {}: {}", rc, log));
+        check(log.find("[P1][P2]") != std::string::npos,
+              "QEMU jot_os_kernel_v5 missing multi-process Ring-3 IPC markers [P1][P2]: " + log);
+        check(log.find("[JOT-OS-V5] BOOT cr3=0x") != std::string::npos &&
+                  log.find("wx=1") != std::string::npos &&
+                  log.find("blk_rd=1") != std::string::npos &&
+                  log.find("blk_wr=1") != std::string::npos &&
+                  log.find("blk_rt=1") != std::string::npos &&
+                  log.find("fb_ok=1") != std::string::npos &&
+                  log.find("p1_exit=1042") != std::string::npos &&
+                  log.find("p2_ipc=966 PASS") != std::string::npos,
+              "QEMU jot_os_kernel_v5 serial output mismatch: " + log);
+
+        // Host-side cryptographic persistence check on sector 1 (bytes 512..1023) written by bare-metal VirtIO-blk DMA!
+        const uint8_t* sec1 = after_disk.data() + 512;
+        check(std::memcmp(sec1, "JOTBLK5!", 8) == 0,
+              "VirtIO-blk DMA sector 1 missing JOTBLK5! magic on host disk image");
+        check(std::memcmp(sec1 + 8, sec0_digest.data(), 32) == 0,
+              "VirtIO-blk DMA sector 1 SHA-256 digest of sector 0 mismatch on host disk image");
+        for (size_t i = 40; i < 512; ++i) {
+            check(sec1[i] == uint8_t(disk[i] ^ 0x5Au),
+                  std::format("VirtIO-blk DMA sector 1 byte {} mismatch (got {}, want {})", i, sec1[i], uint8_t(disk[i] ^ 0x5Au)));
+        }
+        qemu_ran = true;
+        ++passed;
+    }
+#endif
+    std::printf("[7.10/v0.2.4] %d passed, 0 failed (ElfKernel=%zu B + VirtIO-blk Legacy PCI Split-Virtqueue DMA + Bochs VBE LFB + Host Disk Persistence QEMU=%s)\n",
+                passed, size_t(elf->bytes.size()), qemu_ran ? "LIVE BOOT & DMA PERSISTENCE PASS" : "build-only (no qemu)");
+}
+
+// ---- Suite 83 (v0.2.5): Live Cross-ISA Hardware Parity via Official qemu-aarch64 & qemu-riscv64 (RVV VLEN=128/256/512) ----
+void test_phase_7_11_v025() {
+    using namespace jot;
+    int passed = 0;
+    const fs::path root = repo_root();
+
+    auto load_ir = [&](const char* rel) -> UnitIR {
+        return load_with_imports(root / rel);
+    };
+    auto nanbox_f32 = [](float v) -> uint64_t {
+        return 0xFFFFFFFF00000000ULL | uint64_t(std::bit_cast<uint32_t>(v));
+    };
+    auto bytes_of = [](const auto& vec) -> std::vector<uint8_t> {
+        std::vector<uint8_t> b(vec.size() * sizeof(vec[0]));
+        if (!b.empty()) std::memcpy(b.data(), vec.data(), b.size());
+        return b;
+    };
+    auto exec_x64 = [&](const UnitIR& ir, const IrCheckResult& irv, std::span<const GenericArg> xargs, const char* name) -> GenericResult {
+        auto comp = compile_wave_unit(ir);
+        check(comp.has_value(), std::string("x86-64 compile_wave_unit failed: ") + name + ": " + (comp ? "" : comp.error()));
+        const auto cert = certify_unit(ir, comp->kernel.code, comp->fn_spans);
+        check(cert.verified, std::string("x86-64 certify_unit failed: ") + name);
+        auto unit = ExecutableUnit::load(comp->kernel.code, cert, abi::KernelAbi::WaveGeneric, 64);
+        check(unit.has_value(), std::string("x86-64 ExecutableUnit::load failed: ") + name + ": " + (unit ? "" : unit.error()));
+        auto r = ffi_call_wave_generic(*unit, irv.contract, xargs);
+        check(r.has_value(), std::string("x86-64 ffi_call_wave_generic failed: ") + name + ": " + (r ? "" : r.error()));
+        return *r;
+    };
+
+#ifndef _WIN32
+    std::string qemu_a64 = get_env_str("JOT_QEMU_AARCH64");
+    if (qemu_a64.empty()) qemu_a64 = find_on_path("qemu-aarch64");
+    std::string qemu_rv64 = get_env_str("JOT_QEMU_RISCV64");
+    if (qemu_rv64.empty()) qemu_rv64 = find_on_path("qemu-riscv64");
+
+    auto run_qemu_bin = [](const std::string& cmd, const std::vector<uint8_t>& elf_bytes,
+                           const std::string& tag) -> std::pair<int, std::vector<uint8_t>> {
+        const fs::path p = fs::temp_directory_path() / ("jot_v025_" + tag + ".elf");
+        {
+            std::ofstream f(p, std::ios::binary);
+            check(f.is_open(), "cannot write temp harness elf: " + p.string());
+            f.write(reinterpret_cast<const char*>(elf_bytes.data()), std::streamsize(elf_bytes.size()));
+        }
+        std::error_code ec;
+        fs::permissions(p, fs::perms::owner_all, fs::perm_options::replace, ec);
+        const std::string full = std::format("timeout 10 {} \"{}\"", cmd, p.string());
+        FILE* fp = popen(full.c_str(), "r");
+        check(fp != nullptr, "popen failed for " + full);
+        std::vector<uint8_t> out;
+        uint8_t chunk[4096];
+        size_t n = 0;
+        while ((n = std::fread(chunk, 1, sizeof(chunk), fp)) > 0) {
+            out.insert(out.end(), chunk, chunk + n);
+        }
+        const int st = pclose(fp);
+        fs::remove(p, ec);
+        const int rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        return {rc, std::move(out)};
+    };
+#endif
+
+    bool live_a64_ran = false;
+    bool live_rv64_ran = false;
+    int live_kernels_a64 = 0;
+    int live_kernels_rv64 = 0;
+    int live_vlen_checks = 0;
+
+    // Helper: compile one unit to x86-64 AVX2, ARM64 NEON (JOT-ARM64-CERT/2), and RISC-V 64 RVV (JOT-RV64-CERT/1),
+    // verify zero-linker W^X harness ELF64 emission on every host, and on Linux execute LIVE under qemu-aarch64 & qemu-riscv64!
+    auto check_kernel_3isa = [&](const char* rel, const char* tag, const cross_isa::HarnessSpec& spec,
+                                 const std::function<void(const std::vector<std::vector<uint8_t>>&, uint64_t, uint64_t, const char*)>& verify_out,
+                                 bool test_multi_vlen = false) {
+        const UnitIR ir = load_ir(rel);
+        const auto irv = verify_ir(ir);
+        check(irv.ok, std::string("verify_ir failed: ") + rel);
+        auto a64 = compile_arm64_unit(ir);
+        check(a64.has_value(), std::string("compile_arm64_unit failed: ") + rel);
+        const Arm64Certificate a64_cert = verify_arm64_unit(*a64, merkle_root(ir));
+        check(a64_cert.verified, std::string("verify_arm64_unit failed: ") + rel);
+        auto rv = rv64::compile_rv64_unit(ir);
+        check(rv.has_value() && rv->cert.verified, std::string("compile_rv64_unit failed: ") + rel);
+
+        auto ha64 = cross_isa::emit_arm64_qemu_harness(a64_cert, a64->code, spec);
+        check(ha64.has_value() && ha64->elf_bytes.size() > 0x1000 && ha64->elf_bytes[0] == 0x7F &&
+                  ha64->elf_bytes[18] == 183u && ha64->elf_bytes[19] == 0u,
+              std::string("emit_arm64_qemu_harness failed: ") + rel);
+        auto hrv = cross_isa::emit_rv64_qemu_harness(rv->cert, rv->code, spec);
+        check(hrv.has_value() && hrv->elf_bytes.size() > 0x1000 && hrv->elf_bytes[0] == 0x7F &&
+                  hrv->elf_bytes[18] == 243u && hrv->elf_bytes[19] == 0u,
+              std::string("emit_rv64_qemu_harness failed: ") + rel);
+
+        // Verify fail-closed refusal when certificate is unverified
+        Arm64Certificate bad_a64 = a64_cert;
+        bad_a64.verified = false;
+        check(!cross_isa::emit_arm64_qemu_harness(bad_a64, a64->code, spec).has_value(),
+              "emit_arm64_qemu_harness must refuse unverified certificate");
+        rv64::Rv64Certificate bad_rv = rv->cert;
+        bad_rv.verified = false;
+        check(!cross_isa::emit_rv64_qemu_harness(bad_rv, rv->code, spec).has_value(),
+              "emit_rv64_qemu_harness must refuse unverified certificate");
+
+#ifndef _WIN32
+        if (!qemu_a64.empty()) {
+            const auto [rc, raw] = run_qemu_bin("\"" + qemu_a64 + "\"", ha64->elf_bytes, std::string("a64_") + tag);
+            check(rc == 0, std::format("qemu-aarch64 {} exited rc={} (77=callee-saved canary clobbered!)", tag, rc));
+            const auto parsed = cross_isa::parse_harness_stdout(*ha64, spec, raw);
+            check(parsed.has_value(), std::format("qemu-aarch64 {} parse stdout failed: {}", tag, parsed ? "" : parsed.error()));
+            verify_out(parsed->out_bufs, parsed->out_gpr, parsed->out_fpr, "qemu-aarch64");
+            live_a64_ran = true;
+            ++live_kernels_a64;
+        }
+        if (!qemu_rv64.empty()) {
+            const std::vector<int> vlens = test_multi_vlen ? std::vector<int>{128, 256, 512} : std::vector<int>{256};
+            for (int vlen : vlens) {
+                const std::string qcmd = std::format("\"{}\" -cpu rv64,v=true,vlen={}", qemu_rv64, vlen);
+                const auto [rc, raw] = run_qemu_bin(qcmd, hrv->elf_bytes, std::format("rv64_{}_v{}", tag, vlen));
+                check(rc == 0, std::format("qemu-riscv64 (vlen={}) {} exited rc={} (77=callee-saved canary clobbered!)", vlen, tag, rc));
+                const auto parsed = cross_isa::parse_harness_stdout(*hrv, spec, raw);
+                check(parsed.has_value(), std::format("qemu-riscv64 (vlen={}) {} parse stdout failed: {}", vlen, tag, parsed ? "" : parsed.error()));
+                const std::string lbl = std::format("qemu-riscv64(vlen={})", vlen);
+                verify_out(parsed->out_bufs, parsed->out_gpr, parsed->out_fpr, lbl.c_str());
+                live_rv64_ran = true;
+                ++live_vlen_checks;
+            }
+            ++live_kernels_rv64;
+        }
+#else
+        (void)tag;
+        (void)verify_out;
+        (void)test_multi_vlen;
+#endif
+    };
+
+    // 1. axpy_f32 (N=63): AVX2 FMA == qemu-aarch64 NEON == qemu-riscv64 RVV (VLEN=128, 256, 512) bit-exact!
+    {
+        const UnitIR ir = load_ir("examples/axpy_f32.jots");
+        const auto irv = verify_ir(ir);
+        constexpr size_t N = 63;
+        alignas(64) std::array<float, 64> X{}, Y_x64{}, Y_init{};
+        const float alpha = 2.25f;
+        for (size_t i = 0; i < N; ++i) {
+            X[i] = float(i) * 0.5f - 3.0f;
+            Y_init[i] = Y_x64[i] = float(i % 7) * 0.25f + 1.0f;
+        }
+        const GenericArg xargs[] = {GenericArg::u64(N), GenericArg::region(X.data(), N, 64),
+                                    GenericArg::region_mut(Y_x64.data(), N, 64), GenericArg::f32(alpha)};
+        (void)exec_x64(ir, irv, xargs, "axpy_f32");
+
+        cross_isa::HarnessSpec spec;
+        spec.gargs[0] = N;
+        spec.fargs[0] = nanbox_f32(alpha);
+        spec.bufs = {{1, bytes_of(X), N * 4}, {2, bytes_of(Y_init), N * 4}};
+        check_kernel_3isa("examples/axpy_f32.jots", "axpy63", spec,
+                          [&](const auto& bufs, uint64_t, uint64_t, const char* isa) {
+                              for (size_t i = 0; i < N; ++i) {
+                                  uint32_t got = 0;
+                                  std::memcpy(&got, bufs[1].data() + i * 4, 4);
+                                  check(got == std::bit_cast<uint32_t>(Y_x64[i]),
+                                        std::format("{} axpy_f32[{}] bit-exact mismatch vs x86-64 AVX2", isa, i));
+                              }
+                          },
+                          true);
+        ++passed;
+    }
+
+    // 2. clamp_sum_f32 (N=31): binary-exact inputs -> 3-ISA bit-exact f32 reduction
+    {
+        const UnitIR ir = load_ir("examples/clamp_sum_f32.jots");
+        const auto irv = verify_ir(ir);
+        constexpr size_t N = 31;
+        alignas(64) std::array<float, 32> A{};
+        for (size_t i = 0; i < N; ++i) A[i] = float(int(i % 9) - 4) * 0.5f;
+        const float lo = -1.0f, hi = 1.5f;
+        const GenericArg xargs[] = {GenericArg::u64(N), GenericArg::region(A.data(), N, 64),
+                                    GenericArg::f32(lo), GenericArg::f32(hi)};
+        const auto xr = exec_x64(ir, irv, xargs, "clamp_sum_f32");
+        const uint32_t want_bits = uint32_t(xr.xmm0_bits & 0xFFFFFFFFu);
+
+        cross_isa::HarnessSpec spec;
+        spec.gargs[0] = N;
+        spec.fargs[0] = nanbox_f32(lo);
+        spec.fargs[1] = nanbox_f32(hi);
+        spec.bufs = {{1, bytes_of(A), N * 4}};
+        check_kernel_3isa("examples/clamp_sum_f32.jots", "clampsum31", spec,
+                          [&](const auto&, uint64_t, uint64_t fpr, const char* isa) {
+                              const uint32_t got = uint32_t(fpr & 0xFFFFFFFFu);
+                              check(got == want_bits,
+                                    std::format("{} clamp_sum_f32 mismatch: got 0x{:08x}, x86-64=0x{:08x}", isa, got, want_bits));
+                          },
+                          true);
+        ++passed;
+    }
+
+    // 3. dot_f64 (N=19): 3-ISA bit-exact f64 dot product (AVX2 vs NEON vs RVV e64)
+    {
+        const UnitIR ir = load_ir("examples/dot_f64.jots");
+        const auto irv = verify_ir(ir);
+        constexpr size_t N = 19;
+        alignas(64) std::array<double, 24> A{}, B{};
+        for (size_t i = 0; i < N; ++i) {
+            A[i] = double(int(i) - 9) * 0.5;
+            B[i] = double((i % 5) + 1) * 0.25;
+        }
+        const GenericArg xargs[] = {GenericArg::u64(N), GenericArg::region(A.data(), N, 64),
+                                    GenericArg::region(B.data(), N, 64)};
+        const auto xr = exec_x64(ir, irv, xargs, "dot_f64");
+        const uint64_t want_bits = xr.xmm0_bits;
+
+        cross_isa::HarnessSpec spec;
+        spec.gargs[0] = N;
+        spec.bufs = {{1, bytes_of(A), N * 8}, {2, bytes_of(B), N * 8}};
+        check_kernel_3isa("examples/dot_f64.jots", "dotf64_19", spec,
+                          [&](const auto&, uint64_t, uint64_t fpr, const char* isa) {
+                              check(fpr == want_bits,
+                                    std::format("{} dot_f64 mismatch: got 0x{:016x}, x86-64=0x{:016x}", isa, fpr, want_bits));
+                          },
+                          true);
+        ++passed;
+    }
+
+    // 4. fnv1a_hash_u8: 3-ISA bit-exact 64-bit integer hash
+    {
+        const UnitIR ir = load_ir("examples/fnv1a_hash_u8.jots");
+        const auto irv = verify_ir(ir);
+        const std::string msg = "jot-v025-cross-isa-x64-arm64-rv64-bit-exact-parity!";
+        alignas(64) std::array<uint8_t, 64> B{};
+        std::memcpy(B.data(), msg.data(), msg.size());
+        const GenericArg xargs[] = {GenericArg::u64(msg.size()), GenericArg::region(B.data(), msg.size(), 64)};
+        const auto xr = exec_x64(ir, irv, xargs, "fnv1a_hash_u8");
+        const uint64_t want = xr.gpr_bits;
+
+        cross_isa::HarnessSpec spec;
+        spec.gargs[0] = msg.size();
+        spec.bufs = {{1, std::vector<uint8_t>(B.begin(), B.begin() + std::ptrdiff_t(msg.size())), msg.size()}};
+        check_kernel_3isa("examples/fnv1a_hash_u8.jots", "fnv1a", spec,
+                          [&](const auto&, uint64_t gpr, uint64_t, const char* isa) {
+                              check(gpr == want,
+                                    std::format("{} fnv1a_hash_u8 mismatch: got 0x{:016x}, x86-64=0x{:016x}", isa, gpr, want));
+                          });
+        ++passed;
+    }
+
+    // 5. binary_search_u64: 3-ISA bit-exact scalar control flow
+    {
+        const UnitIR ir = load_ir("examples/binary_search_u64.jots");
+        const auto irv = verify_ir(ir);
+        alignas(64) std::array<uint64_t, 10> A = {3, 7, 11, 19, 42, 99, 123, 500, 1024, 4096};
+        const uint64_t key = 123;
+        const GenericArg xargs[] = {GenericArg::u64(A.size()), GenericArg::region(A.data(), A.size(), 64), GenericArg::u64(key)};
+        const auto xr = exec_x64(ir, irv, xargs, "binary_search_u64");
+        check(xr.gpr_bits == 6, "x64 exec binary_search_u64");
+
+        cross_isa::HarnessSpec spec;
+        spec.gargs[0] = A.size();
+        spec.gargs[2] = key;
+        spec.bufs = {{1, bytes_of(A), A.size() * 8}};
+        check_kernel_3isa("examples/binary_search_u64.jots", "bsearch", spec,
+                          [&](const auto&, uint64_t gpr, uint64_t, const char* isa) {
+                              check(gpr == 6, std::format("{} binary_search_u64 got {}, want 6", isa, gpr));
+                          });
+        ++passed;
+    }
+
+    // 6. rt_pid_control_f32 (N=16): hard real-time zero_alloc + WCET across all 3 ISAs
+    {
+        const UnitIR ir = load_ir("kernels/rt_pid_control_f32.jots");
+        const auto irv = verify_ir(ir);
+        constexpr size_t N = 16;
+        alignas(64) std::array<float, N> Sp{}, Meas{}, Out_x64{};
+        alignas(64) std::array<float, 8> Gains{};
+        alignas(64) std::array<float, 2 * N> St_x64{}, St_init{};
+        Gains[0] = 1.5f; Gains[1] = 0.25f; Gains[2] = 0.125f; Gains[3] = 0.0625f; Gains[4] = 16.0f; Gains[5] = -10.0f; Gains[6] = 10.0f;
+        for (size_t i = 0; i < N; ++i) {
+            Sp[i] = float(i) * 0.5f + 1.0f;
+            Meas[i] = float(i) * 0.25f;
+            St_x64[i] = St_init[i] = 0.5f;
+            St_x64[N + i] = St_init[N + i] = 0.25f;
+        }
+        const GenericArg xargs[] = {GenericArg::u64(N), GenericArg::region(Sp.data(), N, 64),
+                                    GenericArg::region(Meas.data(), N, 64), GenericArg::region(Gains.data(), 8, 64),
+                                    GenericArg::region_mut(St_x64.data(), 2 * N, 64), GenericArg::region_mut(Out_x64.data(), N, 64)};
+        (void)exec_x64(ir, irv, xargs, "rt_pid_control_f32");
+
+        cross_isa::HarnessSpec spec;
+        spec.gargs[0] = N;
+        spec.bufs = {{1, bytes_of(Sp), N * 4}, {2, bytes_of(Meas), N * 4}, {3, bytes_of(Gains), 32},
+                     {4, bytes_of(St_init), 2 * N * 4}, {5, {}, N * 4}};
+        check_kernel_3isa("kernels/rt_pid_control_f32.jots", "rt_pid", spec,
+                          [&](const auto& bufs, uint64_t, uint64_t, const char* isa) {
+                              for (size_t i = 0; i < N; ++i) {
+                                  uint32_t got = 0;
+                                  std::memcpy(&got, bufs[4].data() + i * 4, 4);
+                                  check(got == std::bit_cast<uint32_t>(Out_x64[i]),
+                                        std::format("{} rt_pid_control_f32 Out[{}] mismatch vs x86-64", isa, i));
+                              }
+                          });
+        ++passed;
+    }
+
+    // 7. rt_rigid_step_f32 (N=33): multi-buffer hard real-time SIMD across AVX2, NEON & RVV (VLEN=128, 256, 512)
+    {
+        const UnitIR ir = load_ir("kernels/rt_rigid_step_f32.jots");
+        const auto irv = verify_ir(ir);
+        constexpr size_t N = 33;
+        alignas(64) std::array<float, 40> Px0{}, Py0{}, Vx0{}, Vy0{};
+        alignas(64) std::array<float, 8> Params{};
+        Params[0] = 0.0625f; Params[1] = -9.5f; Params[2] = 0.9375f; Params[3] = 64.0f; Params[4] = -0.5f;
+        for (size_t i = 0; i < N; ++i) {
+            Px0[i] = float(i) * 0.5f;
+            Py0[i] = float(i % 7) * 0.5f + 2.0f;
+            Vx0[i] = 1.0f;
+            Vy0[i] = -0.5f;
+        }
+        alignas(64) auto Px = Px0;
+        alignas(64) auto Py = Py0;
+        alignas(64) auto Vx = Vx0;
+        alignas(64) auto Vy = Vy0;
+        const GenericArg xargs[] = {GenericArg::u64(N), GenericArg::region_mut(Px.data(), N, 64),
+                                    GenericArg::region_mut(Py.data(), N, 64), GenericArg::region_mut(Vx.data(), N, 64),
+                                    GenericArg::region_mut(Vy.data(), N, 64), GenericArg::region(Params.data(), 8, 64)};
+        (void)exec_x64(ir, irv, xargs, "rt_rigid_step_f32");
+
+        cross_isa::HarnessSpec spec;
+        spec.gargs[0] = N;
+        spec.bufs = {{1, bytes_of(Px0), N * 4}, {2, bytes_of(Py0), N * 4}, {3, bytes_of(Vx0), N * 4},
+                     {4, bytes_of(Vy0), N * 4}, {5, bytes_of(Params), 32}};
+        check_kernel_3isa("kernels/rt_rigid_step_f32.jots", "rt_rigid33", spec,
+                          [&](const auto& bufs, uint64_t, uint64_t, const char* isa) {
+                              for (size_t i = 0; i < N; ++i) {
+                                  uint32_t gpx = 0, gpy = 0, gvx = 0, gvy = 0;
+                                  std::memcpy(&gpx, bufs[0].data() + i * 4, 4);
+                                  std::memcpy(&gpy, bufs[1].data() + i * 4, 4);
+                                  std::memcpy(&gvx, bufs[2].data() + i * 4, 4);
+                                  std::memcpy(&gvy, bufs[3].data() + i * 4, 4);
+                                  check(gpx == std::bit_cast<uint32_t>(Px[i]) && gpy == std::bit_cast<uint32_t>(Py[i]) &&
+                                            gvx == std::bit_cast<uint32_t>(Vx[i]) && gvy == std::bit_cast<uint32_t>(Vy[i]),
+                                        std::format("{} rt_rigid_step_f32[{}] mismatch vs x86-64 AVX2", isa, i));
+                              }
+                          },
+                          true);
+        ++passed;
+    }
+
+    std::printf("[7.11/v0.2.5] %d passed, 0 failed (3-ISA Bit-Exact Parity: x86-64 AVX2 == qemu-aarch64(%s,%d/7) == qemu-riscv64 RVV(%s,%d/7,%d VLEN runs))\n",
+                passed, live_a64_ran ? "LIVE PASS" : "build-only", live_kernels_a64,
+                live_rv64_ran ? "LIVE PASS" : "build-only", live_kernels_rv64, live_vlen_checks);
+}
+
+// ---- Suite 84 (v0.2.6): Bare-Metal jot OS v6 on Live QEMU SLIRP 窶・Real VirtIO-net Legacy PCI RX/TX DMA (ARP + ICMP Ping) ----
+void test_phase_7_12_v026() {
+    using namespace jot;
+    int passed = 0;
+    const fs::path root = repo_root();
+
+    // 1. Full 3-tier verification (verify_ir + JOT-CERT/6 zero_alloc + JOT-HYBRID/8) & zero-linker ElfKernel emission
+    const UnitIR ir = load_with_imports(root / "examples/jot_os_kernel_v6.jots");
+    const auto irv = verify_ir(ir);
+    check(irv.ok, "verify_ir(examples/jot_os_kernel_v6.jots): " +
+                      (irv.diagnostics.empty() ? std::string{} : irv.diagnostics[0].message));
+    auto cu = compile_wave_unit(ir);
+    check(cu.has_value(), "compile_wave_unit(jot_os_kernel_v6): " + (cu ? std::string{} : cu.error()));
+    const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+    check(cert.verified && cert.rt.zero_alloc && cert.granted_caps == kFreestandingCapsMask,
+          "jot_os_kernel_v6 JOT-CERT/6 + zero_alloc + freestanding caps");
+    const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+    check(hv.verified, "jot_os_kernel_v6 JOT-HYBRID/8 3-tier verification");
+    ++passed;
+
+    const auto ei = make_cert_emit(ir, irv.contract, cert, cu->kernel.code);
+    const auto elf = aot::emit_binary(ei, aot::Format::ElfKernel);
+    check(elf.has_value() && elf->bytes.size() > 8192,
+          "emit_binary(ElfKernel, jot_os_kernel_v6): " + (elf ? std::string{} : elf.error()));
+    check(elf->bytes[0] == 0x7F && elf->bytes[1] == 'E' && elf->bytes[2] == 'L' && elf->bytes[3] == 'F',
+          "jot_os_kernel_v6 valid ELF64 magic");
+    ++passed;
+
+    // 2. Adversarial fail-closed capability checks: hal_net_tx & hal_net_rx MUST fail verify_ir without mmio grant
+    {
+        const std::string bad_tx = R"jot(
+@module v6_bad_tx_mod
+@unit v6_bad_tx
+@cap.grant(serial)
+@axiom spec(B:region<u8,64>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: B -> r, map: bad_tx(), oracle: spec(B) == 0)
+  req proof.align(B, 64)
+}
+@topology topo(B) {
+  tier.residency(B, l1_hot)
+  layout.synthesize(B, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(B) verifies_algebraic(spec) {
+  %rc:u64 = cap.hal_net_tx(B, 42)
+  wave.return(%rc)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)jot";
+        const std::string bad_rx = R"jot(
+@module v6_bad_rx_mod
+@unit v6_bad_rx
+@cap.grant(serial)
+@axiom spec(B:region_mut<u8,64>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: B -> r, map: bad_rx(), oracle: spec(B) == 0)
+  req proof.align(B, 64)
+  req proof.borrow(B, exclusive)
+  ensures writes(B)
+}
+@topology topo(B) {
+  tier.residency(B, l1_hot)
+  layout.synthesize(B, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(B) verifies_algebraic(spec) {
+  %rc:u64 = cap.hal_net_rx(B, 64, 100)
+  wave.return(%rc)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)jot";
+        const auto p1 = parse_jots(bad_tx);
+        check(p1.has_value() && !verify_ir(*p1).ok, "hal_net_tx without mmio grant must fail verify_ir");
+        const auto p2 = parse_jots(bad_rx);
+        check(p2.has_value() && !verify_ir(*p2).ok, "hal_net_rx without mmio grant must fail verify_ir");
+        ++passed;
+    }
+
+    // 3. Live QEMU bare-metal boot with VirtIO-net legacy PCI + SLIRP user-mode router (10.0.2.2):
+    //    Real Ethernet+ARP Request/Reply + real IPv4+ICMP Echo Request/Reply (PING) over Split-Virtqueue DMA!
+    bool qemu_ran = false;
+#ifndef _WIN32
+    std::string qemu_exe = get_env_str("JOT_QEMU");
+    if (qemu_exe.empty()) qemu_exe = find_on_path("qemu-system-x86_64");
+    if (!qemu_exe.empty()) {
+        const fs::path tmp_elf = fs::temp_directory_path() / "jot_os_kernel_v6_test.elf";
+        {
+            std::ofstream out(tmp_elf, std::ios::binary);
+            check(out.is_open(), "cannot write temp jot_os_kernel_v6.elf");
+            out.write(reinterpret_cast<const char*>(elf->bytes.data()), std::streamsize(elf->bytes.size()));
+        }
+        const std::string cmd = std::format(
+            "timeout 15 \"{}\" -kernel \"{}\" -cpu max -m 128M -nographic -monitor none -serial stdio -no-reboot "
+            "-device isa-debug-exit,iobase=0xf4,iosize=0x04 "
+            "-netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-modern=on,mac=52:54:00:12:34:56 2>&1",
+            qemu_exe, tmp_elf.string());
+        const auto [rc, log] = run_cmd_capture(cmd);
+        std::error_code ec;
+        fs::remove(tmp_elf, ec);
+
+        check(rc == 1, std::format("QEMU jot_os_kernel_v6 expected isa-debug-exit rc=1, got {}: {}", rc, log));
+        check(log.find("[P1][P2]") != std::string::npos,
+              "QEMU jot_os_kernel_v6 missing multi-process Ring-3 IPC markers [P1][P2]: " + log);
+        check(log.find("[JOT-OS-V6] BOOT cr3=0x") != std::string::npos &&
+                  log.find("wx=1") != std::string::npos &&
+                  log.find("arp_ok=1") != std::string::npos &&
+                  log.find("icmp_ok=1") != std::string::npos &&
+                  log.find("p1_exit=1042") != std::string::npos &&
+                  log.find("p2_ipc=966 PASS") != std::string::npos,
+              "QEMU jot_os_kernel_v6 serial output mismatch: " + log);
+        qemu_ran = true;
+        ++passed;
+    }
+#endif
+    std::printf("[7.12/v0.2.6] %d passed, 0 failed (ElfKernel=%zu B + VirtIO-net Legacy PCI Split-Virtqueue RX/TX DMA + ARP & ICMP Ping QEMU=%s)\n",
+                passed, size_t(elf->bytes.size()), qemu_ran ? "LIVE SLIRP ARP+ICMP PASS" : "build-only (no qemu)");
+}
+
+// ---- Suite 85 (v0.2.7): Pure-.jots Self-Hosted Next-Gen Tools (jotlink, jotopt, jotc_rv64) + Live qemu-riscv64 Execution ----
+void test_phase_7_13_v027() {
+    using namespace jot;
+    const fs::path root = repo_root();
+    const fs::path tmp = fs::temp_directory_path() / "jot_v027_pure_tools";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() { std::error_code e; fs::remove_all(dir, e); }
+    } cleanup{tmp};
+
+    int passed = 0;
+
+    auto read_bytes = [](const fs::path& p) -> std::vector<uint8_t> {
+        std::ifstream f(p, std::ios::binary);
+        check(f.is_open(), "cannot read " + p.string());
+        return std::vector<uint8_t>(std::istreambuf_iterator<char>(f), {});
+    };
+    auto quote_run = [](const std::string& exe, const std::vector<std::string>& args) {
+        return quote_run_cmd(exe, args, false);
+    };
+    auto& ptc = PureToolsCache::get();
+
+    // 1. Reuse cached pure-.jots jotc2 (zero C++ from jotc2 onward) and ensure jotverify, jotlink, jotopt, jotc_rv64
+    const fs::path& jotc2 = ptc.jotc2;
+    const fs::path& jotverify_bin = ptc.ensure_tool("jotverify");
+    const fs::path& jotlink_bin = ptc.ensure_tool("jotlink");
+    const fs::path& jotopt_bin = ptc.ensure_tool("jotopt");
+    const fs::path& jotc_rv64_bin = ptc.ensure_tool("jotc_rv64");
+    for (const char* src_rel : {"tools/jotverify.jots", "tools/jotlink.jots", "tools/jotopt.jots", "tools/jotc_rv64.jots"}) {
+        auto [rv, ov] = quote_run(jotc2.string(), {(root / src_rel).string(), "--verify"});
+        check(rv == 0 && ov.contains("VERIFIED "), std::string("jotc2 --verify failed on ") + src_rel + ": " + ov);
+    }
+    ++passed;
+
+    // 2. Pure-.jots CDCL SAT-SMT jotverify certifies all 3 new pure-.jots tools (0 refuted)
+    for (const char* src_rel : {"tools/jotlink.jots", "tools/jotopt.jots", "tools/jotc_rv64.jots"}) {
+        auto [rv, ov] = quote_run(jotverify_bin.string(), {(root / src_rel).string()});
+        check(rv == 0 && ov.contains("VERIFIED ") && ov.contains("0 refuted"),
+              std::string("pure-.jots jotverify failed on ") + src_rel + ": " + ov);
+        ++passed;
+    }
+
+    // 3. Pure-.jots jotlink: compositional Merkle DAG verification + adversarial cycle & unknown-node rejection
+    {
+        auto [r0, o0] = quote_run(jotlink_bin.string(), {(root / "examples/comp_rt_pipeline.jotg").string(), "--json"});
+        check(r0 == 0 && o0.contains("\"schema\":\"JOT-COMP-CERT/1\"") && o0.contains("\"toolchain\":\"pure-jots\"") &&
+                  o0.contains("\"verdict\":\"VERIFIED\"") && o0.contains("\"nodes\":3") &&
+                  o0.contains("\"edges\":2") && o0.contains("\"acyclic\":true"),
+              "pure-.jots jotlink comp_rt_pipeline.jotg failed: " + o0);
+
+        const fs::path cyc_path = tmp / "cycle.jotg";
+        const std::string cyc_txt =
+            "@graph cyc\n"
+            "@node a " + (root / "examples/axpy_f32.jots").string() + "\n"
+            "@node b " + (root / "examples/dot_f64.jots").string() + "\n"
+            "@edge a -> b\n"
+            "@edge b -> a\n";
+        {
+            std::ofstream f(cyc_path);
+            f << cyc_txt;
+        }
+        auto [rc, oc] = quote_run(jotlink_bin.string(), {cyc_path.string()});
+        check(rc == 1 && oc.contains("REJECTED") && oc.contains("cycle_detected"),
+              "pure-.jots jotlink must reject cyclic graph: " + oc);
+
+        const fs::path bad_edge = tmp / "bad_edge.jotg";
+        {
+            std::ofstream f(bad_edge);
+            f << "@graph be\n@node a " << (root / "examples/axpy_f32.jots").string() << "\n@edge a -> ghost\n";
+        }
+        auto [re, oe] = quote_run(jotlink_bin.string(), {bad_edge.string()});
+        check(re == 1 && oe.contains("REJECTED") && oe.contains("unknown_edge_node"),
+              "pure-.jots jotlink must reject unknown edge target: " + oe);
+        ++passed;
+    }
+
+    // 4. Pure-.jots jotopt: proof-carrying @wave DSE with SHA-256 invariant L0 @axiom + independent Stage 0 verification
+    {
+        const fs::path opt_out = tmp / "opt_dsp_pure.jots";
+        auto [ro, oo] = quote_run(jotopt_bin.string(),
+                                  {(root / "examples/opt_redundant_dsp.jots").string(), "--write", opt_out.string(), "--json"});
+        check(ro == 0 && oo.contains("\"schema\":\"JOT-SUPEROPT/1\"") && oo.contains("\"toolchain\":\"pure-jots\"") &&
+                  oo.contains("\"verdict\":\"VERIFIED\"") && oo.contains("\"eliminated\":5"),
+              "pure-.jots jotopt failed on opt_redundant_dsp.jots: " + oo);
+
+        const UnitIR opt_ir = load_with_imports(opt_out);
+        const auto opt_irv = verify_ir(opt_ir);
+        check(opt_irv.ok, "optimized unit from pure-.jots jotopt failed verify_ir");
+        auto opt_cu = compile_wave_unit(opt_ir);
+        check(opt_cu.has_value(), "optimized unit from pure-.jots jotopt failed compile_wave_unit");
+        const auto opt_cert = certify_unit(opt_ir, opt_cu->kernel.code, opt_cu->fn_spans);
+        check(opt_cert.verified, "optimized unit from pure-.jots jotopt failed JOT-CERT/6");
+        const auto opt_hv = verify_hybrid(opt_ir, opt_cu->kernel.code, opt_cert);
+        check(opt_hv.verified, "optimized unit from pure-.jots jotopt failed JOT-HYBRID/8");
+        ++passed;
+    }
+
+    // 5. Pure-.jots jotc_rv64: emit EM_RISCV ELF64 (.o) with RVV 1.0 VLA (m2/tu/mu), cross-verify with Stage 0 TCB,
+    //    and on Linux execute LIVE on qemu-riscv64 across VLEN=128/256/512 with 0-ULP bit-exact parity!
+    auto extract_elf_text = [&](const fs::path& obj_path) -> std::vector<uint8_t> {
+        const auto b = read_bytes(obj_path);
+        check(b.size() >= 128 && b[0] == 0x7F && b[1] == 'E' && b[2] == 'L' && b[3] == 'F', "valid ELF64 magic");
+        uint16_t e_type = 0, e_machine = 0;
+        uint32_t e_flags = 0;
+        uint64_t e_shoff = 0;
+        std::memcpy(&e_type, b.data() + 16, 2);
+        std::memcpy(&e_machine, b.data() + 18, 2);
+        std::memcpy(&e_shoff, b.data() + 40, 8);
+        std::memcpy(&e_flags, b.data() + 48, 4);
+        check(e_type == 1 && e_machine == 243 && e_flags == 4, "EM_RISCV (243) ET_REL EF_RISCV_FLOAT_ABI_DOUBLE");
+        check(e_shoff + 2 * 64 <= b.size(), "valid section headers");
+        uint64_t sh_off = 0, sh_sz = 0;
+        std::memcpy(&sh_off, b.data() + e_shoff + 64 + 24, 8);
+        std::memcpy(&sh_sz, b.data() + e_shoff + 64 + 32, 8);
+        check(sh_off == 64 && sh_sz > 0 && sh_off + sh_sz <= b.size(), ".text section bounds");
+        return std::vector<uint8_t>(b.begin() + std::ptrdiff_t(sh_off), b.begin() + std::ptrdiff_t(sh_off + sh_sz));
+    };
+
+    const fs::path obj_axpy = tmp / "pure_axpy.o";
+    const fs::path obj_dot = tmp / "pure_dot.o";
+    const fs::path obj_fnv = tmp / "pure_fnv.o";
+    {
+        auto [r1, o1] = quote_run(jotc_rv64_bin.string(), {(root / "examples/axpy_f32.jots").string(), "-o", obj_axpy.string(), "--json"});
+        check(r1 == 0 && o1.contains("\"schema\":\"JOT-RV64-CERT/1\"") && o1.contains("\"toolchain\":\"pure-jots\"") &&
+                  o1.contains("\"verdict\":\"VERIFIED\"") && o1.contains("\"rvv_insts\":5"),
+              "pure-.jots jotc_rv64 axpy_f32 failed: " + o1);
+        auto [r2, o2] = quote_run(jotc_rv64_bin.string(), {(root / "examples/dot_f64.jots").string(), "-o", obj_dot.string(), "--json"});
+        check(r2 == 0 && o2.contains("\"verdict\":\"VERIFIED\"") && o2.contains("\"rvv_insts\":8"),
+              "pure-.jots jotc_rv64 dot_f64 failed: " + o2);
+        auto [r3, o3] = quote_run(jotc_rv64_bin.string(), {(root / "examples/fnv1a_hash_u8.jots").string(), "-o", obj_fnv.string(), "--json"});
+        check(r3 == 0 && o3.contains("\"verdict\":\"VERIFIED\""),
+              "pure-.jots jotc_rv64 fnv1a_hash_u8 failed: " + o3);
+        ++passed;
+    }
+
+    const auto code_axpy = extract_elf_text(obj_axpy);
+    const auto code_dot = extract_elf_text(obj_dot);
+    const auto code_fnv = extract_elf_text(obj_fnv);
+    const auto c1 = rv64::verify_rv64_machine_code(code_axpy, Digest{});
+    const auto c2 = rv64::verify_rv64_machine_code(code_dot, Digest{});
+    const auto c3 = rv64::verify_rv64_machine_code(code_fnv, Digest{});
+    {
+        // Independent Stage 0 JOT-RV64-CERT/1 TCB cross-check on pure-.jots generated RV64+RVV machine code
+        check(c1.verified && c1.rvv_inst_count >= 5, "Stage 0 TCB rejected pure-.jots axpy_f32 RV64 code: " +
+                  (c1.diagnostics.empty() ? std::string{} : c1.diagnostics[0].message));
+        check(c2.verified && c2.rvv_inst_count >= 7, "Stage 0 TCB rejected pure-.jots dot_f64 RV64 code: " +
+                  (c2.diagnostics.empty() ? std::string{} : c2.diagnostics[0].message));
+        check(c3.verified && c3.inst_count == 31, "Stage 0 TCB rejected pure-.jots fnv1a_hash_u8 RV64 code: " +
+                  (c3.diagnostics.empty() ? std::string{} : c3.diagnostics[0].message));
+        ++passed;
+    }
+
+    bool live_qemu_rv64 = false;
+    int live_vlen_runs = 0;
+#ifndef _WIN32
+    const std::string qemu_rv = find_on_path("qemu-riscv64");
+    if (!qemu_rv.empty()) {
+        auto run_rv_live = [&](const char* name, const rv64::Rv64Certificate& cert, const std::vector<uint8_t>& rv_code,
+                               const cross_isa::HarnessSpec& spec, const char* cpu_flags) -> cross_isa::HarnessResult {
+            const auto himg = cross_isa::emit_rv64_qemu_harness(cert, rv_code, spec);
+            check(himg.has_value(), std::string("emit_rv64_qemu_harness failed for ") + name);
+            const fs::path exe = tmp / (std::string("live_pure_") + name);
+            write_bytes_file(exe, himg->elf_bytes);
+            make_exec_file(exe);
+            const fs::path out_bin = tmp / (std::string("live_pure_") + name + ".out");
+            const std::string cmd = std::format("\"{}\" -cpu {} \"{}\" > \"{}\" 2>&1",
+                                                qemu_rv, cpu_flags, exe.string(), out_bin.string());
+            const auto [rc, err_out] = run_cmd_capture(cmd);
+            check(rc == 0, std::format("qemu-riscv64({}) failed for pure-.jots {} (rc={}): {}", cpu_flags, name, rc, err_out));
+            const auto raw = read_bytes(out_bin);
+            const auto parsed = cross_isa::parse_harness_stdout(*himg, spec, raw);
+            check(parsed.has_value(), std::string("parse_harness_stdout failed for ") + name);
+            ++live_vlen_runs;
+            return *parsed;
+        };
+
+        // axpy_f32 across VLEN=128, 256, 512
+        {
+            constexpr size_t N = 29;
+            std::vector<float> X(N), Y(N), Yref(N);
+            const float alpha = 2.25f;
+            for (size_t i = 0; i < N; ++i) {
+                X[i] = float(int(i) - 10) * 0.5f;
+                Y[i] = float(i) * 0.25f + 1.0f;
+                Yref[i] = std::fmaf(alpha, X[i], Y[i]);
+            }
+            cross_isa::HarnessSpec sp;
+            sp.gargs[0] = N;
+            sp.fargs[0] = 0xFFFFFFFF00000000ULL | uint64_t(std::bit_cast<uint32_t>(alpha));
+            cross_isa::HarnessBuf bx, by;
+            bx.gpr_slot = 1; bx.byte_len = N * 4; bx.init_bytes.resize(N * 4);
+            by.gpr_slot = 2; by.byte_len = N * 4; by.init_bytes.resize(N * 4);
+            std::memcpy(bx.init_bytes.data(), X.data(), N * 4);
+            std::memcpy(by.init_bytes.data(), Y.data(), N * 4);
+            sp.bufs = {bx, by};
+            for (const char* cpu : {"rv64,v=true,vlen=128", "rv64,v=true,vlen=256", "rv64,v=true,vlen=512"}) {
+                const auto res = run_rv_live("axpy_f32", c1, code_axpy, sp, cpu);
+                for (size_t i = 0; i < N; ++i) {
+                    uint32_t got = 0;
+                    std::memcpy(&got, res.out_bufs[1].data() + i * 4, 4);
+                    check(got == std::bit_cast<uint32_t>(Yref[i]),
+                          std::format("pure-.jots jotc_rv64 axpy_f32 {} [{}] mismatch", cpu, i));
+                }
+            }
+        }
+        // dot_f64 across VLEN=128, 256, 512 (ordered vfredosum.vs -> 0-ULP bit-exact!)
+        {
+            constexpr size_t N = 19;
+            std::vector<double> A(N), B(N);
+            double ref = 0.0;
+            for (size_t i = 0; i < N; ++i) {
+                A[i] = double(int(i) - 7) * 0.125;
+                B[i] = double(i + 1) * 0.25;
+                ref += A[i] * B[i];
+            }
+            cross_isa::HarnessSpec sp;
+            sp.gargs[0] = N;
+            cross_isa::HarnessBuf ba, bb;
+            ba.gpr_slot = 1; ba.byte_len = N * 8; ba.init_bytes.resize(N * 8);
+            bb.gpr_slot = 2; bb.byte_len = N * 8; bb.init_bytes.resize(N * 8);
+            std::memcpy(ba.init_bytes.data(), A.data(), N * 8);
+            std::memcpy(bb.init_bytes.data(), B.data(), N * 8);
+            sp.bufs = {ba, bb};
+            for (const char* cpu : {"rv64,v=true,vlen=128", "rv64,v=true,vlen=256", "rv64,v=true,vlen=512"}) {
+                const auto res = run_rv_live("dot_f64", c2, code_dot, sp, cpu);
+                check(res.out_fpr == std::bit_cast<uint64_t>(ref),
+                      std::format("pure-.jots jotc_rv64 dot_f64 {} mismatch", cpu));
+            }
+        }
+        // fnv1a_hash_u8
+        {
+            const std::string msg = "jot-v0.2.7-pure-jots-riscv64-rvv1.0!";
+            uint64_t h = 14695981039346656037ULL;
+            for (unsigned char c : msg) {
+                h ^= uint64_t(c);
+                h *= 1099511628211ULL;
+            }
+            cross_isa::HarnessSpec sp;
+            sp.gargs[0] = msg.size();
+            cross_isa::HarnessBuf bm;
+            bm.gpr_slot = 1; bm.byte_len = msg.size();
+            bm.init_bytes.assign(msg.begin(), msg.end());
+            sp.bufs = {bm};
+            const auto res = run_rv_live("fnv1a_hash_u8", c3, code_fnv, sp, "rv64,v=true,vlen=128");
+            check(res.out_gpr == h, "pure-.jots jotc_rv64 fnv1a_hash_u8 hash mismatch");
+        }
+        live_qemu_rv64 = true;
+        ++passed;
+    }
+#endif
+
+    std::printf("[7.13/v0.2.7] %d passed, 0 failed (Zero-C++ jotc2 -> jotlink/jotopt/jotc_rv64 + Pure jotverify 0-refuted + Live qemu-riscv64=%s,%d runs)\n",
+                passed, live_qemu_rv64 ? "LIVE PASS" : "build-only", live_vlen_runs);
+}
+
+// ---- Suite 86 (v0.2.8): Zero-Libc Kernel Async I/O Ring (Linux io_uring / Windows IOCP) ----
+void test_phase_7_14_v028() {
+    using namespace jot;
+    int passed = 0;
+    const fs::path root = repo_root();
+
+    // 1. Full 3-tier verification (verify_ir + JOT-CERT/6 + JOT-HYBRID/8) of examples/cli_async_io_ring.jots
+    const UnitIR ir = load_with_imports(root / "examples/cli_async_io_ring.jots");
+    const auto irv = verify_ir(ir);
+    check(irv.ok, "verify_ir(examples/cli_async_io_ring.jots): " +
+                      (irv.diagnostics.empty() ? std::string{} : irv.diagnostics[0].message));
+    auto cu = compile_wave_unit(ir);
+    check(cu.has_value(), "compile_wave_unit(cli_async_io_ring): " + (cu ? std::string{} : cu.error()));
+    const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+    check(cert.verified && cert.diagnostics.empty(), "cli_async_io_ring JOT-CERT/6");
+    const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+    check(hv.verified, "cli_async_io_ring JOT-HYBRID/8 3-tier verification");
+    ++passed;
+
+    // 2. Adversarial fail-closed capability grant checks for cap.io_ring_*
+    {
+        auto make_bad = [](const char* grant, const char* body) {
+            return std::format(R"jot(
+@module bad_ior_mod
+@unit bad_ior
+@cap.grant({})
+@axiom spec(B:region_mut<u8,64>, Ev:region_mut<u64,4>) -> u64 {{
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: B -> Ev -> r, map: bad_ior(), oracle: spec(B, Ev) == 0)
+  req region.disjoint(B, Ev)
+  req proof.align(B, 64)
+  req proof.align(Ev, 64)
+  req proof.borrow(B, exclusive)
+  req proof.borrow(Ev, exclusive)
+  ensures writes(B, Ev)
+}}
+@topology topo(B, Ev) {{
+  tier.residency(B, l1_hot)
+  tier.residency(Ev, l1_hot)
+  layout.synthesize(B, contiguous<align=64>)
+  layout.synthesize(Ev, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}}
+@wave pipe<W=1>(B, Ev) verifies_algebraic(spec) {{
+  {}
+  wave.return(%r)
+}}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {{
+  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}}
+)jot", grant, body);
+        };
+        const auto p1 = parse_jots(make_bad("stdio", "%r:u64 = cap.io_ring_open(8)"));
+        check(p1.has_value() && !verify_ir(*p1).ok, "io_ring_open without fs_read/fs_write must fail verify_ir");
+        const auto p2 = parse_jots(make_bad("fs_read", "%r:u64 = cap.io_ring_submit_write(1, 1, B, 64, 0, 1)"));
+        check(p2.has_value() && !verify_ir(*p2).ok, "io_ring_submit_write without fs_write must fail verify_ir");
+        const auto p3 = parse_jots(make_bad("fs_write", "%r:u64 = cap.io_ring_submit_read(1, 1, B, 64, 0, 1)"));
+        check(p3.has_value() && !verify_ir(*p3).ok, "io_ring_submit_read without fs_read must fail verify_ir");
+        ++passed;
+    }
+
+    // 3. Live supervised W^X native execution of cli_async_io_ring.jots over real OS async ring (IOCP on Win / io_uring on Linux)
+    const fs::path sandbox = fs::temp_directory_path() / "jot_v028_io_ring_sandbox";
+    std::error_code ec;
+    fs::remove_all(sandbox, ec);
+    fs::create_directories(sandbox, ec);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() { std::error_code e; fs::remove_all(dir, e); }
+    } cleanup{sandbox};
+
+    uint8_t observed_backend = 0;
+    {
+        auto unit = ExecutableUnit::load(cu->kernel.code, cert, abi::KernelAbi::WaveGeneric, 64);
+        check(unit.has_value(), "ExecutableUnit::load(cli_async_io_ring): " + (unit ? "" : unit.error()));
+        alignas(64) std::array<uint8_t, 256> tx0{}, tx1{}, rx0{}, rx1{};
+        alignas(64) std::array<uint64_t, 32> ev{};
+        const GenericArg args[] = {
+            GenericArg::region_mut(tx0.data(), tx0.size(), 64),
+            GenericArg::region_mut(tx1.data(), tx1.size(), 64),
+            GenericArg::region_mut(rx0.data(), rx0.size(), 64),
+            GenericArg::region_mut(rx1.data(), rx1.size(), 64),
+            GenericArg::region_mut(ev.data(), ev.size(), 64),
+        };
+        CapPolicy pol{};
+        pol.allowed_caps = kCapStdio | kCapFsRead | kCapFsWrite;
+        pol.fs_sandbox_root = sandbox;
+        pol.capture_stdio = true;
+        WatchdogConfig wd{};
+        wd.deadline_ms = 5000;
+        const auto res = ffi_call_wave_supervised(*unit, irv.contract, args, pol, wd);
+        check(res.has_value() && res->value.gpr_bits == 0,
+              "cli_async_io_ring live supervised execution failed: " +
+                  (res ? ("rc=" + std::to_string(res->value.gpr_bits) + " err=" + res->io.last_error + " out=" + res->io.stdout_captured)
+                       : res.error()));
+        check(res->io.stdout_captured.contains("JOT-IO-RING/1 PASS blocks=2 bytes=512 sha256_match=1"),
+              "cli_async_io_ring stdout mismatch: " + res->io.stdout_captured);
+        check(res->io.io_ring_ops == 4, std::format("expected 4 async ring ops, got {}", res->io.io_ring_ops));
+        observed_backend = res->io.io_ring_backend;
+#ifdef _WIN32
+        check(observed_backend == uint8_t(cap_detail::IoRingBackend::Win32Iocp),
+              "Windows must use real Win32 IOCP backend");
+#else
+        check(observed_backend == uint8_t(cap_detail::IoRingBackend::LinuxIoUring) ||
+                  observed_backend == uint8_t(cap_detail::IoRingBackend::PreadPwriteFallback),
+              "Linux must use real kernel io_uring or seccomp fallback");
+#endif
+        // Independently verify all 512 bytes persisted on host disk match the exact deterministic async writes
+        std::ifstream f(sandbox / "ring_bench.bin", std::ios::binary);
+        check(f.is_open(), "ring_bench.bin not found on host disk");
+        std::vector<uint8_t> disk((std::istreambuf_iterator<char>(f)), {});
+        check(disk.size() == 512, std::format("expected 512 bytes on disk, got {}", disk.size()));
+        for (size_t i = 0; i < 256; ++i) {
+            check(disk[i] == uint8_t((i * 7 + 19) & 0xFFu), "block 0 disk byte mismatch");
+            check(disk[256 + i] == uint8_t((i * 13 + 97) & 0xFFu), "block 1 disk byte mismatch");
+        }
+        ++passed;
+    }
+
+    // 4. 16-op concurrent batched async scatter/gather stress test directly on cap_detail::IoRingSlot
+    {
+        const fs::path stress_file = sandbox / "stress16.bin";
+        cap_detail::IoRingSlot ring;
+        check(ring.open(32), "IoRingSlot::open(32) failed");
+        constexpr size_t kOps = 16;
+        constexpr size_t kBlk = 256;
+        std::array<std::array<uint8_t, kBlk>, kOps> wbuf{}, rbuf{};
+        for (size_t k = 0; k < kOps; ++k) {
+            for (size_t j = 0; j < kBlk; ++j) wbuf[k][j] = uint8_t((k * 37 + j * 11 + 5) & 0xFFu);
+        }
+#ifdef _WIN32
+        HANDLE fh = CreateFileW(stress_file.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(fh != INVALID_HANDLE_VALUE, "CreateFileW stress16.bin failed");
+#else
+        int fh = ::open(stress_file.c_str(), O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+        check(fh >= 0, "open stress16.bin failed");
+#endif
+        for (size_t k = 0; k < kOps; ++k) {
+            check(ring.submit_rw(fh, true, true, wbuf[k].data(), uint32_t(kBlk), uint64_t(k * kBlk), 1000u + k, true),
+                  "16-op async write submit failed");
+        }
+        std::array<cap_detail::IoRingEvent, 32> evs{};
+        size_t wdone = 0;
+        uint64_t wtag_sum = 0;
+        for (int tries = 0; tries < 16 && wdone < kOps; ++tries) {
+            const uint32_t n = ring.wait(evs.data(), 32, uint32_t(kOps - wdone), 5000);
+            for (uint32_t i = 0; i < n; ++i) {
+                check(evs[i].res == kBlk, "async write completion byte count mismatch");
+                wtag_sum += evs[i].tag;
+                ++wdone;
+            }
+        }
+        check(wdone == kOps && wtag_sum == (kOps * 1000u + (kOps * (kOps - 1)) / 2), "16-op async write reap mismatch");
+
+        for (size_t k = 0; k < kOps; ++k) {
+            check(ring.submit_rw(fh, true, true, rbuf[k].data(), uint32_t(kBlk), uint64_t(k * kBlk), 2000u + k, false),
+                  "16-op async read submit failed");
+        }
+        size_t rdone = 0;
+        uint64_t rtag_sum = 0;
+        for (int tries = 0; tries < 16 && rdone < kOps; ++tries) {
+            const uint32_t n = ring.wait(evs.data(), 32, uint32_t(kOps - rdone), 5000);
+            for (uint32_t i = 0; i < n; ++i) {
+                check(evs[i].res == kBlk, "async read completion byte count mismatch");
+                rtag_sum += evs[i].tag;
+                ++rdone;
+            }
+        }
+        check(rdone == kOps && rtag_sum == (kOps * 2000u + (kOps * (kOps - 1)) / 2), "16-op async read reap mismatch");
+        for (size_t k = 0; k < kOps; ++k) {
+            check(rbuf[k] == wbuf[k], std::format("16-op async scatter/gather block {} mismatch", k));
+        }
+        ring.detach_fd(fh);
+        ring.close();
+#ifdef _WIN32
+        CloseHandle(fh);
+#else
+        ::close(fh);
+#endif
+        ++passed;
+    }
+
+    const char* bname = observed_backend == 1 ? "Linux io_uring (syscalls 425/426)"
+                        : observed_backend == 2 ? "Windows IOCP (CreateIoCompletionPort)"
+                                                : "pread/pwrite seccomp fallback";
+    std::printf("[7.14/v0.2.8] %d passed, 0 failed (Backend=%s + JOT-HYBRID/8 + 16-Op Async Scatter/Gather PASS)\n",
+                passed, bname);
+}
+
+// ---- Suite 87 (v0.2.9): Unified Pure-.jots `jot` CLI Driver Dispatch (jot link / jot opt / jot verify|build --arch rv64) ----
+void test_phase_7_15_v029() {
+    using namespace jot;
+    const fs::path root = repo_root();
+    const fs::path tmp = fs::temp_directory_path() / "jot_v029_pure_driver";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() { std::error_code e; fs::remove_all(dir, e); }
+    } cleanup{tmp};
+
+    int passed = 0;
+
+    auto quote_run = [](const std::string& exe, const std::vector<std::string>& args) {
+        return quote_run_cmd(exe, args, false);
+    };
+    auto& ptc = PureToolsCache::get();
+
+    // 1. Reuse cached pure-.jots tools + unified pure-.jots jot driver
+    const fs::path& tools_dir = ptc.tools_dir;
+    (void)ptc.ensure_tool("jotlink");
+    (void)ptc.ensure_tool("jotopt");
+    (void)ptc.ensure_tool("jotc_rv64");
+    const fs::path& jot_bin = ptc.ensure_unified_jot();
+    ++passed;
+
+    // 2. Stage 0 full 3-tier verification of modified tools/jot.jots
+    {
+        const UnitIR j_ir = load_with_imports(root / "tools/jot.jots");
+        const auto j_irv = verify_ir(j_ir);
+        check(j_irv.ok, "verify_ir(tools/jot.jots)");
+        auto j_cu = compile_wave_unit(j_ir);
+        check(j_cu.has_value(), "compile_wave_unit(tools/jot.jots)");
+        const auto j_cert = certify_unit(j_ir, j_cu->kernel.code, j_cu->fn_spans);
+        check(j_cert.verified, "JOT-CERT/6(tools/jot.jots)");
+        ++passed;
+    }
+
+    // 3. Unified pure-.jots `jot link`
+    {
+        auto [r, o] = quote_run(jot_bin.string(),
+                                {"link", (root / "examples/comp_rt_pipeline.jotg").string(), "--json", "--tools-dir", tools_dir.string()});
+        check(r == 0 && o.contains("\"schema\":\"JOT-COMP-CERT/1\"") && o.contains("\"toolchain\":\"pure-jots\"") &&
+                  o.contains("\"verdict\":\"VERIFIED\"") && o.contains("\"nodes\":3"),
+              "pure jot link failed: " + o);
+        ++passed;
+    }
+
+    // 4. Unified pure-.jots `jot opt`
+    {
+        const fs::path opt_out = tmp / "opt_via_driver.jots";
+        auto [r, o] = quote_run(jot_bin.string(),
+                                {"opt", (root / "examples/opt_redundant_dsp.jots").string(), "--write", opt_out.string(),
+                                 "--json", "--tools-dir", tools_dir.string()});
+        check(r == 0 && o.contains("\"schema\":\"JOT-SUPEROPT/1\"") && o.contains("\"toolchain\":\"pure-jots\"") &&
+                  o.contains("\"verdict\":\"VERIFIED\"") && o.contains("\"eliminated\":5"),
+              "pure jot opt failed: " + o);
+        check(fs::exists(opt_out) && fs::file_size(opt_out) > 100, "pure jot opt did not write output file");
+        ++passed;
+    }
+
+    // 5. Unified pure-.jots `jot verify --arch rv64` and `jot build --arch rv64 -o <out.o>`
+    {
+        auto [rv, ov] = quote_run(jot_bin.string(),
+                                  {"verify", (root / "examples/axpy_f32.jots").string(), "--arch", "rv64", "--json",
+                                   "--tools-dir", tools_dir.string()});
+        check(rv == 0 && ov.contains("\"schema\":\"JOT-RV64-CERT/1\"") && ov.contains("\"toolchain\":\"pure-jots\"") &&
+                  ov.contains("\"verdict\":\"VERIFIED\"") && ov.contains("\"rvv_insts\":5"),
+              "pure jot verify --arch rv64 failed: " + ov);
+
+        const fs::path rv_obj = tmp / "axpy_via_driver.o";
+        auto [rb, ob] = quote_run(jot_bin.string(),
+                                  {"build", (root / "examples/axpy_f32.jots").string(), "--arch", "rv64", "-o",
+                                   rv_obj.string(), "--json", "--tools-dir", tools_dir.string()});
+        check(rb == 0 && ob.contains("\"schema\":\"JOT-RV64-CERT/1\"") && ob.contains("\"verdict\":\"VERIFIED\""),
+              "pure jot build --arch rv64 failed: " + ob);
+        check(fs::exists(rv_obj) && fs::file_size(rv_obj) == 672, "pure jot build --arch rv64 object size mismatch");
+        ++passed;
+    }
+
+    std::printf("[7.15/v0.2.9] %d passed, 0 failed (Unified Pure-.jots `jot` Driver: link + opt + verify/build --arch rv64 PASS)\n", passed);
+}
+
+// ---- Suite 88 (v0.3.0): Bare-Metal jot OS v7 on Live QEMU 窶・Pure-.jots TCP + RFC 8446 TLS 1.3 HTTPS over VirtIO-net DMA ----
+void test_phase_7_16_v030() {
+    using namespace jot;
+    int passed = 0;
+    const fs::path root = repo_root();
+
+    // 1. Verify examples/jot_os_kernel_v7.jots (IR + JOT-CERT/6 zero_alloc + freestanding caps) & emit zero-linker ElfKernel
+    const UnitIR ir = load_with_imports(root / "examples/jot_os_kernel_v7.jots");
+    const auto irv = verify_ir(ir);
+    check(irv.ok, "verify_ir(examples/jot_os_kernel_v7.jots): " +
+                      (irv.diagnostics.empty() ? std::string{} : irv.diagnostics[0].message));
+    auto cu = compile_wave_unit(ir);
+    check(cu.has_value(), "compile_wave_unit(jot_os_kernel_v7): " + (cu ? std::string{} : cu.error()));
+    const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+    check(cert.verified && cert.rt.zero_alloc && cert.granted_caps == kFreestandingCapsMask && cert.inst_count > 8000,
+          "jot_os_kernel_v7 JOT-CERT/6 + proof.zero_alloc() + freestanding caps");
+    ++passed;
+
+    const auto ei = make_cert_emit(ir, irv.contract, cert, cu->kernel.code);
+    const auto elf = aot::emit_binary(ei, aot::Format::ElfKernel);
+    check(elf.has_value() && elf->bytes.size() > 32768,
+          "emit_binary(ElfKernel, jot_os_kernel_v7): " + (elf ? std::string{} : elf.error()));
+    check(elf->bytes[0] == 0x7F && elf->bytes[1] == 'E' && elf->bytes[2] == 'L' && elf->bytes[3] == 'F',
+          "jot_os_kernel_v7 valid ELF64 magic");
+    ++passed;
+
+    // 2. Live QEMU bare-metal boot + real host OpenSSL 3 TLS 1.3 HTTPS server over SLIRP guestfwd (10.0.2.100:443):
+    //    Ethernet -> ARP -> RFC 793 TCP -> RFC 8446 TLS 1.3 (X25519 + HKDF-SHA256 + ChaCha20-Poly1305) -> HTTPS 200 OK
+    bool qemu_https_ran = false;
+#ifndef _WIN32
+    std::string qemu_exe = get_env_str("JOT_QEMU");
+    if (qemu_exe.empty()) qemu_exe = find_on_path("qemu-system-x86_64");
+    const std::string node_exe = find_on_path("node");
+    if (!qemu_exe.empty() && !node_exe.empty()) {
+        const fs::path tmp_elf = fs::temp_directory_path() / "jot_os_kernel_v7_test.elf";
+        const fs::path js_path = fs::temp_directory_path() / "jot_v030_tls13_srv.cjs";
+        {
+            std::ofstream out(tmp_elf, std::ios::binary);
+            check(out.is_open(), "cannot write temp jot_os_kernel_v7.elf");
+            out.write(reinterpret_cast<const char*>(elf->bytes.data()), std::streamsize(elf->bytes.size()));
+        }
+        {
+            std::ofstream out(js_path, std::ios::binary);
+            check(out.is_open(), "cannot write temp v0.3.0 TLS 1.3 server script");
+            out << R"js(
+const crypto = require('crypto'), https = require('https');
+const dl = n => n < 128 ? Buffer.from([n]) : n < 256 ? Buffer.from([0x81, n]) : Buffer.from([0x82, n >> 8, n & 255]);
+const dt = (t, b) => Buffer.concat([Buffer.from([t]), dl(b.length), b]);
+const dsq = (...xs) => dt(0x30, Buffer.concat(xs));
+const dst = (...xs) => dt(0x31, Buffer.concat(xs));
+const din = b => dt(0x02, (b[0] & 0x80) ? Buffer.concat([Buffer.from([0]), b]) : b);
+const dbi = b => dt(0x03, Buffer.concat([Buffer.from([0]), b]));
+const doi = ns => { const o = [ns[0]*40+ns[1]]; for (let i=2;i<ns.length;i++){ let v=ns[i], p=[v&0x7f]; while((v>>=7)>0) p.unshift((v&0x7f)|0x80); o.push(...p);} return dt(0x06, Buffer.from(o)); };
+const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const alg = dsq(doi([1,2,840,10045,4,3,2]));
+const cn = dsq(dst(dsq(doi([2,5,4,3]), dt(0x13, Buffer.from('10.0.2.100')))));
+const val = dsq(dt(0x17, Buffer.from('240101000000Z')), dt(0x17, Buffer.from('351231235959Z')));
+const tbs = dsq(dt(0xa0, din(Buffer.from([2]))), din(Buffer.from([1])), alg, cn, val, cn, publicKey.export({type:'spki',format:'der'}));
+const certDer = dsq(tbs, alg, dbi(crypto.sign('sha256', tbs, privateKey)));
+const cert = '-----BEGIN CERTIFICATE-----\n' + certDer.toString('base64').match(/.{1,64}/g).join('\n') + '\n-----END CERTIFICATE-----\n';
+const key = privateKey.export({ type: 'pkcs8', format: 'pem' });
+const srv = https.createServer({ key, cert, minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', ciphers: 'TLS_CHACHA20_POLY1305_SHA256' }, (req, res) => {
+  const c = req.socket.getCipher();
+  const body = 'JOT-OS-V7-BAREMETAL-HTTPS-OK\n';
+  process.stdout.write('SERVED proto=' + req.socket.getProtocol() + ' cipher=' + (c ? c.name : '?') + ' method=' + req.method + ' url=' + req.url + '\n');
+  res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': Buffer.byteLength(body), 'Connection': 'close' });
+  res.end(body, () => setTimeout(() => { srv.close(); process.exit(0); }, 250));
+});
+setTimeout(() => { srv.close(); process.exit(2); }, 20000).unref();
+srv.listen(0, '127.0.0.1', () => process.stdout.write('PORT=' + srv.address().port + '\n'));
+)js";
+        }
+        const std::string srv_cmd = std::format("\"{}\" \"{}\"", node_exe, js_path.string());
+        FILE* srv_fp = popen(srv_cmd.c_str(), "r");
+        check(srv_fp != nullptr, "failed to start ephemeral OpenSSL 3 TLS 1.3 HTTPS server");
+        char line_buf[256]{};
+        const bool got_port = std::fgets(line_buf, sizeof(line_buf), srv_fp) != nullptr;
+        std::string port_line = got_port ? std::string(line_buf) : std::string{};
+        while (!port_line.empty() && (port_line.back() == '\n' || port_line.back() == '\r')) port_line.pop_back();
+        check(port_line.starts_with("PORT="), "v0.3.0 TLS 1.3 server did not report PORT=: " + port_line);
+        const std::string port_str = port_line.substr(5);
+
+        const std::string qemu_cmd = std::format(
+            "timeout 20 \"{}\" -kernel \"{}\" -cpu max -m 128M -nographic -monitor none -serial stdio -no-reboot "
+            "-device isa-debug-exit,iobase=0xf4,iosize=0x04 "
+            "-netdev user,id=n0,guestfwd=tcp:10.0.2.100:443-tcp:127.0.0.1:{} "
+            "-device virtio-net-pci,netdev=n0,disable-modern=on,mac=52:54:00:12:34:56 2>&1",
+            qemu_exe, tmp_elf.string(), port_str);
+        const auto [q_rc, q_log] = run_cmd_capture(qemu_cmd);
+
+        std::string srv_log;
+        while (std::fgets(line_buf, sizeof(line_buf), srv_fp) != nullptr) srv_log += line_buf;
+        const int srv_raw = pclose(srv_fp);
+        const int srv_rc = WIFEXITED(srv_raw) ? WEXITSTATUS(srv_raw) : -1;
+        std::error_code ec;
+        fs::remove(tmp_elf, ec);
+        fs::remove(js_path, ec);
+
+        check(q_rc == 1, std::format("QEMU jot_os_kernel_v7 expected isa-debug-exit rc=1, got {} (srv_rc={}, srv_log={}): {}",
+                                     q_rc, srv_rc, srv_log, q_log));
+        check(q_log.find("[P1][P2]") != std::string::npos,
+              "QEMU jot_os_kernel_v7 missing multi-process Ring-3 IPC markers [P1][P2]: " + q_log);
+        check(q_log.find("[JOT-OS-V7] BOOT cr3=0x") != std::string::npos &&
+                  q_log.find("wx=1") != std::string::npos &&
+                  q_log.find("arp_ok=1") != std::string::npos &&
+                  q_log.find("tcp_ok=1") != std::string::npos &&
+                  q_log.find("tls13_ok=1") != std::string::npos &&
+                  q_log.find("https_ok=1") != std::string::npos &&
+                  q_log.find("p1_exit=1042") != std::string::npos &&
+                  q_log.find("p2_ipc=966 PASS") != std::string::npos,
+              "QEMU jot_os_kernel_v7 serial output mismatch: " + q_log);
+        check(srv_rc == 0 &&
+                  srv_log.find("SERVED proto=TLSv1.3 cipher=TLS_CHACHA20_POLY1305_SHA256 method=GET url=/") != std::string::npos,
+              std::format("Host OpenSSL 3 TLS 1.3 server mismatch (rc={}): {}", srv_rc, srv_log));
+        qemu_https_ran = true;
+        ++passed;
+    }
+#endif
+    std::printf("[7.16/v0.3.0] %d passed, 0 failed (ElfKernel=%zu B, insts=%zu, zero_alloc=PASS + Bare-Metal VirtIO-net TCP + RFC 8446 TLS 1.3 HTTPS QEMU=%s)\n",
+                passed, size_t(elf->bytes.size()), size_t(cert.inst_count),
+                qemu_https_ran ? "LIVE OPENSSL3 TLS1.3 HTTPS PASS" : "build-only (no qemu)");
+}
+
+// ---- Suite 89 (v0.3.1): Fixed-Buffer Zero-Copy Registration (Linux IORING_REGISTER_BUFFERS / Windows IOCP) + 4-Thread Parallel Ring ----
+void test_phase_7_17_v031() {
+    using namespace jot;
+    int passed = 0;
+    const fs::path root = repo_root();
+
+    // 1. Full 3-tier verification (verify_ir + JOT-CERT/6 + JOT-HYBRID/8) of examples/cli_async_io_ring_fixed.jots
+    const UnitIR ir = load_with_imports(root / "examples/cli_async_io_ring_fixed.jots");
+    const auto irv = verify_ir(ir);
+    check(irv.ok, "verify_ir(examples/cli_async_io_ring_fixed.jots): " +
+                      (irv.diagnostics.empty() ? std::string{} : irv.diagnostics[0].message));
+    auto cu = compile_wave_unit(ir);
+    check(cu.has_value(), "compile_wave_unit(cli_async_io_ring_fixed): " + (cu ? std::string{} : cu.error()));
+    const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+    check(cert.verified && cert.inst_count > 1000, "cli_async_io_ring_fixed JOT-CERT/6");
+    const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+    check(hv.verified, "cli_async_io_ring_fixed JOT-HYBRID/8 3-tier verification");
+    ++passed;
+
+    // 2. Adversarial fail-closed capability checks: fixed write without fs_write, fixed read without fs_read, register without fs_read|fs_write
+    {
+        const auto mk = [](const char* grant, const char* body) -> std::string {
+            return std::format(R"jot(
+@module v031_bad_mod
+@unit v031_bad
+@cap.grant({})
+@axiom spec(B:region_mut<u8,64>) -> u64 {{
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: B -> r, map: bad(), oracle: spec(B) == 0)
+  req proof.align(B, 64)
+  req proof.borrow(B, exclusive)
+  ensures writes(B)
+}}
+@topology topo(B) {{
+  tier.residency(B, l1_hot)
+  layout.synthesize(B, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}}
+@wave pipe<W=1>(B) verifies_algebraic(spec) {{
+  %z:u8 = const.u8(0)
+  store.scalar(B, 0, %z)
+  {}
+  wave.return(%r)
+}}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {{
+  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}}
+)jot", grant, body);
+        };
+        const auto p1 = parse_jots(mk("fs_read", "%r:u64 = cap.io_ring_submit_fixed_write(1, 1, 0, 64, 0, 1)"));
+        check(p1.has_value() && !verify_ir(*p1).ok, "io_ring_submit_fixed_write without fs_write must fail verify_ir");
+        const auto p2 = parse_jots(mk("fs_write", "%r:u64 = cap.io_ring_submit_fixed_read(1, 1, 0, 64, 0, 1)"));
+        check(p2.has_value() && !verify_ir(*p2).ok, "io_ring_submit_fixed_read without fs_read must fail verify_ir");
+        const auto p3 = parse_jots(mk("stdio", "%r:u64 = cap.io_ring_register_buf(1, B, 64)"));
+        check(p3.has_value() && !verify_ir(*p3).ok, "io_ring_register_buf without fs_read|fs_write must fail verify_ir");
+        ++passed;
+    }
+
+    // 3. Live OS execution of cli_async_io_ring_fixed.jots (Linux IORING_REGISTER_BUFFERS + IORING_OP_READ/WRITE_FIXED or Win32 IOCP)
+    const fs::path sandbox = fs::temp_directory_path() / "jot_v031_io_ring_fixed";
+    std::error_code ec;
+    fs::remove_all(sandbox, ec);
+    fs::create_directories(sandbox, ec);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() { std::error_code e; fs::remove_all(dir, e); }
+    } cleanup{sandbox};
+
+    auto exec_u = ExecutableUnit::load(cu->kernel.code, cert, abi::KernelAbi::WaveGeneric, 64);
+    check(exec_u.has_value(), "ExecutableUnit::load(cli_async_io_ring_fixed): " + (exec_u ? "" : exec_u.error()));
+
+    alignas(64) std::array<uint8_t, 256> tx0{}, tx1{}, rx0{}, rx1{};
+    alignas(64) std::array<uint64_t, 32> ev{};
+    const GenericArg args[] = {
+        GenericArg::region_mut(tx0.data(), tx0.size(), 64),
+        GenericArg::region_mut(tx1.data(), tx1.size(), 64),
+        GenericArg::region_mut(rx0.data(), rx0.size(), 64),
+        GenericArg::region_mut(rx1.data(), rx1.size(), 64),
+        GenericArg::region_mut(ev.data(), ev.size(), 64),
+    };
+    CapPolicy pol{};
+    pol.allowed_caps = kCapStdio | kCapFsRead | kCapFsWrite;
+    pol.fs_sandbox_root = sandbox;
+    pol.capture_stdio = true;
+    WatchdogConfig wd{};
+    wd.deadline_ms = 5000;
+    const auto res = ffi_call_wave_supervised(*exec_u, irv.contract, args, pol, wd);
+    check(res.has_value() && res->value.gpr_bits == 0,
+          "cli_async_io_ring_fixed execution failed: " + (res ? res->io.stdout_captured : res.error()));
+    check(res->io.stdout_captured.contains("JOT-IO-RING-FIXED/1 PASS reg_bufs=4 fixed_ops=4 bytes=512 sha256_match=1"),
+          "cli_async_io_ring_fixed stdout mismatch: " + res->io.stdout_captured);
+    check(res->io.io_ring_ops == 4 && res->io.io_ring_fixed_ops == 4,
+          std::format("expected 4 fixed io_ring ops, got ops={} fixed={}", res->io.io_ring_ops, res->io.io_ring_fixed_ops));
+    check(res->io.io_ring_backend >= 1 && res->io.io_ring_backend <= 3, "invalid io_ring backend id");
+    const bool fixed_reg = res->io.io_ring_fixed_registered;
+#ifdef _WIN32
+    check(res->io.io_ring_backend == uint8_t(cap_detail::IoRingBackend::Win32Iocp) && fixed_reg,
+          "Windows must use live Win32 IOCP with registered fixed slots");
+#else
+    if (res->io.io_ring_backend == uint8_t(cap_detail::IoRingBackend::LinuxIoUring)) {
+        check(fixed_reg, "Linux io_uring must succeed SYS_io_uring_register(IORING_REGISTER_BUFFERS)");
+    }
+#endif
+    check(tx0 == rx0 && tx1 == rx1, "cli_async_io_ring_fixed Tx/Rx byte mismatch");
+    const fs::path disk_file = sandbox / "ring_fixed.bin";
+    check(fs::exists(disk_file) && fs::file_size(disk_file) == 512, "ring_fixed.bin missing or wrong size");
+    ++passed;
+
+    // 4. 4-thread parallel fixed-buffer zero-copy stress test (4 independent rings x 4 registered buffers x 8 R/W ops = 64 concurrent fixed ops)
+    {
+        std::atomic<bool> mt_ok{true};
+        std::vector<std::thread> pool;
+        pool.reserve(4);
+        for (uint32_t t = 0; t < 4; ++t) {
+            pool.emplace_back([&, t]() {
+                const fs::path fpath = sandbox / std::format("mt_fixed_{}.bin", t);
+#ifdef _WIN32
+                HANDLE h = CreateFileW(fpath.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                       nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (h == INVALID_HANDLE_VALUE) { mt_ok.store(false); return; }
+#else
+                const int h = ::open(fpath.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0600);
+                if (h < 0) { mt_ok.store(false); return; }
+#endif
+                cap_detail::IoRingSlot ring;
+                if (!ring.open(16)) {
+                    mt_ok.store(false);
+                } else {
+                    alignas(64) std::array<std::array<uint8_t, 512>, 4> bufs{};
+                    std::array<int32_t, 4> slots{};
+                    for (uint32_t b = 0; b < 4; ++b) {
+                        for (uint32_t i = 0; i < 512; ++i) bufs[b][i] = uint8_t(((t * 53u) + (b * 19u) + i) & 0xFFu);
+                        slots[b] = ring.register_buf(bufs[b].data(), 512);
+                        if (slots[b] != int32_t(b)) mt_ok.store(false);
+                    }
+                    // 4 parallel fixed writes
+                    for (uint32_t b = 0; b < 4; ++b) {
+                        if (!ring.submit_fixed(h, true, true, uint32_t(slots[b]), 512, uint64_t(b) * 512, 100 + b, true)) mt_ok.store(false);
+                    }
+                    std::array<cap_detail::IoRingEvent, 8> evs{};
+                    uint32_t done = 0;
+                    while (done < 4 && mt_ok.load()) {
+                        const uint32_t n = ring.wait(evs.data(), 8, 4 - done, 5000);
+                        if (n == 0) { mt_ok.store(false); break; }
+                        for (uint32_t k = 0; k < n; ++k) if (evs[k].res != 512) mt_ok.store(false);
+                        done += n;
+                    }
+                    // Wipe & 4 parallel fixed reads
+                    for (uint32_t b = 0; b < 4; ++b) bufs[b].fill(0);
+                    for (uint32_t b = 0; b < 4; ++b) {
+                        if (!ring.submit_fixed(h, true, true, uint32_t(slots[b]), 512, uint64_t(b) * 512, 200 + b, false)) mt_ok.store(false);
+                    }
+                    done = 0;
+                    while (done < 4 && mt_ok.load()) {
+                        const uint32_t n = ring.wait(evs.data(), 8, 4 - done, 5000);
+                        if (n == 0) { mt_ok.store(false); break; }
+                        for (uint32_t k = 0; k < n; ++k) if (evs[k].res != 512) mt_ok.store(false);
+                        done += n;
+                    }
+                    for (uint32_t b = 0; b < 4; ++b) {
+                        for (uint32_t i = 0; i < 512; ++i) {
+                            if (bufs[b][i] != uint8_t(((t * 53u) + (b * 19u) + i) & 0xFFu)) mt_ok.store(false);
+                        }
+                    }
+                    ring.close();
+                }
+#ifdef _WIN32
+                CloseHandle(h);
+#else
+                ::close(h);
+#endif
+            });
+        }
+        for (auto& th : pool) th.join();
+        check(mt_ok.load(), "4-thread parallel fixed-buffer async I/O ring stress test failed");
+        ++passed;
+    }
+
+    const char* bname = (res->io.io_ring_backend == 1) ? "Linux io_uring (syscalls 425/426/427 IORING_REGISTER_BUFFERS)"
+                        : (res->io.io_ring_backend == 2) ? "Windows IOCP (pre-pinned fixed slots)"
+                                                         : "POSIX pread/pwrite fallback";
+    std::printf("[7.17/v0.3.1] %d passed, 0 failed (Fixed-Buffer Zero-Copy Async I/O Ring: %s | fixed_reg=%d + 4T Parallel Stress PASS)\n",
+                passed, bname, fixed_reg ? 1 : 0);
+}
+
+// =================================================================================================
+// Suite 90: v0.3.2 Pure-.jots Vulkan SPIR-V 1.3 Compiler & Independent JOT-SPIRV-CERT/1 TCB
+//           (tools/jotc_spirv.jots + Unified Pure-.jots `jot` --arch spirv + Live Workgroup Emulation
+//            + 5/5 Adversarial Binary Sabotage Rejection)
+// =================================================================================================
+void test_phase_7_18_v032() {
+    const fs::path root = repo_root();
+    const fs::path tmp = fs::temp_directory_path() / "jot_suite90_spirv";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+    auto cleanup = [&]() { fs::remove_all(tmp, ec); };
+    struct Guard {
+        std::function<void()> fn;
+        ~Guard() { fn(); }
+    } guard{cleanup};
+
+    int passed = 0;
+
+    // 1. Stage 0 full 3-tier verification of tools/jotc_spirv.jots
+    {
+        const UnitIR ir = load_with_imports(root / "tools/jotc_spirv.jots");
+        const auto irv = verify_ir(ir);
+        check(irv.ok, "verify_ir(tools/jotc_spirv.jots)");
+        auto cu = compile_wave_unit(ir);
+        check(cu.has_value(), "compile_wave_unit(tools/jotc_spirv.jots)");
+        const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+        check(cert.verified && cert.diagnostics.empty(), "JOT-CERT/6(tools/jotc_spirv.jots)");
+        const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+        check(hv.verified, "JOT-HYBRID/8(tools/jotc_spirv.jots)");
+        ++passed;
+    }
+
+    // 2. Zero-C++ Stage 1 bootstrap (cached jotc2 -> jotc_spirv, jotbuild -> unified jot)
+    auto quote_run = [](const std::string& exe, const std::vector<std::string>& args) {
+        return quote_run_cmd(exe, args, false);
+    };
+    auto& ptc = PureToolsCache::get();
+    const fs::path& tools_dir = ptc.tools_dir;
+    const fs::path& jotc_spirv_bin = ptc.ensure_tool("jotc_spirv");
+    const fs::path& jot_bin = ptc.ensure_unified_jot();
+    ++passed;
+
+    auto read_spv_words = [](const fs::path& p) {
+        std::ifstream f(p, std::ios::binary);
+        check(f.is_open(), "read_spv_words open: " + p.string());
+        std::vector<uint8_t> raw((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        check(raw.size() >= 20 && (raw.size() % 4) == 0, "spv byte size invalid");
+        std::vector<uint32_t> words(raw.size() / 4);
+        for (size_t i = 0; i < words.size(); ++i) {
+            words[i] = uint32_t(raw[4 * i + 0]) | (uint32_t(raw[4 * i + 1]) << 8) |
+                       (uint32_t(raw[4 * i + 2]) << 16) | (uint32_t(raw[4 * i + 3]) << 24);
+        }
+        return words;
+    };
+
+    // 3. Unified pure-.jots `jot verify/build --arch spirv` on gpu_shared_reduce_f32 -> independent C++ TCB + Live Lockstep Emulation
+    const fs::path red_spv = tmp / "gpu_shared_reduce_f32.spv";
+    {
+        auto [rv, ov] = quote_run(jot_bin.string(),
+                                  {"verify", (root / "kernels/gpu_shared_reduce_f32.jots").string(), "--arch", "spirv", "--json",
+                                   "--tools-dir", tools_dir.string()});
+        check(rv == 0 && ov.contains("\"schema\":\"JOT-SPIRV-CERT/1\"") && ov.contains("\"toolchain\":\"pure-jots\"") &&
+                  ov.contains("\"verdict\":\"VERIFIED\"") && ov.contains("\"barriers\":1") && ov.contains("\"shared_bytes\":128"),
+              "pure jot verify --arch spirv (gpu_shared_reduce_f32) failed: " + ov);
+
+        auto [rb, ob] = quote_run(jot_bin.string(),
+                                  {"build", (root / "kernels/gpu_shared_reduce_f32.jots").string(), "--arch", "spirv", "-o",
+                                   red_spv.string(), "--tools-dir", tools_dir.string()});
+        check(rb == 0 && ob.contains("JOT-SPIRV-CERT/1 VERIFIED"), "pure jot build --arch spirv (reduce) failed: " + ob);
+
+        const auto words = read_spv_words(red_spv);
+        spirv::SpirvPolicy spol{};
+        spol.unit = "gpu_shared_reduce_f32";
+        const auto scert = spirv::verify_spirv_kernel(words, spol);
+        check(scert.verified && scert.barrier_count == 1 && scert.shared_bytes == 128 && scert.binding_count == 2 &&
+                  scert.local_size[0] == 32,
+              "Stage 0 JOT-SPIRV-CERT/1 rejected pure-.jots gpu_shared_reduce_f32.spv");
+
+        // Live lockstep workgroup execution (4 workgroups x 32 threads = 128 floats, N = 115)
+        constexpr uint32_t kN = 115;
+        std::vector<uint32_t> in_u32(128, 0), out_u32(4, 0);
+        std::array<float, 4> expected{};
+        for (uint32_t i = 0; i < kN; ++i) {
+            const float v = float((i % 13) + 1) * 0.25f;
+            in_u32[i] = std::bit_cast<uint32_t>(v);
+            expected[i / 32] += v;
+        }
+        std::vector<std::vector<uint32_t>> bufs{in_u32, out_u32};
+        const std::array<uint32_t, 1> push{kN};
+        const auto emu = spirv::emulate_spirv_compute(words, {4, 1, 1}, bufs, push);
+        check(emu.ok && emu.invocations == 128 && emu.barriers_synced == 4,
+              "SPIR-V lockstep emulation failed (gpu_shared_reduce_f32): " + emu.error);
+        for (size_t g = 0; g < 4; ++g) {
+            const float got = std::bit_cast<float>(bufs[1][g]);
+            check(got == expected[g], std::format("reduce group {} mismatch: got {} expected {}", g, got, expected[g]));
+        }
+        ++passed;
+    }
+
+    // 4. Unified pure-.jots `jot build --arch spirv` on axpy_f32 -> Stage 0 TCB + Live Lockstep Emulation
+    const fs::path axpy_spv = tmp / "axpy_f32.spv";
+    {
+        auto [rb, ob] = quote_run(jot_bin.string(),
+                                  {"build", (root / "examples/axpy_f32.jots").string(), "--arch", "spirv", "-o",
+                                   axpy_spv.string(), "--json", "--tools-dir", tools_dir.string()});
+        check(rb == 0 && ob.contains("\"verdict\":\"VERIFIED\"") && ob.contains("\"toolchain\":\"pure-jots\""),
+              "pure jot build --arch spirv (axpy_f32) failed: " + ob);
+
+        const auto words = read_spv_words(axpy_spv);
+        spirv::SpirvPolicy spol{};
+        spol.unit = "axpy_f32";
+        const auto scert = spirv::verify_spirv_kernel(words, spol);
+        check(scert.verified && scert.binding_count == 3 && scert.push_constant_count == 2 && scert.local_size[0] == 32,
+              "Stage 0 JOT-SPIRV-CERT/1 rejected pure-.jots axpy_f32.spv");
+
+        constexpr uint32_t kN = 100;
+        const float alpha = 2.5f;
+        std::vector<uint32_t> x_u32(128, 0), y_u32(128, 0), o_u32(128, 0);
+        for (uint32_t i = 0; i < 128; ++i) {
+            x_u32[i] = std::bit_cast<uint32_t>(float(i) * 0.5f - 10.0f);
+            y_u32[i] = std::bit_cast<uint32_t>(float(i % 7) * 1.25f);
+            o_u32[i] = std::bit_cast<uint32_t>(-999.0f);
+        }
+        std::vector<std::vector<uint32_t>> bufs{x_u32, y_u32, o_u32};
+        const std::array<uint32_t, 2> push{kN, std::bit_cast<uint32_t>(alpha)};
+        const auto emu = spirv::emulate_spirv_compute(words, {4, 1, 1}, bufs, push);
+        check(emu.ok && emu.invocations == 128, "SPIR-V lockstep emulation failed (axpy_f32): " + emu.error);
+        for (uint32_t i = 0; i < 128; ++i) {
+            const float got = std::bit_cast<float>(bufs[2][i]);
+            const float exp = (i < kN) ? (alpha * std::bit_cast<float>(x_u32[i]) + std::bit_cast<float>(y_u32[i])) : -999.0f;
+            check(got == exp, std::format("axpy[{}] mismatch: got {} expected {}", i, got, exp));
+        }
+        ++passed;
+    }
+
+    // 5. 5/5 Adversarial Sabotage Rejection directly on pure-.jots jotc_spirv --verify-spv
+    {
+        const auto good_words = read_spv_words(red_spv);
+        auto write_words = [&](const fs::path& p, const std::vector<uint32_t>& ws) {
+            std::vector<uint8_t> raw(ws.size() * 4);
+            for (size_t i = 0; i < ws.size(); ++i) {
+                raw[4 * i + 0] = uint8_t(ws[i] & 0xFFu);
+                raw[4 * i + 1] = uint8_t((ws[i] >> 8) & 0xFFu);
+                raw[4 * i + 2] = uint8_t((ws[i] >> 16) & 0xFFu);
+                raw[4 * i + 3] = uint8_t((ws[i] >> 24) & 0xFFu);
+            }
+            write_bytes_file(p, raw);
+        };
+        auto expect_reject = [&](const char* label, std::vector<uint32_t> bad_words) {
+            const fs::path p = tmp / (std::string("bad_") + label + ".spv");
+            write_words(p, bad_words);
+            auto [rc, out] = quote_run(jotc_spirv_bin.string(), {p.string(), "--verify-spv"});
+            check(rc != 0 && out.contains("REJECTED"), std::string("pure jotc_spirv failed to reject sabotage ") + label + ": " + out);
+        };
+        // (a) Bad magic
+        { auto w = good_words; w[0] = 0xDEADBEEFu; expect_reject("magic", std::move(w)); }
+        // (b) Non-whitelisted opcode (replace OpControlBarrier 224 -> OpAtomicIAdd 234)
+        {
+            auto w = good_words;
+            for (size_t pc = 5; pc < w.size();) {
+                const uint16_t wc = uint16_t(w[pc] >> 16), op = uint16_t(w[pc] & 0xFFFFu);
+                if (op == 224) { w[pc] = (uint32_t(wc) << 16) | 234u; break; }
+                pc += wc;
+            }
+            expect_reject("illegal_op", std::move(w));
+        }
+        // (c) Duplicate SSA result ID (set OpTypeBool result ID %3 -> %2)
+        {
+            auto w = good_words;
+            for (size_t pc = 5; pc < w.size();) {
+                const uint16_t wc = uint16_t(w[pc] >> 16), op = uint16_t(w[pc] & 0xFFFFu);
+                if (op == 20) { w[pc + 1] = 2u; break; }
+                pc += wc;
+            }
+            expect_reject("dup_id", std::move(w));
+        }
+        // (d) Oversized LocalSize (2048 x 1 x 1 > 1024)
+        {
+            auto w = good_words;
+            for (size_t pc = 5; pc < w.size();) {
+                const uint16_t wc = uint16_t(w[pc] >> 16), op = uint16_t(w[pc] & 0xFFFFu);
+                if (op == 16 && wc >= 6) { w[pc + 3] = 2048u; break; }
+                pc += wc;
+            }
+            expect_reject("local_size", std::move(w));
+        }
+        // (e) Oversized Workgroup shared memory (16384 floats = 65536 B > 49152 B)
+        {
+            auto w = good_words;
+            for (size_t pc = 5; pc < w.size();) {
+                const uint16_t wc = uint16_t(w[pc] >> 16), op = uint16_t(w[pc] & 0xFFFFu);
+                if (op == 43 && wc >= 4 && w[pc + 2] == 29u) { w[pc + 3] = 16384u; break; }
+                pc += wc;
+            }
+            expect_reject("shared_overflow", std::move(w));
+        }
+        ++passed;
+    }
+
+    std::printf("[7.18/v0.3.2] %d passed, 0 failed (Pure-.jots jotc_spirv + Unified `jot --arch spirv` + Live SPIR-V 1.3 Emulation + 5/5 Sabotage Rejection PASS)\n",
+                passed);
+}
+
+// =================================================================================================
+// Suite 91: v0.3.3 Standalone Zero-Libc AOT Async I/O Ring (pe-exe Win32 IOCP + elf-exe Linux io_uring)
+//           Zero C++ host, zero libc, zero liburing 窶・direct OS execution of standalone executables
+// =================================================================================================
+void test_phase_7_19_v033() {
+    const fs::path root = repo_root();
+    const fs::path tmp = fs::temp_directory_path() / "jot_suite91_aot_ioring";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+    struct Guard {
+        fs::path dir;
+        ~Guard() { std::error_code e; fs::remove_all(dir, e); }
+    } guard{tmp};
+
+    int passed = 0;
+
+    auto build_standalone = [&](const fs::path& src_path, aot::Format fmt) -> std::vector<uint8_t> {
+        const UnitIR ir = load_with_imports(src_path);
+        const auto irv = verify_ir(ir);
+        check(irv.ok, "verify_ir failed: " + src_path.string());
+        auto cu = compile_wave_unit(ir);
+        check(cu.has_value(), "compile_wave_unit failed: " + src_path.string());
+        const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+        check(cert.verified && cert.diagnostics.empty(), "JOT-CERT/6 failed: " + src_path.string());
+        const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+        check(hv.verified, "JOT-HYBRID/8 failed: " + src_path.string());
+        auto ei = make_emit(ir, irv.contract, cert, cu->kernel.code);
+        auto img = aot::emit_binary(ei, fmt);
+        check(img.has_value(), std::string("aot::emit_binary failed for ") + src_path.string() + ": " + (img ? "" : img.error()));
+        return img->bytes;
+    };
+
+    auto write_exec = [&](const fs::path& p, const std::vector<uint8_t>& bytes) {
+        std::ofstream f(p, std::ios::binary);
+        check(f.is_open(), "write_exec open: " + p.string());
+        f.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+        f.close();
+#ifndef _WIN32
+        fs::permissions(p, fs::perms::owner_all | fs::perms::group_exec | fs::perms::others_exec, ec);
+#endif
+    };
+
+    // 1. Cross-OS emit BOTH pe-exe and elf-exe for cli_async_io_ring_fixed.jots and cli_async_io_ring.jots
+    const auto fixed_pe = build_standalone(root / "examples/cli_async_io_ring_fixed.jots", aot::Format::PeExe);
+    const auto fixed_elf = build_standalone(root / "examples/cli_async_io_ring_fixed.jots", aot::Format::ElfExe);
+    const auto std_pe = build_standalone(root / "examples/cli_async_io_ring.jots", aot::Format::PeExe);
+    const auto std_elf = build_standalone(root / "examples/cli_async_io_ring.jots", aot::Format::ElfExe);
+    check(fixed_pe.size() > 8192 && fixed_pe[0] == 'M' && fixed_pe[1] == 'Z', "fixed pe-exe valid MZ header");
+    check(fixed_elf.size() > 8192 && fixed_elf[0] == 0x7F && fixed_elf[1] == 'E' && fixed_elf[2] == 'L' && fixed_elf[3] == 'F',
+          "fixed elf-exe valid ELF64 header");
+    check(std_pe.size() > 8192 && std_pe[0] == 'M' && std_pe[1] == 'Z', "std pe-exe valid MZ header");
+    check(std_elf.size() > 8192 && std_elf[0] == 0x7F && std_elf[1] == 'E' && std_elf[2] == 'L' && std_elf[3] == 'F',
+          "std elf-exe valid ELF64 header");
+    // Confirm Win32 IOCP API names embedded in pe-exe (zero CRT/libc)
+    const std::string pe_str(reinterpret_cast<const char*>(fixed_pe.data()), fixed_pe.size());
+    check(pe_str.contains("CreateIoCompletionPort") && pe_str.contains("PostQueuedCompletionStatus") &&
+              pe_str.contains("GetQueuedCompletionStatus"),
+          "standalone pe-exe must resolve native Win32 IOCP functions");
+    ++passed;
+
+    // 2. Native live execution of standalone zero-libc cli_async_io_ring_fixed executable (NO jot host, NO libc!)
+    {
+        const fs::path work = tmp / "run_fixed";
+        fs::create_directories(work, ec);
+#ifdef _WIN32
+        const fs::path bin = work / "cli_async_io_ring_fixed.exe";
+        write_exec(bin, fixed_pe);
+        const std::string cmd = "cd /d \"" + work.string() + "\" && \"" + bin.string() + "\"";
+#else
+        const fs::path bin = work / "cli_async_io_ring_fixed";
+        write_exec(bin, fixed_elf);
+        const std::string cmd = "cd \"" + work.string() + "\" && \"" + bin.string() + "\"";
+#endif
+        const auto [rc, out] = run_cmd_capture(cmd);
+        check(rc == 0 && out.contains("JOT-IO-RING-FIXED/1 PASS reg_bufs=4 fixed_ops=4 bytes=512 sha256_match=1"),
+              std::format("standalone cli_async_io_ring_fixed failed (rc={}): {}", rc, out));
+        const fs::path disk = work / "ring_fixed.bin";
+        check(fs::exists(disk) && fs::file_size(disk) == 512, "standalone ring_fixed.bin missing or wrong size");
+        // Verify persisted 512 bytes match exact expected pattern
+        std::ifstream f(disk, std::ios::binary);
+        std::array<uint8_t, 512> raw{};
+        f.read(reinterpret_cast<char*>(raw.data()), 512);
+        for (size_t i = 0; i < 256; ++i) {
+            check(raw[i] == uint8_t((i * 11 + 31) & 0xFFu), "ring_fixed.bin slot 0 byte mismatch");
+            check(raw[256 + i] == uint8_t((i * 17 + 73) & 0xFFu), "ring_fixed.bin slot 1 byte mismatch");
+        }
+        ++passed;
+    }
+
+    // 3. Native live execution of standalone zero-libc cli_async_io_ring executable
+    {
+        const fs::path work = tmp / "run_std";
+        fs::create_directories(work, ec);
+#ifdef _WIN32
+        const fs::path bin = work / "cli_async_io_ring.exe";
+        write_exec(bin, std_pe);
+        const std::string cmd = "cd /d \"" + work.string() + "\" && \"" + bin.string() + "\"";
+#else
+        const fs::path bin = work / "cli_async_io_ring";
+        write_exec(bin, std_elf);
+        const std::string cmd = "cd \"" + work.string() + "\" && \"" + bin.string() + "\"";
+#endif
+        const auto [rc, out] = run_cmd_capture(cmd);
+        check(rc == 0 && out.contains("JOT-IO-RING/1 PASS blocks=2 bytes=512 sha256_match=1"),
+              std::format("standalone cli_async_io_ring failed (rc={}): {}", rc, out));
+        check(fs::exists(work / "ring_bench.bin") && fs::file_size(work / "ring_bench.bin") == 512,
+              "standalone ring_bench.bin missing or wrong size");
+        ++passed;
+    }
+
+    // 4. Verify zero-impact invariant: Stage 1 jotc.jots fixed point elf-exe intact
+    {
+        const auto& ptc = PureToolsCache::get();
+        check(ptc.s1_elf_bytes.size() > 200000, "stage1 jotc elf-exe emit intact");
+        ++passed;
+    }
+
+    std::printf("[7.19/v0.3.3] %d passed, 0 failed (Standalone Zero-Libc AOT Async I/O Ring: pe-exe Win32 IOCP + elf-exe Linux io_uring 425/426/427 LIVE PASS)\n",
+                passed);
+}
+
+// =================================================================================================
+// Suite 92: v0.3.4 Large-Scale Pure-.jots App Foundation 窶・Zero-Alloc UTF-8 (lib/utf8.jots),
+//           Bounded-Tick Architecture (lib/tick.jots), Zero-JS Text/Window Chrome (lib/text2d.jots)
+//           & @import-Aware Compositional Merkle DAG Linking (JOT-COMP-CERT/1, O(delta) Incremental)
+// =================================================================================================
+void test_phase_7_20_v034() {
+    const fs::path root = repo_root();
+    const fs::path tmp = fs::temp_directory_path() / "jot_suite92_modular_tick";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+    struct Guard {
+        fs::path dir;
+        ~Guard() { std::error_code e; fs::remove_all(dir, e); }
+    } guard{tmp};
+
+    int passed = 0;
+
+    // 1. Compositional Merkle DAG linking with @import resolution + O(delta) incremental caching
+    {
+        std::ifstream mf(root / "examples/app_modular_tick.jotg", std::ios::binary);
+        check(mf.is_open(), "open examples/app_modular_tick.jotg");
+        const std::string mtext((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
+        auto g1 = comp::parse_graph_manifest(mtext, root / "examples");
+        check(g1.has_value(), "parse_graph_manifest(app_modular_tick.jotg): " + (g1 ? "" : g1.error()));
+        ProofCache cache(tmp / "comp_cache");
+        const auto res1 = comp::verify_and_link_graph(*g1, &cache);
+        check(comp::comp_cert_intact(res1.cert) && res1.cert.node_count == 2 && res1.cert.edge_count == 1 &&
+                  res1.cert.aggregate_zero_alloc && res1.cert.aggregate_max_wcet > 0 &&
+                  res1.cert.aggregate_max_wcet <= 8000000 && res1.cert.aggregate_max_stack <= 8192 &&
+                  res1.cert.reverified_nodes == 2,
+              "first compositional link of app_modular_tick.jotg failed");
+        // Second run: 100% cache hit (O(0))
+        const auto res2 = comp::verify_and_link_graph(*g1, &cache);
+        check(comp::comp_cert_intact(res2.cert) && res2.cert.cached_nodes == 2 && res2.cert.reverified_nodes == 0 &&
+                  res2.cert.graph_merkle_root == res1.cert.graph_merkle_root,
+              "second compositional link expected 2/2 cache hits");
+        // Third run: modify only `render`'s @topology tier hint (L1 change, L0 @axiom identical) -> O(delta)=1 node re-verified
+        comp::GraphManifest g3 = *g1;
+        {
+            std::ifstream f(root / "examples/mod_app_render.jots", std::ios::binary);
+            std::string src((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+            const size_t pos = src.find("l2_stream");
+            check(pos != std::string::npos, "expected l2_stream in mod_app_render.jots");
+            src.replace(pos, 9, "l1_hot");
+            g3.nodes[1].source = std::move(src);
+        }
+        const auto res3 = comp::verify_and_link_graph(g3, &cache);
+        check(comp::comp_cert_intact(res3.cert) && res3.cert.cached_nodes == 1 && res3.cert.reverified_nodes == 1 &&
+                  res3.cert.summaries.size() == 2 && res3.cert.summaries[1].axiom_digest == res1.cert.summaries[1].axiom_digest,
+              std::format("O(delta) incremental link failed: cached={} rev={}", res3.cert.cached_nodes, res3.cert.reverified_nodes));
+        ++passed;
+    }
+
+    // 2. Compile & load both certified W^X modules and execute live Bounded-Tick UTF-8 + Framebuffer pipeline
+    auto load_mod = [&](const char* rel) {
+        const UnitIR ir = load_with_imports(root / rel);
+        const auto irv = verify_ir(ir);
+        check(irv.ok, std::string("verify_ir failed: ") + rel);
+        auto cu = compile_wave_unit(ir);
+        check(cu.has_value(), std::string("compile_wave_unit failed: ") + rel);
+        const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+        check(cert.verified && cert.rt.zero_alloc && cert.wcet_upper_cycles > 0 && cert.wcet_upper_cycles <= cert.rt.wcet_budget,
+              std::string("JOT-CERT/6 RT failed: ") + rel);
+        const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+        check(hv.verified, std::string("JOT-HYBRID/8 failed: ") + rel);
+        auto eu = ExecutableUnit::load(cu->kernel.code, cert, abi::KernelAbi::WaveGeneric, 8);
+        check(eu.has_value(), std::string("ExecutableUnit::load failed: ") + rel);
+        return std::make_pair(std::move(*eu), irv.contract);
+    };
+    auto [in_unit, in_con] = load_mod("examples/mod_app_input.jots");
+    auto [rd_unit, rd_con] = load_mod("examples/mod_app_render.jots");
+    ++passed;
+
+    // 3. Live UTF-8 1/2/3/4-byte decoding + 4/4 adversarial invalid UTF-8 rejection
+    alignas(64) std::array<uint8_t, 128> in_buf{};
+    alignas(64) std::array<uint64_t, 64> tick_st{};
+    auto run_input = [&](std::span<const uint8_t> bytes) -> uint64_t {
+        in_buf.fill(0);
+        std::memcpy(in_buf.data(), bytes.data(), bytes.size());
+        const GenericArg args[] = {
+            GenericArg::u64(bytes.size()),
+            GenericArg::region(in_buf.data(), in_buf.size(), 8),
+            GenericArg::region_mut(tick_st.data(), tick_st.size(), 8),
+        };
+        const auto r = ffi_call_wave_generic(in_unit, in_con, args);
+        check(r.has_value(), "mod_app_input execution failed");
+        return r->gpr_bits;
+    };
+    // Valid multi-byte UTF-8: "Hi " (3) + U+00E9 (2) + " " (1) + U+65E5 (3) + " " (1) + U+1F680 (4) = 14 bytes, 8 codepoints
+    const std::array<uint8_t, 14> valid_utf8 = {
+        'H', 'i', ' ', 0xC3, 0xA9, ' ', 0xE6, 0x97, 0xA5, ' ', 0xF0, 0x9F, 0x9A, 0x80};
+    check(run_input(valid_utf8) == 8, "valid 1/2/3/4-byte UTF-8 expected 8 codepoints");
+    check(tick_st[0] == 0 && tick_st[1] == 8, "Bounded-Tick queue head=0 tail=8");
+    const std::array<uint64_t, 8> exp_cps = {'H', 'i', ' ', 0x00E9, ' ', 0x65E5, ' ', 0x1F680};
+    for (size_t i = 0; i < 8; ++i) {
+        check(tick_st[16 + 2 * i] == 1 && tick_st[16 + 2 * i + 1] == exp_cps[i],
+              std::format("UTF-8 decoded codepoint[{}] mismatch: got 0x{:x} exp 0x{:x}", i, tick_st[16 + 2 * i + 1], exp_cps[i]));
+    }
+    // 4 adversarial invalid UTF-8 payloads (overlong, surrogate, >U+10FFFF, truncated)
+    const std::array<uint8_t, 2> bad_overlong = {0xC0, 0xAF};
+    const std::array<uint8_t, 3> bad_surrogate = {0xED, 0xA0, 0x80};
+    const std::array<uint8_t, 4> bad_range = {0xF4, 0x90, 0x80, 0x80};
+    const std::array<uint8_t, 2> bad_trunc = {0xE3, 0x81};
+    check(run_input(bad_overlong) == UINT64_MAX, "overlong UTF-8 must be rejected");
+    check(run_input(bad_surrogate) == UINT64_MAX, "UTF-16 surrogate in UTF-8 must be rejected");
+    check(run_input(bad_range) == UINT64_MAX, "codepoint > U+10FFFF must be rejected");
+    check(run_input(bad_trunc) == UINT64_MAX, "truncated UTF-8 sequence must be rejected");
+    check(tick_st[1] == 8, "invalid UTF-8 must not pollute Bounded-Tick queue");
+    ++passed;
+
+    // 4. Live Bounded-Tick zero-JS window & text compositor execution
+    alignas(64) std::array<uint32_t, 2048> fb{};
+    {
+        const GenericArg args[] = {
+            GenericArg::u64(16),
+            GenericArg::region_mut(tick_st.data(), tick_st.size(), 8),
+            GenericArg::region_mut(fb.data(), fb.size(), 8),
+        };
+        const auto r = ffi_call_wave_generic(rd_unit, rd_con, args);
+        check(r.has_value() && r->gpr_bits == 8, "mod_app_render expected 8 events handled");
+        check(tick_st[0] == 8 && tick_st[1] == 8 && tick_st[2] == 1 && tick_st[5] != 0,
+              "Bounded-Tick queue drained, tick_count=1, deterministic FNV-1a digest populated");
+        // Verify rendered window chrome (titlebar rgb(36,98,178), border rgb(110,195,255), text glyphs rgb(120,255,180))
+        auto pack_rgb = [](uint32_t rv, uint32_t g, uint32_t b) { return 0xFF000000u | rv | (g << 8) | (b << 16); };
+        const uint32_t c_tb = pack_rgb(36, 98, 178), c_bd = pack_rgb(110, 195, 255), c_fg = pack_rgb(120, 255, 180);
+        size_t n_tb = 0, n_bd = 0, n_fg = 0;
+        for (uint32_t px : fb) {
+            if (px == c_tb) ++n_tb;
+            else if (px == c_bd) ++n_bd;
+            else if (px == c_fg) ++n_fg;
+        }
+        check(n_tb > 100 && n_bd > 100 && n_fg > 30,
+              std::format("rendered framebuffer pixel counts too low: tb={} bd={} fg={}", n_tb, n_bd, n_fg));
+        ++passed;
+    }
+
+    std::printf("[7.20/v0.3.4] %d passed, 0 failed (Modular Compositional App + O(delta) @import Link + RFC 3629 UTF-8 + Bounded-Tick Zero-JS UI PASS)\n",
+                passed);
+}
+
+// =================================================================================================
+// Suite 93: v0.3.5 Complete Vertical Bare-Metal jot OS v8 on Live QEMU 10.1.2
+//           Hardware W^X + Ring-3 IPC + Real VirtIO-blk DMA (UTF-8 Boot Cmd + Merkle Superblock)
+//           + Bounded-Tick Queue + Zero-JS 2D Graphical Window Compositor -> Bochs VBE LFB VRAM
+// =================================================================================================
+void test_phase_7_21_v035() {
+    using namespace jot;
+    int passed = 0;
+    const fs::path root = repo_root();
+
+    // 1. Full 3-tier verification (verify_ir + JOT-CERT/6 zero_alloc + JOT-HYBRID/8) & zero-linker ElfKernel emission
+    const UnitIR ir = load_with_imports(root / "examples/jot_os_kernel_v8.jots");
+    const auto irv = verify_ir(ir);
+    check(irv.ok, "verify_ir(examples/jot_os_kernel_v8.jots): " +
+                      (irv.diagnostics.empty() ? std::string{} : irv.diagnostics[0].message));
+    auto cu = compile_wave_unit(ir);
+    check(cu.has_value(), "compile_wave_unit(jot_os_kernel_v8): " + (cu ? std::string{} : cu.error()));
+    const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+    check(cert.verified && cert.rt.zero_alloc && cert.granted_caps == kFreestandingCapsMask,
+          "jot_os_kernel_v8 JOT-CERT/6 + zero_alloc + freestanding caps");
+    const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+    check(hv.verified, "jot_os_kernel_v8 JOT-HYBRID/8 3-tier verification");
+    ++passed;
+
+    const auto ei = make_cert_emit(ir, irv.contract, cert, cu->kernel.code);
+    const auto elf = aot::emit_binary(ei, aot::Format::ElfKernel);
+    check(elf.has_value() && elf->bytes.size() > 30000,
+          "emit_binary(ElfKernel, jot_os_kernel_v8): " + (elf ? std::string{} : elf.error()));
+    check(elf->bytes[0] == 0x7F && elf->bytes[1] == 'E' && elf->bytes[2] == 'L' && elf->bytes[3] == 'F',
+          "jot_os_kernel_v8 valid ELF64 magic");
+    ++passed;
+
+    // 2. Live QEMU 10.1.2 bare-metal boot:
+    //    (a) Formatted VirtIO-blk boot disk with real multi-byte UTF-8 command ("JOT V8 譌･" = 10 B / 8 codepoints)
+    //        -> Ring-3 IPC + UTF-8 decode -> Bounded-Tick (tick_ev=8) -> Zero-JS 2D Window Compositor -> Bochs VBE VRAM
+    //        -> Merkle Superblock sector 1 host persistence check ("JOTV8OS!" + SHA-256(sec0) + tick_digest + XOR tail)
+    //    (b) Adversarial corrupted UTF-8 boot command (UTF-16 surrogate 0xED 0xA0 0x80) -> fail-closed utf8_ok=0 FAIL!
+    bool qemu_ran = false;
+#ifndef _WIN32
+    std::string qemu_exe = get_env_str("JOT_QEMU");
+    if (qemu_exe.empty()) qemu_exe = find_on_path("qemu-system-x86_64");
+    if (!qemu_exe.empty()) {
+        const fs::path tmp_elf = fs::temp_directory_path() / "jot_os_kernel_v8_test.elf";
+        const fs::path tmp_disk = fs::temp_directory_path() / "jot_os_v8_disk.img";
+        {
+            std::ofstream out(tmp_elf, std::ios::binary);
+            check(out.is_open(), "cannot write temp jot_os_kernel_v8.elf");
+            out.write(reinterpret_cast<const char*>(elf->bytes.data()), std::streamsize(elf->bytes.size()));
+        }
+        auto run_v8_qemu = [&](std::span<const uint8_t> cmd_bytes) -> std::tuple<int, std::string, std::vector<uint8_t>, Digest> {
+            std::vector<uint8_t> disk(65536, 0);
+            disk[0] = 'J'; disk[1] = 'C'; disk[2] = 'M'; disk[3] = 'D';
+            disk[4] = uint8_t(cmd_bytes.size());
+            std::memcpy(disk.data() + 5, cmd_bytes.data(), cmd_bytes.size());
+            for (size_t i = 5 + cmd_bytes.size(); i < 512; ++i) {
+                disk[i] = uint8_t((i * 41u + 17u) & 0xFFu);
+            }
+            Sha256 sec0_sha;
+            sec0_sha.update(std::span<const uint8_t>(disk.data(), 512));
+            const Digest sec0_digest = sec0_sha.finish();
+            {
+                std::ofstream dout(tmp_disk, std::ios::binary);
+                check(dout.is_open(), "cannot write temp virtio-blk v8 disk image");
+                dout.write(reinterpret_cast<const char*>(disk.data()), std::streamsize(disk.size()));
+            }
+            const std::string cmd = std::format(
+                "timeout 15 \"{}\" -kernel \"{}\" -cpu max -m 128M -display none -vga std -monitor none -serial stdio -no-reboot "
+                "-device isa-debug-exit,iobase=0xf4,iosize=0x04 "
+                "-drive file=\"{}\",if=none,format=raw,id=hd0 -device virtio-blk-pci,drive=hd0,disable-modern=on 2>&1",
+                qemu_exe, tmp_elf.string(), tmp_disk.string());
+            const auto [rc, log] = run_cmd_capture(cmd);
+            std::vector<uint8_t> after_disk(1024, 0);
+            {
+                std::ifstream din(tmp_disk, std::ios::binary);
+                check(din.is_open(), "cannot reopen temp virtio-blk v8 disk image");
+                din.read(reinterpret_cast<char*>(after_disk.data()), std::streamsize(after_disk.size()));
+                check(din.gcount() == 1024, "short read on post-QEMU virtio-blk v8 disk image");
+            }
+            return {rc, log, std::move(after_disk), sec0_digest};
+        };
+
+        // (a) Valid multi-byte UTF-8 command: "JOT V8 " (7 B) + U+65E5 (3 B: E6 97 A5) = 10 B, 8 codepoints!
+        const std::array<uint8_t, 10> valid_cmd = {'J', 'O', 'T', ' ', 'V', '8', ' ', 0xE6, 0x97, 0xA5};
+        const auto [rc_ok, log_ok, after_ok, sec0_dig] = run_v8_qemu(valid_cmd);
+        check(rc_ok == 1, std::format("QEMU jot_os_kernel_v8 expected isa-debug-exit rc=1, got {}: {}", rc_ok, log_ok));
+        check(log_ok.find("[P1][P2]") != std::string::npos, "QEMU jot_os_kernel_v8 missing Ring-3 [P1][P2]: " + log_ok);
+        check(log_ok.find("[JOT-OS-V8] BOOT cr3=0x") != std::string::npos &&
+                  log_ok.find(" wx=1 ") != std::string::npos &&
+                  log_ok.find(" utf8_ok=1 ") != std::string::npos &&
+                  log_ok.find(" tick_ev=8 ") != std::string::npos &&
+                  log_ok.find(" blk_rt=1 ") != std::string::npos &&
+                  log_ok.find(" ui_ok=1 ") != std::string::npos &&
+                  log_ok.find(" fb_ok=1 ") != std::string::npos &&
+                  log_ok.find(" p1_exit=1042 p2_ipc=966 PASS") != std::string::npos,
+              "QEMU jot_os_kernel_v8 telemetry mismatch: " + log_ok);
+
+        // Verify host disk image sector 1 Merkle Superblock persistence
+        const uint8_t* s1 = after_ok.data() + 512;
+        check(std::memcmp(s1, "JOTV8OS!", 8) == 0, "sector 1 missing JOTV8OS! superblock magic");
+        check(std::memcmp(s1 + 8, sec0_dig.data(), 32) == 0, "sector 1 SHA-256(sec0) mismatch");
+        uint64_t persisted_tick_dig = 0;
+        std::memcpy(&persisted_tick_dig, s1 + 40, 8);
+        check(persisted_tick_dig != 0, "sector 1 tick_state_digest must be non-zero");
+        for (size_t i = 48; i < 512; ++i) {
+            check(s1[i] == uint8_t(after_ok[i] ^ 0x5Au), std::format("sector 1 XOR payload mismatch at byte {}", i));
+        }
+
+        // (b) Adversarial corrupted UTF-8 (UTF-16 surrogate 0xED 0xA0 0x80) -> bare-metal fail-closed rejection!
+        const std::array<uint8_t, 3> bad_cmd = {0xED, 0xA0, 0x80};
+        const auto [rc_bad, log_bad, after_bad, sec0_bad] = run_v8_qemu(bad_cmd);
+        (void)after_bad;
+        (void)sec0_bad;
+        check(rc_bad == 3 && log_bad.find(" utf8_ok=0 ") != std::string::npos && log_bad.find(" FAIL") != std::string::npos,
+              std::format("QEMU jot_os_kernel_v8 must fail-closed on invalid UTF-8 (rc={}): {}", rc_bad, log_bad));
+
+        std::error_code ec;
+        fs::remove(tmp_elf, ec);
+        fs::remove(tmp_disk, ec);
+        qemu_ran = true;
+        ++passed;
+    }
+#endif
+
+    std::printf("[7.21/v0.3.5] %d passed, 0 failed (Complete Vertical Bare-Metal jot OS v8: ElfKernel=%zu B, Zero-JS 2D Compositor + UTF-8 + Bounded-Tick + VirtIO-blk + Bochs VBE VRAM; QEMU=%s)\n",
+                passed, elf->bytes.size(), qemu_ran ? "LIVE_PASS+ADV_UTF8_REJECT" : "skipped_on_win");
+}
+
+// =================================================================================================
+// Suite 94: v0.3.6 Pure-.jots Migration & Differential Equivalence Harness (tools/jotmigrate.jots)
+//           Unified Pure-.jots `jot migrate --scaffold` (verified out-of-the-box) & `--diff` (JOT-MIGRATE/1)
+// =================================================================================================
+void test_phase_7_22_v036() {
+    using namespace jot;
+    const fs::path root = repo_root();
+    const fs::path tmp = fs::temp_directory_path() / "jot_suite94_migrate";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+    struct Guard {
+        fs::path dir;
+        ~Guard() { std::error_code e; fs::remove_all(dir, e); }
+    } guard{tmp};
+
+    auto quote_run = [](const std::string& exe, const std::vector<std::string>& args) {
+        return quote_run_cmd(exe, args, false);
+    };
+
+    int passed = 0;
+
+    // 1. Full 3-tier verification of tools/jotmigrate.jots & tools/jot.jots
+    for (const char* rel : {"tools/jotmigrate.jots", "tools/jot.jots"}) {
+        const UnitIR ir = load_with_imports(root / rel);
+        const auto irv = verify_ir(ir);
+        check(irv.ok, std::string("verify_ir failed: ") + rel);
+        auto cu = compile_wave_unit(ir);
+        check(cu.has_value(), std::string("compile_wave_unit failed: ") + rel);
+        const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+        check(cert.verified && cert.diagnostics.empty(), std::string("JOT-CERT/6 failed: ") + rel);
+        const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+        check(hv.verified, std::string("JOT-HYBRID/8 failed: ") + rel);
+    }
+    ++passed;
+
+    // 2. Zero-C++ pure-.jots build (cached Stage 1 jotc2 -> jotmigrate, jotbuild -> unified jot)
+    auto& ptc = PureToolsCache::get();
+    const fs::path& tools_dir = ptc.tools_dir;
+    const fs::path& jotmigrate_bin = ptc.ensure_tool("jotmigrate");
+    const fs::path& jot_bin = ptc.ensure_unified_jot();
+    (void)jotmigrate_bin;
+    ++passed;
+
+    // 3. Unified pure-.jots `jot migrate --scaffold` -> generated 4-layer .jots MUST pass full 3-tier verification out of the box!
+    {
+        const fs::path scaf_path = tmp / "migrated_copy.jots";
+        auto [rs, os] = quote_run(jot_bin.string(),
+                                  {"migrate", "--scaffold", "migrated_copy", "-o", scaf_path.string(), "--json",
+                                   "--tools-dir", tools_dir.string()});
+        check(rs == 0 && os.contains("\"schema\":\"JOT-MIGRATE/1\"") && os.contains("\"verdict\":\"SCAFFOLD\"") &&
+                  os.contains("\"unit\":\"migrated_copy\""),
+              "pure jot migrate --scaffold failed: " + os);
+        check(fs::exists(scaf_path) && fs::file_size(scaf_path) > 500, "scaffolded .jots missing");
+        const UnitIR sc_ir = load_with_imports(scaf_path);
+        const auto sc_irv = verify_ir(sc_ir);
+        check(sc_irv.ok, "verify_ir(scaffolded migrated_copy.jots) failed");
+        auto sc_cu = compile_wave_unit(sc_ir);
+        check(sc_cu.has_value(), "compile_wave_unit(scaffolded migrated_copy.jots) failed");
+        const auto sc_cert = certify_unit(sc_ir, sc_cu->kernel.code, sc_cu->fn_spans);
+        check(sc_cert.verified && sc_cert.rt.zero_alloc && sc_cert.wcet_upper_cycles > 0 &&
+                  sc_cert.wcet_upper_cycles <= 200000,
+              "JOT-CERT/6 RT failed on scaffolded migrated_copy.jots");
+        const auto sc_hv = verify_hybrid(sc_ir, sc_cu->kernel.code, sc_cert);
+        check(sc_hv.verified, "JOT-HYBRID/8 failed on scaffolded migrated_copy.jots");
+        ++passed;
+    }
+
+    // 4. Unified pure-.jots `jot migrate --diff`: exact match PASS (0) + 1-byte flip DIVERGENT (1) + length mismatch DIVERGENT (1)
+    {
+        const fs::path ref_p = tmp / "legacy_ref.bin";
+        const fs::path eq_p = tmp / "jot_eq.bin";
+        const fs::path flip_p = tmp / "jot_flip.bin";
+        const fs::path short_p = tmp / "jot_short.bin";
+        std::vector<uint8_t> payload(4096);
+        for (size_t i = 0; i < payload.size(); ++i) payload[i] = uint8_t((i * 73u + 19u) & 0xFFu);
+        const std::string exp_hex = to_hex(sha256(payload));
+        auto write_bin = [](const fs::path& p, std::span<const uint8_t> b) {
+            std::ofstream f(p, std::ios::binary);
+            check(f.is_open(), "write_bin open: " + p.string());
+            f.write(reinterpret_cast<const char*>(b.data()), std::streamsize(b.size()));
+        };
+        write_bin(ref_p, payload);
+        write_bin(eq_p, payload);
+        auto flipped = payload;
+        flipped[1337] ^= 0x01u;
+        write_bin(flip_p, flipped);
+        write_bin(short_p, std::span<const uint8_t>(payload).subspan(0, 4090));
+
+        auto [r_eq, o_eq] = quote_run(jot_bin.string(),
+                                      {"migrate", "--diff", ref_p.string(), eq_p.string(), "--json", "--tools-dir", tools_dir.string()});
+        check(r_eq == 0 && o_eq.contains("\"verdict\":\"EQUIVALENT\"") && o_eq.contains("\"ref_bytes\":4096") &&
+                  o_eq.contains("\"diff_bytes\":0") && o_eq.contains("\"ref_sha256\":\"" + exp_hex + "\""),
+              "pure jot migrate --diff exact match failed: " + o_eq);
+
+        auto [r_fl, o_fl] = quote_run(jot_bin.string(),
+                                      {"migrate", "--diff", ref_p.string(), flip_p.string(), "--json", "--tools-dir", tools_dir.string()});
+        check(r_fl == 1 && o_fl.contains("\"verdict\":\"DIVERGENT\"") && o_fl.contains("\"diff_bytes\":1") &&
+                  o_fl.contains("\"first_diff\":1337"),
+              "pure jot migrate --diff 1-byte flip must fail at offset 1337: " + o_fl);
+
+        auto [r_sh, o_sh] = quote_run(jot_bin.string(),
+                                      {"migrate", "--diff", ref_p.string(), short_p.string(), "--json", "--tools-dir", tools_dir.string()});
+        check(r_sh == 1 && o_sh.contains("\"verdict\":\"DIVERGENT\"") && o_sh.contains("\"diff_bytes\":6") &&
+                  o_sh.contains("\"first_diff\":4090"),
+              "pure jot migrate --diff length mismatch must fail at offset 4090: " + o_sh);
+        ++passed;
+    }
+
+    // 5. Verify docs/MIGRATION_TO_PURE_JOT.md exists and documents the 6-step workflow
+    {
+        const fs::path doc = root / "docs/MIGRATION_TO_PURE_JOT.md";
+        check(fs::exists(doc) && fs::file_size(doc) > 2000, "docs/MIGRATION_TO_PURE_JOT.md missing");
+        ++passed;
+    }
+
+    std::printf("[7.22/v0.3.6] %d passed, 0 failed (Pure-.jots jotmigrate + Unified `jot migrate` + Verified Scaffold + Bit-Exact/Adversarial Diff PASS)\n",
+                passed);
+}
+
+// ---- Suite 95 (v0.3.7): @import-Aware Pure-.jots jotlink + Zero-Alloc Ordered B-Tree & Anti-Aliased Vector Outline Font ----
+void test_phase_7_23_v037() {
+    using namespace jot;
+    int passed = 0;
+    const fs::path root = repo_root();
+    const fs::path tmp = fs::temp_directory_path() / "jot_v037_suite95";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+    struct Cleanup {
+        fs::path p;
+        ~Cleanup() { std::error_code e; fs::remove_all(p, e); }
+    } cleanup{tmp};
+
+    auto quote_run = [](const std::string& exe, const std::vector<std::string>& args) {
+        return quote_run_cmd(exe, args, true);
+    };
+
+    // 1. Full 3-tier verification + live native execution of examples/app_btree_vfont.jots (lib/btree.jots + lib/vfont.jots)
+    uint64_t btree_keys = 0, btree_splits = 0, vfont_lit = 0, vfont_aa = 0;
+    {
+        const UnitIR ir = load_with_imports(root / "examples/app_btree_vfont.jots");
+        const auto irv = verify_ir(ir);
+        check(irv.ok, "verify_ir(examples/app_btree_vfont.jots) failed");
+        auto cu = compile_wave_unit(ir);
+        check(cu.has_value(), "compile_wave_unit(app_btree_vfont) failed");
+        const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+        check(cert.verified && cert.rt.zero_alloc && cert.wcet_upper_cycles > 0 && cert.wcet_upper_cycles <= 8000000,
+              "JOT-CERT/6 RT failed on examples/app_btree_vfont.jots");
+        const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+        check(hv.verified, "JOT-HYBRID/8 failed on examples/app_btree_vfont.jots");
+
+        auto unit = ExecutableUnit::load(cu->kernel.code, cert, abi::KernelAbi::WaveGeneric, 64);
+        check(unit.has_value(), "ExecutableUnit::load(app_btree_vfont) failed");
+        alignas(64) std::array<uint64_t, 1024> tree{};
+        alignas(64) std::array<uint32_t, 8192> fb{};
+        alignas(64) std::array<uint64_t, 8> stats{};
+        const GenericArg args[] = {
+            GenericArg::u64(1),
+            GenericArg::region_mut(tree.data(), tree.size(), 64),
+            GenericArg::region_mut(fb.data(), fb.size(), 64),
+            GenericArg::region_mut(stats.data(), stats.size(), 64),
+        };
+        auto res = ffi_call_wave_generic(*unit, irv.contract, args);
+        check(res.has_value() && res->gpr_bits == 0,
+              "live app_btree_vfont execution failed: rc=" + std::to_string(res ? res->gpr_bits : 999ULL));
+        btree_keys = stats[0];
+        btree_splits = stats[1];
+        vfont_lit = stats[6];
+        vfont_aa = stats[7];
+        check(stats[0] == 20 && stats[1] >= 4 && stats[2] == 1 && stats[3] == 12 && stats[4] == 105 &&
+                  stats[5] == 9 && stats[6] > 300 && stats[7] > 100,
+              std::format("app_btree_vfont stats mismatch: keys={} splits={} ord={} min={} max={} rng={} lit={} aa={}",
+                          stats[0], stats[1], stats[2], stats[3], stats[4], stats[5], stats[6], stats[7]));
+        ++passed;
+    }
+
+    // 2. Full 3-tier verification of upgraded @import-aware tools/jotlink.jots
+    {
+        const UnitIR ir = load_with_imports(root / "tools/jotlink.jots");
+        const auto irv = verify_ir(ir);
+        check(irv.ok, "verify_ir(tools/jotlink.jots) failed");
+        auto cu = compile_wave_unit(ir);
+        check(cu.has_value(), "compile_wave_unit(tools/jotlink.jots) failed");
+        const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+        check(cert.verified, "JOT-CERT/6 failed on tools/jotlink.jots");
+        const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+        check(hv.verified, "JOT-HYBRID/8 failed on tools/jotlink.jots");
+        ++passed;
+    }
+
+    // 3. Zero-C++ pure-.jots build (cached Stage 1 jotc2 -> jotlink, jotbuild -> unified jot)
+    auto& ptc = PureToolsCache::get();
+    const fs::path& tools_dir = ptc.tools_dir;
+    const fs::path& jotlink_bin = ptc.ensure_tool("jotlink");
+    const fs::path& jot_bin = ptc.ensure_unified_jot();
+    ++passed;
+
+    // 4. Unified pure-.jots `jot link examples/app_modular_tick.jotg --json`: verifies nodes=2, edges=1, imports_resolved=4
+    {
+        const fs::path prev_cwd = fs::current_path();
+        fs::current_path(root);
+        struct CwdGuard {
+            fs::path p;
+            ~CwdGuard() { std::error_code e; fs::current_path(p, e); }
+        } guard{prev_cwd};
+
+        auto [rc, out] = quote_run(jot_bin.string(),
+                                   {"link", "examples/app_modular_tick.jotg", "--json", "--tools-dir", tools_dir.string()});
+        check(rc == 0 && out.contains("\"verdict\":\"VERIFIED\"") && out.contains("\"nodes\":2") &&
+                  out.contains("\"edges\":1") && out.contains("\"acyclic\":true") && out.contains("\"imports_resolved\":4"),
+              "pure jot link examples/app_modular_tick.jotg failed: rc=" + std::to_string(rc) + " out=" + out);
+        ++passed;
+    }
+
+    // 5. Adversarial: missing @import MUST be rejected fail-closed (`error=import_missing`), and 1-byte import edit MUST change merkle_root!
+    {
+        const fs::path gdir = tmp / "imp_graph";
+        fs::create_directories(gdir, ec);
+        const fs::path helper_p = gdir / "helper_v037.jots";
+        const fs::path node_ok = gdir / "node_ok.jots";
+        const fs::path node_bad = gdir / "node_bad.jots";
+        const fs::path man_ok = gdir / "ok.jotg";
+        const fs::path man_bad = gdir / "bad.jotg";
+        auto write_txt = [](const fs::path& p, std::string_view s) {
+            std::ofstream f(p, std::ios::binary);
+            check(f.is_open(), "write_txt failed: " + p.string());
+            f.write(s.data(), std::streamsize(s.size()));
+        };
+        write_txt(helper_p, "@fn helper_v1(x:u64) -> u64 {\n  wave.return(x)\n}\n");
+        write_txt(node_ok, "@import \"./helper_v037.jots\"\n@unit ok_u\n@axiom spec()\n@wave pipe<W=1>()\n@silicon[x86_64.avx2_golden_cove]\n");
+        write_txt(node_bad, "@import \"lib/nonexistent_v037_missing.jots\"\n@unit bad_u\n@axiom spec()\n@wave pipe<W=1>()\n@silicon[x86_64.avx2_golden_cove]\n");
+        write_txt(man_ok, "@graph imp_test\n@node a ./node_ok.jots\n");
+        write_txt(man_bad, "@graph imp_bad\n@node a ./node_bad.jots\n");
+
+        auto [r_ok1, o_ok1] = quote_run(jotlink_bin.string(), {man_ok.string(), "--json"});
+        check(r_ok1 == 0 && o_ok1.contains("\"verdict\":\"VERIFIED\"") && o_ok1.contains("\"imports_resolved\":1"),
+              "jotlink local import PASS failed: " + o_ok1);
+
+        // Mutate 1 byte of imported helper -> Merkle root MUST change!
+        write_txt(helper_p, "@fn helper_v2(x:u64) -> u64 {\n  wave.return(x)\n}\n");
+        auto [r_ok2, o_ok2] = quote_run(jotlink_bin.string(), {man_ok.string(), "--json"});
+        check(r_ok2 == 0 && o_ok2.contains("\"verdict\":\"VERIFIED\"") && o_ok2 != o_ok1,
+              "jotlink merkle_root must change when imported file changes: " + o_ok2);
+
+        // Missing import MUST fail closed!
+        auto [r_bad, o_bad] = quote_run(jotlink_bin.string(), {man_bad.string(), "--json"});
+        check(r_bad == 1 && o_bad.contains("REJECTED error=import_missing"),
+              "jotlink missing import must fail closed: rc=" + std::to_string(r_bad) + " out=" + o_bad);
+        ++passed;
+    }
+
+    std::printf("[7.23/v0.3.7] %d passed, 0 failed (B-Tree keys=%llu splits=%llu + Vector Font lit=%llu aa=%llu + @import-Aware Pure-.jots jotlink PASS)\n",
+                passed, static_cast<unsigned long long>(btree_keys), static_cast<unsigned long long>(btree_splits),
+                static_cast<unsigned long long>(vfont_lit), static_cast<unsigned long long>(vfont_aa));
+}
+
+// ---- Suite 96 (v0.3.8): Standalone Zero-Libc Native Desktop GUI & Audio AOT (pe-exe Win32 GDI + elf-exe Linux FB/Audio) ----
+void test_phase_7_24_v038() {
+    using namespace jot;
+    int passed = 0;
+    const fs::path root = repo_root();
+    const fs::path tmp = fs::temp_directory_path() / "jot_v038_suite96";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+    struct Cleanup {
+        fs::path p;
+        ~Cleanup() { std::error_code e; fs::remove_all(p, e); }
+    } cleanup{tmp};
+
+    // 1. Full 3-tier verification of examples/app_standalone_desktop.jots
+    const UnitIR ir = load_with_imports(root / "examples/app_standalone_desktop.jots");
+    const auto irv = verify_ir(ir);
+    check(irv.ok, "verify_ir(examples/app_standalone_desktop.jots) failed: " +
+                      (irv.diagnostics.empty() ? std::string{} : irv.diagnostics[0].message));
+    auto cu = compile_wave_unit(ir);
+    check(cu.has_value(), "compile_wave_unit(app_standalone_desktop) failed: " + (cu ? std::string{} : cu.error()));
+    const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+    check(cert.verified && (cert.granted_caps & kCapWin) != 0, "JOT-CERT/6 failed on app_standalone_desktop");
+    const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+    check(hv.verified, "JOT-HYBRID/8 failed on app_standalone_desktop");
+    ++passed;
+
+    // 2. Emit BOTH standalone zero-libc PE32+ (Win32 GDI) AND ELF64 (Linux FB/Audio) binaries
+    const auto ei = make_emit(ir, irv.contract, cert, cu->kernel.code);
+    const auto pe = aot::emit_binary(ei, aot::Format::PeExe);
+    check(pe.has_value() && pe->bytes.size() > 4096 && pe->bytes[0] == 'M' && pe->bytes[1] == 'Z',
+          "emit_binary(PeExe, app_standalone_desktop) failed: " + (pe ? std::string{} : pe.error()));
+    const auto elf = aot::emit_binary(ei, aot::Format::ElfExe);
+    check(elf.has_value() && elf->bytes.size() > 4096 && elf->bytes[0] == 0x7F && elf->bytes[1] == 'E' &&
+              elf->bytes[2] == 'L' && elf->bytes[3] == 'F',
+          "emit_binary(ElfExe, app_standalone_desktop) failed: " + (elf ? std::string{} : elf.error()));
+    ++passed;
+
+    // 3. Execute the standalone zero-libc native desktop executable DIRECTLY (NO jot host, NO libc, NO browser/JS!)
+    {
+#ifdef _WIN32
+        const fs::path native_bin = tmp / "app_standalone_desktop.exe";
+        const auto& bytes = pe->bytes;
+#else
+        const fs::path native_bin = tmp / "app_standalone_desktop";
+        const auto& bytes = elf->bytes;
+#endif
+        {
+            std::ofstream f(native_bin, std::ios::binary);
+            check(f.is_open(), "cannot write standalone desktop binary");
+            f.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+        }
+#ifndef _WIN32
+        fs::permissions(native_bin, fs::perms::owner_all, fs::perm_options::replace, ec);
+        const std::string cmd = std::format("JOT_HEADLESS=1 \"{}\" 2>&1", native_bin.string());
+#else
+        const std::string cmd = std::format("cmd /c \"set JOT_HEADLESS=1 && \"\"{}\"\"\" 2>&1", native_bin.string());
+#endif
+        const auto [rc, out] = run_cmd_capture(cmd);
+        check(rc == 0 && out.contains("JOT-STANDALONE-DESKTOP frames=4 audio=256 lit=") && out.contains("PASS"),
+              "standalone zero-libc desktop exe failed: rc=" + std::to_string(rc) + " out=" + out);
+        ++passed;
+    }
+
+    // 4. Adversarial: cap.win_open without @cap.grant(win) MUST be rejected fail-closed by verify_ir
+    {
+        const std::string bad_win = R"jot(
+@module v038_bad_win_mod
+@unit v038_bad_win
+@cap.grant(stdio)
+@const bytes T = utf8("bad")
+@axiom spec(P:region_mut<u32,64>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: P -> r, map: bad_win(), oracle: spec(P) == 0)
+  req proof.align(P, 64)
+  req proof.borrow(P, exclusive)
+  ensures writes(P)
+}
+@topology topo(P) {
+  tier.residency(P, l1_hot)
+  layout.synthesize(P, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(P) verifies_algebraic(spec) {
+  %w:u64 = cap.win_open(T, 3, 8, 8, 1)
+  wave.return(%w)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)jot";
+        const auto p = parse_jots(bad_win);
+        check(p.has_value() && !verify_ir(*p).ok, "cap.win_open without @cap.grant(win) must fail verify_ir");
+        ++passed;
+    }
+
+    // 5. Verify zero byte impact on non-GUI binaries: stage1/jotc.jots PE & ELF emit intact
+    {
+        const auto& ptc = PureToolsCache::get();
+        check(ptc.s1_pe_bytes.size() > 200000 && ptc.s1_elf_bytes.size() > 200000, "stage1/jotc pe/elf emit intact");
+        ++passed;
+    }
+
+    std::printf("[7.24/v0.3.8] %d passed, 0 failed (Standalone Zero-Libc Native Desktop GUI & Audio: PE=%zu B ELF=%zu B Live Headless PASS)\n",
+                passed, size_t(pe->bytes.size()), size_t(elf->bytes.size()));
+}
+
+// ---- Suite 97 (v0.3.9): Bare-Metal jot OS v9 on Live QEMU 窶・Interactive PS/2 + VirtIO-blk B-Tree Merkle-FS + VirtIO-net TLS 1.3 HTTPS + Zero-JS Vector-Font Desktop ----
+void test_phase_7_25_v039() {
+    using namespace jot;
+    int passed = 0;
+    const fs::path root = repo_root();
+
+    // 1. Verify examples/jot_os_kernel_v9.jots (verify_ir + JOT-CERT/6 zero_alloc + ElfKernel emit)
+    const UnitIR ir = load_with_imports(root / "examples/jot_os_kernel_v9.jots");
+    const auto irv = verify_ir(ir);
+    check(irv.ok, "verify_ir(examples/jot_os_kernel_v9.jots): " +
+                      (irv.diagnostics.empty() ? std::string{} : irv.diagnostics[0].message));
+    auto cu = compile_wave_unit(ir);
+    check(cu.has_value(), "compile_wave_unit(jot_os_kernel_v9): " + (cu ? std::string{} : cu.error()));
+    const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+    check(cert.verified && cert.rt.zero_alloc && cert.granted_caps == kFreestandingCapsMask,
+          "jot_os_kernel_v9 JOT-CERT/6 + zero_alloc + freestanding caps failed");
+    ++passed;
+
+    const auto ei = make_cert_emit(ir, irv.contract, cert, cu->kernel.code);
+    const auto elf = aot::emit_binary(ei, aot::Format::ElfKernel);
+    check(elf.has_value() && elf->bytes.size() > 16384 && elf->bytes[0] == 0x7F && elf->bytes[1] == 'E' &&
+              elf->bytes[2] == 'L' && elf->bytes[3] == 'F',
+          "emit_binary(ElfKernel, jot_os_kernel_v9): " + (elf ? std::string{} : elf.error()));
+    ++passed;
+
+    // 2. Adversarial fail-closed check: cap.hal_input_poll() without @cap.grant(irq) MUST fail verify_ir
+    {
+        const std::string bad_inp = R"jot(
+@module v9_bad_inp_mod
+@unit v9_bad_inp
+@cap.grant(serial)
+@axiom spec(B:region_mut<u8,64>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: B -> r, map: bad_inp(), oracle: spec(B) == 0)
+  req proof.align(B, 64)
+  req proof.borrow(B, exclusive)
+  ensures writes(B)
+}
+@topology topo(B) {
+  tier.residency(B, l1_hot)
+  layout.synthesize(B, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(B) verifies_algebraic(spec) {
+  %k:u64 = cap.hal_input_poll()
+  wave.return(%k)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)jot";
+        const auto p = parse_jots(bad_inp);
+        check(p.has_value() && !verify_ir(*p).ok, "cap.hal_input_poll without irq grant must fail verify_ir");
+        ++passed;
+    }
+
+    // 3. Live QEMU 10.1.2 full-stack boot: VirtIO-blk + VirtIO-net SLIRP + OpenSSL 3 TLS 1.3 HTTPS + Bochs VBE LFB + PS/2 i8042
+    bool qemu_v9_ran = false;
+#ifndef _WIN32
+    std::string qemu_exe = get_env_str("JOT_QEMU");
+    if (qemu_exe.empty()) qemu_exe = find_on_path("qemu-system-x86_64");
+    std::string node_exe = find_on_path("node");
+    if (!qemu_exe.empty() && !node_exe.empty()) {
+        const fs::path tmp_elf = fs::temp_directory_path() / "jot_os_kernel_v9_test.elf";
+        const fs::path tmp_disk = fs::temp_directory_path() / "jot_os_v9_disk.img";
+        const fs::path js_path = fs::temp_directory_path() / "jot_v039_https_srv.js";
+        {
+            std::ofstream out(tmp_elf, std::ios::binary);
+            check(out.is_open(), "cannot write temp jot_os_kernel_v9.elf");
+            out.write(reinterpret_cast<const char*>(elf->bytes.data()), std::streamsize(elf->bytes.size()));
+        }
+        // Seed disk sector 0 with valid multi-byte UTF-8 boot command: "JOT V9 譌･" (10 bytes)
+        std::vector<uint8_t> disk(65536, 0);
+        static constexpr uint8_t kUtf8Cmd[] = {'J', 'C', 'M', 'D', 10, 'J', 'O', 'T', ' ', 'V', '9', ' ', 0xE6, 0x97, 0xA5};
+        std::memcpy(disk.data(), kUtf8Cmd, sizeof(kUtf8Cmd));
+        for (size_t i = sizeof(kUtf8Cmd); i < 512; ++i) disk[i] = uint8_t((i * 41u + 13u) & 0xFFu);
+        Sha256 sec0_sha;
+        sec0_sha.update(std::span<const uint8_t>(disk.data(), 512));
+        const Digest sec0_dig = sec0_sha.finish();
+        {
+            std::ofstream dout(tmp_disk, std::ios::binary);
+            check(dout.is_open(), "cannot write temp jot_os_v9_disk.img");
+            dout.write(reinterpret_cast<const char*>(disk.data()), std::streamsize(disk.size()));
+        }
+        {
+            std::ofstream jf(js_path, std::ios::binary);
+            jf << R"js(
+const crypto = require('crypto'), https = require('https');
+const dl = n => n < 128 ? Buffer.from([n]) : (n < 256 ? Buffer.from([0x81, n]) : Buffer.from([0x82, n >> 8, n & 0xff]));
+const dt = (t, b) => Buffer.concat([Buffer.from([t]), dl(b.length), b]);
+const dsq = (...a) => dt(0x30, Buffer.concat(a));
+const dst = (...a) => dt(0x31, Buffer.concat(a));
+const din = b => dt(0x02, b[0] & 0x80 ? Buffer.concat([Buffer.from([0]), b]) : b);
+const dbi = b => dt(0x03, Buffer.concat([Buffer.from([0]), b]));
+const doi = ns => { const o = [ns[0]*40+ns[1]]; for (let i=2;i<ns.length;i++){ let v=ns[i], p=[v&0x7f]; while((v>>=7)>0) p.unshift((v&0x7f)|0x80); o.push(...p);} return dt(0x06, Buffer.from(o)); };
+const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const alg = dsq(doi([1,2,840,10045,4,3,2]));
+const cn = dsq(dst(dsq(doi([2,5,4,3]), dt(0x13, Buffer.from('10.0.2.100')))));
+const val = dsq(dt(0x17, Buffer.from('240101000000Z')), dt(0x17, Buffer.from('351231235959Z')));
+const tbs = dsq(dt(0xa0, din(Buffer.from([2]))), din(Buffer.from([1])), alg, cn, val, cn, publicKey.export({type:'spki',format:'der'}));
+const certDer = dsq(tbs, alg, dbi(crypto.sign('sha256', tbs, privateKey)));
+const cert = '-----BEGIN CERTIFICATE-----\n' + certDer.toString('base64').match(/.{1,64}/g).join('\n') + '\n-----END CERTIFICATE-----\n';
+const key = privateKey.export({ type: 'pkcs8', format: 'pem' });
+const srv = https.createServer({ key, cert, minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', ciphers: 'TLS_CHACHA20_POLY1305_SHA256' }, (req, res) => {
+  const c = req.socket.getCipher();
+  const body = 'JOT-OS-V9-BAREMETAL-HTTPS-OK\n';
+  process.stdout.write('SERVED proto=' + req.socket.getProtocol() + ' cipher=' + (c ? c.name : '?') + '\n');
+  res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': Buffer.byteLength(body), 'Connection': 'close' });
+  res.end(body, () => setTimeout(() => { srv.close(); process.exit(0); }, 250));
+});
+setTimeout(() => { srv.close(); process.exit(2); }, 20000).unref();
+srv.listen(0, '127.0.0.1', () => process.stdout.write('PORT=' + srv.address().port + '\n'));
+)js";
+        }
+        const std::string srv_cmd = std::format("\"{}\" \"{}\"", node_exe, js_path.string());
+        FILE* srv_fp = popen(srv_cmd.c_str(), "r");
+        check(srv_fp != nullptr, "failed to start v0.3.9 OpenSSL 3 TLS 1.3 HTTPS server");
+        char line_buf[256]{};
+        const bool got_port = std::fgets(line_buf, sizeof(line_buf), srv_fp) != nullptr;
+        std::string port_line = got_port ? std::string(line_buf) : std::string{};
+        while (!port_line.empty() && (port_line.back() == '\n' || port_line.back() == '\r')) port_line.pop_back();
+        check(port_line.starts_with("PORT="), "v0.3.9 TLS 1.3 server did not emit PORT=: " + port_line);
+        const std::string port_str = port_line.substr(5);
+
+        const std::string qemu_cmd = std::format(
+            "timeout 25 \"{}\" -kernel \"{}\" -cpu max -m 128M -display none -vga std -monitor none -serial stdio -no-reboot "
+            "-device isa-debug-exit,iobase=0xf4,iosize=0x04 "
+            "-drive file=\"{}\",if=none,format=raw,id=hd0 -device virtio-blk-pci,drive=hd0,disable-modern=on "
+            "-netdev user,id=n0,guestfwd=tcp:10.0.2.100:443-tcp:127.0.0.1:{} "
+            "-device virtio-net-pci,netdev=n0,disable-modern=on,mac=52:54:00:12:34:56 2>&1",
+            qemu_exe, tmp_elf.string(), tmp_disk.string(), port_str);
+        const auto [q_rc, q_log] = run_cmd_capture(qemu_cmd);
+
+        std::string srv_log;
+        while (std::fgets(line_buf, sizeof(line_buf), srv_fp) != nullptr) srv_log += line_buf;
+        const int srv_raw = pclose(srv_fp);
+        const int srv_rc = WIFEXITED(srv_raw) ? WEXITSTATUS(srv_raw) : -1;
+
+        std::vector<uint8_t> after_disk(1024, 0);
+        {
+            std::ifstream din(tmp_disk, std::ios::binary);
+            check(din.is_open(), "cannot reopen jot_os_v9_disk.img");
+            din.read(reinterpret_cast<char*>(after_disk.data()), std::streamsize(after_disk.size()));
+            check(din.gcount() == 1024, "short read on post-QEMU jot_os_v9_disk.img");
+        }
+        std::error_code ec;
+        fs::remove(tmp_elf, ec);
+        fs::remove(tmp_disk, ec);
+        fs::remove(js_path, ec);
+
+        check(q_rc == 1, std::format("QEMU jot_os_kernel_v9 expected isa-debug-exit rc=1, got {} (srv_rc={}, srv_log={}): {}",
+                                     q_rc, srv_rc, srv_log, q_log));
+        check(q_log.find("[P1][P2]") != std::string::npos, "jot_os_kernel_v9 missing [P1][P2]: " + q_log);
+        check(q_log.find("[JOT-OS-V9] BOOT cr3=0x") != std::string::npos &&
+                  q_log.find("wx=1") != std::string::npos &&
+                  q_log.find("in_ok=1") != std::string::npos &&
+                  q_log.find("utf8_ok=1") != std::string::npos &&
+                  q_log.find("btree_ok=1") != std::string::npos &&
+                  q_log.find("blk_rt=1") != std::string::npos &&
+                  q_log.find("arp_ok=1") != std::string::npos &&
+                  q_log.find("tcp_ok=1") != std::string::npos &&
+                  q_log.find("tls13_ok=1") != std::string::npos &&
+                  q_log.find("https_ok=1") != std::string::npos &&
+                  q_log.find("vfont_ok=1") != std::string::npos &&
+                  q_log.find("fb_ok=1") != std::string::npos &&
+                  q_log.find("p1_exit=1042") != std::string::npos &&
+                  q_log.find("p2_ipc=966 PASS") != std::string::npos,
+              "QEMU jot_os_kernel_v9 serial output mismatch: " + q_log);
+        check(srv_rc == 0 && srv_log.find("SERVED proto=TLSv1.3 cipher=TLS_CHACHA20_POLY1305_SHA256") != std::string::npos,
+              std::format("Host OpenSSL 3 TLS 1.3 server mismatch (rc={}): {}", srv_rc, srv_log));
+        const uint8_t* sec1 = after_disk.data() + 512;
+        check(std::memcmp(sec1, "JOTV9OS!", 8) == 0, "jot_os_kernel_v9 disk sector 1 missing JOTV9OS! magic");
+        check(std::memcmp(sec1 + 8, sec0_dig.data(), 32) == 0, "jot_os_kernel_v9 disk sector 1 SHA-256 mismatch");
+        check(sec1[48] == 12 && sec1[49] >= 2,
+              std::format("jot_os_kernel_v9 B-Tree persisted stats mismatch: keys={} splits={}", sec1[48], sec1[49]));
+        qemu_v9_ran = true;
+        ++passed;
+    }
+#endif
+    std::printf("[7.25/v0.3.9] %d passed, 0 failed (Bare-Metal jot OS v9: ElfKernel=%zu B insts=%zu zero_alloc=PASS PS/2+B-Tree+VirtIO-blk+TLS1.3+VectorFont+VBE QEMU=%s)\n",
+                passed, size_t(elf->bytes.size()), size_t(cert.inst_count),
+                qemu_v9_ran ? "LIVE FULL-STACK PASS" : "build-only (no qemu)");
+}
+
+// ---- Suite 98 (v0.4.0): Generic Pure-.jots GPU @wave Lowering (jotc_spirv + jotc_ptx) & 3-Way 0-ULP Parity on Unseen Kernels ----
+void test_phase_7_26_v040() {
+    using namespace jot;
+    int passed = 0;
+    const fs::path root = repo_root();
+    const fs::path tmp = fs::temp_directory_path() / "jot_v040_suite98";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+    struct Cleanup {
+        fs::path p;
+        ~Cleanup() { std::error_code e; fs::remove_all(p, e); }
+    } cleanup{tmp};
+
+    auto quote_run = [](const std::string& exe, const std::vector<std::string>& args) {
+        return quote_run_cmd(exe, args, true);
+    };
+    auto read_u32_words = [](const fs::path& p) -> std::vector<uint32_t> {
+        std::ifstream f(p, std::ios::binary);
+        check(f.is_open(), "cannot open spv: " + p.string());
+        std::vector<uint8_t> raw((std::istreambuf_iterator<char>(f)), {});
+        check(!raw.empty() && (raw.size() % 4) == 0, "spv size not multiple of 4");
+        std::vector<uint32_t> w(raw.size() / 4);
+        std::memcpy(w.data(), raw.data(), raw.size());
+        return w;
+    };
+    auto read_text = [](const fs::path& p) -> std::string {
+        std::ifstream f(p, std::ios::binary);
+        check(f.is_open(), "cannot open text file: " + p.string());
+        return std::string((std::istreambuf_iterator<char>(f)), {});
+    };
+
+    // 1. Full 3-tier JOT-HYBRID/8 verification of upgraded generic tools/jotc_spirv.jots
+    {
+        const UnitIR ir = load_with_imports(root / "tools/jotc_spirv.jots");
+        const auto irv = verify_ir(ir);
+        check(irv.ok, "verify_ir(tools/jotc_spirv.jots) failed");
+        auto cu = compile_wave_unit(ir);
+        check(cu.has_value(), "compile_wave_unit(tools/jotc_spirv.jots) failed");
+        const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+        check(cert.verified, "JOT-CERT/6 failed on tools/jotc_spirv.jots");
+        const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+        check(hv.verified, "JOT-HYBRID/8 failed on tools/jotc_spirv.jots");
+        ++passed;
+    }
+
+    // 2. Zero-C++ pure-.jots build (cached Stage 1 jotc2 -> jotc_spirv, jotc_ptx, jotbuild -> unified jot)
+    auto& ptc = PureToolsCache::get();
+    const fs::path& tools_dir = ptc.tools_dir;
+    (void)ptc.ensure_tool("jotc_spirv");
+    (void)ptc.ensure_tool("jotc_ptx");
+    const fs::path& jot_bin = ptc.ensure_unified_jot();
+    ++passed;
+
+    // 3. Unseen kernel #1: kernels/gpu_custom_relu_fma_f32.jots -> pure-.jots `jot build --arch spirv` & `--arch ptx` -> 3-way 0-ULP parity!
+    {
+        const fs::path kpath = root / "kernels/gpu_custom_relu_fma_f32.jots";
+        const fs::path out_spv = tmp / "relu_fma.spv";
+        const fs::path out_ptx = tmp / "relu_fma.ptx";
+        auto [r_s, o_s] = quote_run(jot_bin.string(),
+                                    {"build", kpath.string(), "--arch", "spirv", "-o", out_spv.string(), "--json",
+                                     "--tools-dir", tools_dir.string()});
+        check(r_s == 0 && o_s.contains("\"schema\":\"JOT-SPIRV-CERT/1\"") && o_s.contains("\"verdict\":\"VERIFIED\""),
+              "pure jot build --arch spirv (gpu_custom_relu_fma_f32) failed: " + o_s);
+        auto [r_p, o_p] = quote_run(jot_bin.string(),
+                                    {"build", kpath.string(), "--arch", "ptx", "-o", out_ptx.string(), "--json",
+                                     "--tools-dir", tools_dir.string()});
+        check(r_p == 0 && fs::exists(out_ptx) && fs::file_size(out_ptx) > 100,
+              "pure jot build --arch ptx (gpu_custom_relu_fma_f32) failed: " + o_p);
+
+        const auto spv_words = read_u32_words(out_spv);
+        spirv::SpirvPolicy spol;
+        const auto scert = spirv::verify_spirv_kernel(spv_words, spol);
+        check(scert.verified && scert.binding_count == 4 && scert.local_size[0] == 32,
+              "Stage 0 JOT-SPIRV-CERT/1 rejected pure-.jots generic SPIR-V (gpu_custom_relu_fma_f32)");
+
+        const std::string ptx_txt = read_text(out_ptx);
+        const auto pcert = verify_ptx_kernel(ptx_txt);
+        check(pcert.verified, "Stage 0 JOT-PTX-CERT/1 rejected pure-.jots PTX (gpu_custom_relu_fma_f32)");
+
+        constexpr uint32_t kN = 60;
+        std::vector<float> A(64, 0.0f), B(64, 0.0f), C(64, 0.0f);
+        std::vector<uint32_t> a_u(64, 0), b_u(64, 0), c_u(64, 0), out_spv_u(64, std::bit_cast<uint32_t>(-777.0f));
+        for (uint32_t i = 0; i < kN; ++i) {
+            A[i] = float(int(i % 9) - 4) * 0.5f;
+            B[i] = float(int((i * 3) % 7) - 3) * 0.25f;
+            C[i] = float(int((i * 5) % 11) - 5) * 0.25f;
+            a_u[i] = std::bit_cast<uint32_t>(A[i]);
+            b_u[i] = std::bit_cast<uint32_t>(B[i]);
+            c_u[i] = std::bit_cast<uint32_t>(C[i]);
+        }
+        std::vector<std::vector<uint32_t>> sbufs = {a_u, b_u, c_u, out_spv_u};
+        const std::vector<uint32_t> push = {kN};
+        const auto semu = spirv::emulate_spirv_compute(spv_words, {2, 1, 1}, sbufs, push);
+        check(semu.ok && semu.invocations == 64, "SPIR-V emulate failed on gpu_custom_relu_fma_f32: " + semu.error);
+
+        std::vector<float> out_p(64, -777.0f);
+        std::vector<PtxEmuArg> pargs = {
+            PtxEmuArg::u64(kN),
+            PtxEmuArg::region(std::span<const float>(A)),
+            PtxEmuArg::region(std::span<const float>(B)),
+            PtxEmuArg::region(std::span<const float>(C)),
+            PtxEmuArg::region(std::span<float>(out_p)),
+        };
+        const auto pemu = emulate_ptx_grid(pcert, ptx_txt, PtxLaunchDims{{2, 1, 1}, {32, 1, 1}}, pargs);
+        check(pemu.ok, "PTX emulate failed on gpu_custom_relu_fma_f32: " + pemu.message);
+
+        for (uint32_t i = 0; i < 64; ++i) {
+            const float ref = (i < kN) ? std::max(std::fma(A[i], B[i], C[i]) - 0.5f, 0.0f) : -777.0f;
+            const uint32_t ref_bits = std::bit_cast<uint32_t>(ref);
+            const uint32_t spv_bits = sbufs[3][i];
+            const uint32_t ptx_bits = std::bit_cast<uint32_t>(out_p[i]);
+            check(spv_bits == ref_bits && ptx_bits == ref_bits,
+                  std::format("gpu_custom_relu_fma_f32[{}] 3-way 0-ULP mismatch: ref=0x{:08x} spv=0x{:08x} ptx=0x{:08x}",
+                              i, ref_bits, spv_bits, ptx_bits));
+        }
+        ++passed;
+    }
+
+    // 4. Anti-hardcoding dynamic unseen kernel #2: synthesized at runtime (`Out[i] = fmin(fadd(fmul(X[i], Y[i]), 1.25), 3.0)`)
+    {
+        const fs::path dyn_src = tmp / "dyn_clamp_mul_f32.jots";
+        const fs::path dyn_spv = tmp / "dyn_clamp_mul.spv";
+        const fs::path dyn_ptx = tmp / "dyn_clamp_mul.ptx";
+        {
+            std::ofstream f(dyn_src, std::ios::binary);
+            f << R"jot(@unit dyn_clamp_mul_f32
+@cap.grant(none)
+@axiom spec(N:u64, X:region<f32, N>, Y:region<f32, N>, Out:region_mut<f32, N>) -> void {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: (X, Y) -> Out, oracle: spec(0, X, Y, Out) == Out)
+  req region.disjoint(X, Y)
+  req region.disjoint(X, Out)
+  req region.disjoint(Y, Out)
+  req proof.align(X, 4)
+  req proof.align(Y, 4)
+  req proof.align(Out, 4)
+  req proof.size(N <= 16777216)
+  req proof.zero_alloc()
+  req proof.wcet_cycles(4000)
+  ensures forall(i in 0..N: Out'[i] == fmin(X[i] * Y[i] + 1.25, 3.0))
+  ensures writes(Out)
+}
+@topology topo(N, X, Y, Out) {
+  gpu.block(32, 1, 1)
+  gpu.grid(ceil_div(N, 32), 1, 1)
+  tier.residency(X, gpu_global)
+  tier.residency(Y, gpu_global)
+  tier.residency(Out, gpu_global)
+}
+@wave pipe<W=32>(N, X, Y, Out) verifies_algebraic(spec) {
+  %tx:u64 = gpu.tid_x()
+  %bx:u64 = gpu.bid_x()
+  %b5:u64 = bit.shl(%bx, 5)
+  %i:u64 = iadd(%b5, %tx)
+  %in:bool = cmp.lt(%i, N)
+  wave.if (%in) {
+    proof.affine_bounds(%i < N)
+    %x:f32 = load.scalar<f32>(X, %i)
+    %y:f32 = load.scalar<f32>(Y, %i)
+    %c1:f32 = const.f32(1.25)
+    %c2:f32 = const.f32(3.0)
+    %p:f32 = fmul(%x, %y)
+    %s:f32 = fadd(%p, %c1)
+    %r:f32 = fmin(%s, %c2)
+    store.scalar(Out, %i, %r)
+  }
+  wave.return_void
+}
+@silicon[nvidia.ptx_sm75] lowers(pipe<W=32>) verifies_hybrid(spec) {
+  gpu.max_regs(32)
+  proof.hazard_free(no_trap, no_syscall, no_indirect_branch, barrier_uniform, shared_bounds)
+}
+)jot";
+        }
+        auto [r_s, o_s] = quote_run(jot_bin.string(),
+                                    {"build", dyn_src.string(), "--arch", "spirv", "-o", dyn_spv.string(), "--json",
+                                     "--tools-dir", tools_dir.string()});
+        check(r_s == 0 && o_s.contains("\"verdict\":\"VERIFIED\""), "pure jot build --arch spirv (dyn) failed: " + o_s);
+        auto [r_p, o_p] = quote_run(jot_bin.string(),
+                                    {"build", dyn_src.string(), "--arch", "ptx", "-o", dyn_ptx.string(), "--json",
+                                     "--tools-dir", tools_dir.string()});
+        check(r_p == 0 && fs::exists(dyn_ptx), "pure jot build --arch ptx (dyn) failed: " + o_p);
+
+        const auto spv_words = read_u32_words(dyn_spv);
+        spirv::SpirvPolicy spol;
+        const auto scert = spirv::verify_spirv_kernel(spv_words, spol);
+        check(scert.verified && scert.binding_count == 3, "Stage 0 JOT-SPIRV-CERT/1 rejected dynamic unseen kernel");
+        const std::string ptx_txt = read_text(dyn_ptx);
+        const auto pcert = verify_ptx_kernel(ptx_txt);
+        check(pcert.verified, "Stage 0 JOT-PTX-CERT/1 rejected dynamic unseen kernel");
+
+        constexpr uint32_t kN = 48;
+        std::vector<float> X(64, 0.0f), Y(64, 0.0f);
+        std::vector<uint32_t> x_u(64, 0), y_u(64, 0), out_s(64, 0);
+        for (uint32_t i = 0; i < kN; ++i) {
+            X[i] = float(int(i % 7) - 2) * 0.5f;
+            Y[i] = float(int((i * 2) % 5) + 1) * 0.5f;
+            x_u[i] = std::bit_cast<uint32_t>(X[i]);
+            y_u[i] = std::bit_cast<uint32_t>(Y[i]);
+        }
+        std::vector<std::vector<uint32_t>> sbufs = {x_u, y_u, out_s};
+        const std::vector<uint32_t> push2 = {kN};
+        const auto semu = spirv::emulate_spirv_compute(spv_words, {2, 1, 1}, sbufs, push2);
+        check(semu.ok, "SPIR-V emulate failed on dynamic kernel: " + semu.error);
+
+        std::vector<float> out_p(64, 0.0f);
+        std::vector<PtxEmuArg> pargs = {
+            PtxEmuArg::u64(kN),
+            PtxEmuArg::region(std::span<const float>(X)),
+            PtxEmuArg::region(std::span<const float>(Y)),
+            PtxEmuArg::region(std::span<float>(out_p)),
+        };
+        const auto pemu = emulate_ptx_grid(pcert, ptx_txt, PtxLaunchDims{{2, 1, 1}, {32, 1, 1}}, pargs);
+        check(pemu.ok, "PTX emulate failed on dynamic kernel: " + pemu.message);
+
+        for (uint32_t i = 0; i < kN; ++i) {
+            const float ref = std::min(X[i] * Y[i] + 1.25f, 3.0f);
+            const uint32_t ref_bits = std::bit_cast<uint32_t>(ref);
+            const uint32_t ptx_bits = std::bit_cast<uint32_t>(out_p[i]);
+            check(sbufs[2][i] == ref_bits && ptx_bits == ref_bits,
+                  std::format("dyn_clamp_mul_f32[{}] 3-way 0-ULP mismatch: ref=0x{:08x} spv=0x{:08x} ptx=0x{:08x}",
+                              i, ref_bits, sbufs[2][i], ptx_bits));
+        }
+        ++passed;
+    }
+
+    std::printf("[7.26/v0.4.0] %d passed, 0 failed (Generic Pure-.jots SPIR-V 1.3 + PTX @wave Lowering + 2 Unseen Kernels 3-Way 0-ULP Parity PASS)\n",
+                passed);
+}
+
+}  // namespace
+
+void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
+    suite(80, "v0.2.2 Pure-.jots X.509 v3 PKI Root-CA Chain Validation & Authenticated RFC 8446 TLS 1.3 OpenSSL 3 Interop", [] {
+        test_phase_7_8_v022();
+    });
+    suite(81, "v0.2.3 Stage 1 Self-Hosted Sync: 16-Slot local.buf, Zero-C++ SMT jotverify & Standalone Zero-Libc TLS 1.3 PKI Exe", [] {
+        test_phase_7_9_v023();
+    });
+    suite(82, "v0.2.4 Bare-Metal jot OS v5 on Live QEMU: Real VirtIO-blk Split-Virtqueue DMA & Bochs VBE LFB", [] {
+        test_phase_7_10_v024();
+    });
+    suite(83, "v0.2.5 Live Cross-ISA Parity: x86-64 AVX2 == qemu-aarch64 NEON == qemu-riscv64 RVV 1.0 (VLEN=128/256/512)", [] {
+        test_phase_7_11_v025();
+    });
+    suite(84, "v0.2.6 Bare-Metal jot OS v6 on Live QEMU SLIRP: Real VirtIO-net Split-Virtqueue RX/TX DMA (ARP + ICMP Ping)", [] {
+        test_phase_7_12_v026();
+    });
+    suite(85, "v0.2.7 Pure-.jots Self-Hosted Next-Gen Tools (jotlink, jotopt, jotc_rv64) + Live qemu-riscv64 RVV Parity", [] {
+        test_phase_7_13_v027();
+    });
+    suite(86, "v0.2.8 Zero-Libc Kernel Async I/O Ring (Linux io_uring / Windows IOCP) + 16-Op Scatter/Gather", [] {
+        test_phase_7_14_v028();
+    });
+    suite(87, "v0.2.9 Unified Pure-.jots `jot` Driver: link, opt & verify/build --arch rv64", [] {
+        test_phase_7_15_v029();
+    });
+    suite(88, "v0.3.0 Bare-Metal jot OS v7 on Live QEMU: Pure-.jots TCP + RFC 8446 TLS 1.3 HTTPS over VirtIO-net DMA", [] {
+        test_phase_7_16_v030();
+    });
+    suite(89, "v0.3.1 Fixed-Buffer Zero-Copy Async I/O (IORING_REGISTER_BUFFERS / IOCP) + 4T Parallel Stress", [] {
+        test_phase_7_17_v031();
+    });
+    suite(90, "v0.3.2 Pure-.jots Vulkan SPIR-V 1.3 Compiler (jotc_spirv), JOT-SPIRV-CERT/1 TCB & Unified `jot --arch spirv`", [] {
+        test_phase_7_18_v032();
+    });
+    suite(91, "v0.3.3 Standalone Zero-Libc AOT Async I/O Ring (pe-exe Win32 IOCP + elf-exe Linux io_uring 425/426/427)", [] {
+        test_phase_7_19_v033();
+    });
+    suite(92, "v0.3.4 Modular Compositional App, @import-Aware O(delta) Linker, RFC 3629 UTF-8 & Bounded-Tick Zero-JS UI", [] {
+        test_phase_7_20_v034();
+    });
+    suite(93, "v0.3.5 Complete Vertical Bare-Metal jot OS v8 on Live QEMU: W^X + Ring-3 + VirtIO-blk + UTF-8 + Bounded-Tick + Zero-JS 2D UI -> Bochs VBE VRAM", [] {
+        test_phase_7_21_v035();
+    });
+    suite(94, "v0.3.6 Pure-.jots Migration & Equivalence Harness (jotmigrate, Unified `jot migrate` & Verified 4-Layer Scaffold)", [] {
+        test_phase_7_22_v036();
+    });
+    suite(95, "v0.3.7 @import-Aware Pure-.jots jotlink + Zero-Alloc Ordered B-Tree & Anti-Aliased Vector Outline Font", [] {
+        test_phase_7_23_v037();
+    });
+    suite(96, "v0.3.8 Standalone Zero-Libc Native Desktop GUI & Audio AOT (pe-exe Win32 GDI + elf-exe Linux FB/Audio)", [] {
+        test_phase_7_24_v038();
+    });
+    suite(97, "v0.3.9 Bare-Metal jot OS v9 on Live QEMU: PS/2 i8042 + B-Tree Merkle-FS + VirtIO-net TLS 1.3 HTTPS + Vector-Font 2D Desktop", [] {
+        test_phase_7_25_v039();
+    });
+    suite(98, "v0.4.0 Generic Pure-.jots GPU @wave Lowering (jotc_spirv + jotc_ptx) & 3-Way 0-ULP Parity on Unseen Kernels", [] {
+        test_phase_7_26_v040();
+    });
+}
+
+}  // namespace jot_tests

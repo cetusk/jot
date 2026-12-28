@@ -6,6 +6,23 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.4.1] - 2026-12-29 — Whole-Repository Optimization: `lib/net_baremetal.jots`, 5-TU Parallel Build & `PureToolsCache`
+
+`v0.4.1` consolidates and optimizes the entire repository across `.jots` modularity, C++ build parallelism, adversarial test execution speed, and documentation consistency — removing ~2,020 lines of duplicated code across bare-metal kernels and tests with zero TCB relaxations and byte-identical Stage 1 / bare-metal fixed points.
+
+### Highlights
+
+- **Shared Bare-Metal Networking Standard Library (`lib/net_baremetal.jots`, 26th `@import` module)**:
+  Extracted the zero-alloc Ethernet + ARP + RFC 793 TCP + RFC 8446 TLS 1.3 (`X25519` + `HKDF-SHA256` + `ChaCha20-Poly1305`) HTTPS client shared by `examples/jot_os_kernel_v7.jots` (**1,766 → 255 lines, -85.6%**) and `examples/jot_os_kernel_v9.jots` (**2,087 → 577 lines, -72.4%**) into reusable `lib/net_baremetal.jots` (`1,510 lines`), eliminating **~1,510 lines of duplicated `.jots` code** while preserving identical ELF64 binary sizes (`57,504 B` / `78,048 B`) and live QEMU 10.1.2 OpenSSL 3 TLS 1.3 HTTPS verification (Suites 88 & 97).
+- **3-TU Parallel Test Split & Process-Wide `PureToolsCache` (`tests/jot_test_helpers.hpp`, `tests/jot_tests_phase5.cpp`, `tests/jot_tests_phase7.cpp`)**:
+  Split `tests/jot_tests_phase5.cpp` (7,100 lines) into `tests/jot_tests_phase5.cpp` (Suites 64–79, 2,874 lines) and `tests/jot_tests_phase7.cpp` (Suites 80–98, 3,605 lines) backed by shared `tests/jot_test_helpers.hpp` (`make_cert_emit`, `make_emit`, `quote_run_cmd`, `PureToolsCache`). Eliminated **~510 lines of test boilerplate** and 8 redundant per-suite `stage1/jotc.jots` hybrid-verify + bootstrap cycles (building `jotc1 -> jotc2`, `jotbuild`, and unified `jot` lazily once per process while keeping every `--suite <N>` self-contained).
+- **5-TU Parallel Windows MSVC Build (`scripts/build.ps1`) & Documentation Sync**:
+  Upgraded `scripts/build.ps1` to compile all 5 translation units (`jot_main.cpp`, `jot_bench.cpp`, `jot_adversarial_tests.cpp`, `jot_tests_phase5.cpp`, `jot_tests_phase7.cpp`) in a single `/MP5` pass before linking `jot.exe` and `jot_tests.exe`, matching Linux 5-TU parallel compilation (`160.2 s` Windows MSVC `/W4 /WX`, 0 warnings). Synchronized `README.md`, `README.ja.md`, and `AGENTS.md` to 26 stdlib modules, 33 kernels, and 98 adversarial suites.
+- **Full Dual-OS & Zero-C++ Verification**:
+  Verified on Windows MSVC (`/W4 /WX`, 0 warnings, all 15 targeted refactored suites + Suite 32 PASS) and Linux GCC 14.3.0 (`-Wall -Wextra -Werror`, 0 warnings, all 15 targeted refactored suites PASS including live QEMU 10.1.2 `jot OS v4/v5/v6/v7/v8/v9` with `lib/net_baremetal.jots` TLS 1.3 HTTPS + live `qemu-riscv64` 7 runs PASS, plus full zero-C++ `scripts/bootstrap_pure.sh` with unchanged `SHA-256(jotc2) == SHA-256(jotc3)` fixed points and 11-suite `jot test` PASS).
+
+---
+
 ## [v0.4.0] - 2026-12-29 — Generic Pure-`.jots` GPU `@wave` Lowering (`jotc_spirv` + `jotc_ptx`) & 3-Way 0-ULP Parity on Unseen Kernels
 
 `v0.4.0` eliminates the last hardcoded-kernel boundary in the pure-`.jots` GPU toolchain: `tools/jotc_spirv.jots` now includes a generic pure-`.jots` `@wave` arithmetic lowering pass that compiles arbitrary unseen 1D elementwise `.jots` GPU kernels directly into `JOT-SPIRV-CERT/1`-verified Vulkan SPIR-V 1.3 compute binaries, achieving bit-exact 0-ULP parity with both pure-`.jots` `jotc_ptx` and IEEE-754 CPU references.

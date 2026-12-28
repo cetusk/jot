@@ -65,25 +65,32 @@ $CommonFlags = @('/nologo', '/std:c++latest', '/O2', '/Oi', '/arch:AVX2', '/EHsc
                  '/permissive-', '/utf-8', '/Zc:__cplusplus', '/bigobj', "/Fo$Obj\", "/I$(Join-Path $Root 'src')")
 $LinkFlags   = @('/link', '/INCREMENTAL:NO', '/DEBUG:NONE', '/NOLOGO')
 
-# One or more translation units -> one executable (several sources compile in parallel: /MP).
-function Invoke-Build([string[]]$Sources, [string]$Exe) {
-    Write-Host "[build] $($Sources -join ' + ') -> $Exe"
-    $Flags = $CommonFlags
-    if ($Sources.Count -gt 1) { $Flags = $CommonFlags + @("/MP$($Sources.Count)") }
-    & $Cl @Flags @Sources "/Fe$Exe" @LinkFlags
-    if ($LASTEXITCODE -ne 0) { throw "cl.exe failed for $($Sources -join ', ') (exit $LASTEXITCODE)" }
-}
-
+# Compile all C++ translation units in one parallel /MP pass, then link each executable separately.
 try {
     Push-Location $Root
-    # Phase 4.7.5B: the CLI is two translation units (jot bench and its C++ baselines in jot_bench.cpp)
-    Invoke-Build @((Join-Path $Root 'src\jot_main.cpp'), (Join-Path $Root 'src\jot_bench.cpp')) (Join-Path $Bin 'jot.exe')
+    $JotSources = @((Join-Path $Root 'src\jot_main.cpp'), (Join-Path $Root 'src\jot_bench.cpp'))
     $Tests = Join-Path $Root 'tests\jot_adversarial_tests.cpp'
+    $TestSources = @()
     if (Test-Path $Tests) {
         $TestSources = @($Tests) + @(Get-ChildItem (Join-Path $Root 'tests') -File -Filter 'jot_tests_*.cpp' | Sort-Object Name | ForEach-Object { $_.FullName })
-        Invoke-Build $TestSources (Join-Path $Bin 'jot_tests.exe')
     } else {
         Write-Host '[build] tests\jot_adversarial_tests.cpp not present: skipping bin\jot_tests.exe'
+    }
+    $AllSources = @($JotSources) + @($TestSources)
+    Write-Host "[build] compiling $($AllSources.Count) TUs in parallel (/MP$($AllSources.Count)): $(($AllSources | ForEach-Object { Split-Path -Leaf $_ }) -join ', ')"
+    & $Cl @CommonFlags '/c' "/MP$($AllSources.Count)" @AllSources
+    if ($LASTEXITCODE -ne 0) { throw "cl.exe parallel compile failed (exit $LASTEXITCODE)" }
+
+    $JotObjs = @($JotSources | ForEach-Object { Join-Path $Obj (([IO.Path]::GetFileNameWithoutExtension($_)) + '.obj') })
+    Write-Host "[build] link -> $(Join-Path $Bin 'jot.exe')"
+    & $Cl '/nologo' @JotObjs "/Fe$(Join-Path $Bin 'jot.exe')" @LinkFlags
+    if ($LASTEXITCODE -ne 0) { throw "link failed for jot.exe (exit $LASTEXITCODE)" }
+
+    if ($TestSources.Count -gt 0) {
+        $TestObjs = @($TestSources | ForEach-Object { Join-Path $Obj (([IO.Path]::GetFileNameWithoutExtension($_)) + '.obj') })
+        Write-Host "[build] link -> $(Join-Path $Bin 'jot_tests.exe')"
+        & $Cl '/nologo' @TestObjs "/Fe$(Join-Path $Bin 'jot_tests.exe')" @LinkFlags
+        if ($LASTEXITCODE -ne 0) { throw "link failed for jot_tests.exe (exit $LASTEXITCODE)" }
     }
 } finally {
     Pop-Location
