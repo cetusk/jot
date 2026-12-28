@@ -1629,6 +1629,9 @@ enum CapOpId : uint32_t {
     // ---- v0.2.4: bare-metal VirtIO-blk legacy PCI split-virtqueue DMA & Bochs VBE linear framebuffer ----
     kOpHalBlkRw = 90,
     kOpHalFbBlit = 91,
+    // ---- v0.2.6: bare-metal VirtIO-net legacy PCI split-virtqueue RX/TX DMA ----
+    kOpHalNetTx = 92,
+    kOpHalNetRx = 93,
 };
 // The Phase 2.4 / S2 range (the standalone S1 permission mask and the Stage 1 runtime are defined over it) ...
 inline constexpr uint32_t kCapOpMin = kOpStdioWrite;
@@ -1642,11 +1645,12 @@ inline constexpr uint32_t kCapOpHalMin = kOpHalSerialWrite;
 inline constexpr uint32_t kCapOpHalLast = kOpHalHalt;
 inline constexpr uint32_t kCapOpHiMin = kOpProcSpawn;
 inline constexpr uint32_t kCapOpAotHiLast = kOpExecFree;  // last hi op supported by standalone zero-linker pe-exe/elf-exe
-inline constexpr uint32_t kCapOpLast = kOpHalFbBlit;
+inline constexpr uint32_t kCapOpLast = kOpHalNetRx;
 static_assert(kCapOpHostedLast == 54 && kCapOpHalMin == kCapOpHostedLast + 1 && kCapOpHalLast == 63 && kCapOpHiMin == 64 &&
-              kCapOpAotHiLast == 71 && kCapOpLast == 91);
+              kCapOpAotHiLast == 71 && kCapOpLast == 93);
 inline constexpr bool cap_op_is_hal(uint32_t op) noexcept {
-    return (op >= kCapOpHalMin && op <= kCapOpHalLast) || op == kOpHalRing3Exec || op == kOpHalBlkRw || op == kOpHalFbBlit;
+    return (op >= kCapOpHalMin && op <= kCapOpHalLast) || op == kOpHalRing3Exec ||
+           op == kOpHalBlkRw || op == kOpHalFbBlit || op == kOpHalNetTx || op == kOpHalNetRx;
 }
 inline constexpr bool cap_op_is_hosted(uint32_t op) noexcept {
     return (op >= kCapOpMin && op <= kCapOpHostedLast) || (op >= kCapOpHiMin && op <= kCapOpLast && !cap_op_is_hal(op));
@@ -1790,6 +1794,9 @@ inline constexpr CapOpInfo kCapOps[] = {
     // v0.2.4: bare-metal VirtIO-blk legacy PCI split-virtqueue DMA & Bochs VBE linear framebuffer
     {kOpHalBlkRw, "hal_blk_rw", kCapMmio, "Wuuu"},
     {kOpHalFbBlit, "hal_fb_blit", kCapMmio, "Ruuu"},
+    // v0.2.6: bare-metal VirtIO-net legacy PCI split-virtqueue RX/TX DMA
+    {kOpHalNetTx, "hal_net_tx", kCapMmio, "Ru"},
+    {kOpHalNetRx, "hal_net_rx", kCapMmio, "Wuu"},
 };
 static_assert([] {
     uint32_t id = kCapOpMin;

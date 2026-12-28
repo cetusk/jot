@@ -6,6 +6,22 @@
 
 ---
 
+## [v0.2.6] - 2026-12-28 — 実機 QEMU SLIRP ベアメタル `jot OS v6`：実 VirtIO-net レガシー PCI Split-Virtqueue RX/TX DMA（ライブ ARP ＆ ICMP Ping）
+
+`v0.2.6` により、ゼロリンカ・ベアメタルマイクロカーネル（`--format elf-kernel`）の 3 大ハードウェア I/O — **ストレージ**（`v0.2.4` VirtIO-blk DMA）・**グラフィックス**（`v0.2.4` Bochs VBE LFB）・**実ネットワーク**（`v0.2.6` VirtIO-net RX/TX DMA）— がすべて実機 QEMU 上で揃いました。C・libc・リンカ・LLVM を一切使わず、`JOT-CERT/6` + `JOT-HYBRID/8` 全 3 層認証済みの純粋 `.jots` ネットワークスタックが QEMU 10.1.2 の SLIRP ルータ（`10.0.2.15 ↔ 10.0.2.2`）とライブで ARP 解決・IPv4/ICMP Ping 往復を完走します。
+
+### 主な変更点
+
+- **実 VirtIO-net レガシー PCI Split-Virtqueue RX/TX DMA（`cap.hal_net_tx` / `cap.hal_net_rx`）**（`src/jot_ir.hpp`, `src/jot_aot_emit.hpp`, `src/jot_hybrid_verify.hpp`, `src/jot_kernel_emit.hpp`）:
+  フリースタンディング HAL ケイパビリティ `cap.hal_net_tx(Frame, len)`（`CapOpId 92`, `@cap.grant(mmio)`）および `cap.hal_net_rx(Buf, cap, poll_iters)`（`CapOpId 93`, `@cap.grant(mmio)`）を追加しました。`ExeConfig::hal_ops_v024` bit 2 で厳格にゲートし（`jot_os_kernel`〜`v5` への影響 0 バイト）、ガード付き `.bss` RX/TX Split-Virtqueue（各 32 KiB）＋16 KiB DMA パケットバッファ（RX 4 枚×2048 B＋TX 2048 B）を配置し、レガシー VirtIO-net PCI（`0x1AF4:0x1000`）の Bus Master DMA（`0x0005`）・`GUEST_FEATURES = 0`（10 バイト legacy `virtio_net_hdr`）・RX キュー 0 事前投入／再投入・TX キュー 1 送信完了ポーリングを実装しています。
+- **`CapHost`（`JOT-HYBRID/8`）決定論 ARP/ICMP 参照モデル**（`src/jot_hybrid_verify.hpp`）:
+  検証器の参照ホストにも ARP Reply / ICMP Echo Reply 応答モデルを組み込み、`examples/jot_os_kernel_v6.jots` が `JOT-CERT/6`（`zero_alloc=PASS`, `2,394` 命令）＋ `JOT-HYBRID/8` 全 3 層でクロス OS ビット一致（`cert_digest: 09a0cf52...`）通過することを確認しました。
+- **ベアメタル `jot OS v6` ライブ ARP ＆ ICMP Ping 実証**（`examples/jot_os_kernel_v6.jots`）:
+  ゼロリンカ `ElfKernel = 26,576 B`。実機 `qemu-system-x86_64 10.1.2`（`-netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-modern=on,mac=52:54:00:12:34:56`）上で起動し、Ring-3 IPC（`[P1][P2]`）に加え、42 バイト ARP Request → ライブ ARP Reply（`arp_ok=1`）、純粋 `.jots` RFC 1071 チェックサム計算（`v6_inet_csum`）による 64 バイト IPv4+ICMP Echo Request → ライブ ICMP Echo Reply＋22 バイトペイロード完全一致（`"JOT-OS-V6-VIRTIO-PING!"`, `icmp_ok=1`）を実証しました。
+- **検証**: 敵対的テスト **Suite 84**（全 84 スイート、Suite 57 `kCapOpLast == 93` 同期済み）を追加し、Windows MSVC `/W4 /WX`（Suite 84/82/57）および Linux GCC 14.3.0 `-Wall -Wextra -Werror`（Suite 84 実機 QEMU SLIRP ARP+ICMP PASS・Suite 82 `v5` 無回帰 PASS、警告 0）を確認しました。
+
+---
+
 ## [v0.2.5] - 2026-12-28 — 公式 `qemu-aarch64` / `qemu-riscv64` 実実行による 3-ISA ビット一致実証（`RVV 1.0` VLA `VLEN=128/256/512`）
 
 `v0.2.5` では、自作エミュレータとゼロ LLVM コンパイラの間に潜む「共犯バグ」を ARM64・RISC-V 64 でも根絶するため、既存の認証済み計算・スカラ・ハードリアルタイム全 7 カーネルを公式 **`qemu-aarch64 10.1.2`** および **`qemu-riscv64 10.1.2`**（3 種のハードウェアベクトル長 **`VLEN=128 / 256 / 512`**）上で実実行し、**3 アーキテクチャ完全ビット一致（0 ULP：x86-64 AVX2 ⇔ ARM64 NEON ⇔ RISC-V 64 RVV 1.0）** を実証しました。初回実行で実ハードウェア RVV 1.0 のバグ 2 件を捕捉・修正しています。

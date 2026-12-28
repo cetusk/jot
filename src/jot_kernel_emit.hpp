@@ -119,6 +119,7 @@ struct HalState {
     uint64_t stats[kHalStatsSlots];                 // cap.hal_irq_stats, in slot order
     uint64_t k_rsp, user_rsp, ring3_syscalls, ipc_msg;  // v0.1.3/v0.1.9: Ring-0/Ring-3 syscall & IPC mailbox state
     uint64_t vblk_iobase, vblk_qsz, vblk_avail_idx, vblk_used_idx, fb_phys;  // v0.2.4: VirtIO-blk DMA & Bochs VBE LFB state
+    uint64_t vnet_iobase, vnet_rx_qsz, vnet_tx_qsz, vnet_rx_avail_idx, vnet_rx_used_idx, vnet_tx_avail_idx;  // v0.2.6: VirtIO-net DMA
 };
 enum Stat : size_t { kTicks, kSpurious, kFaults, kCr3, kWxOk, kAvxOk, kDenied, kMagic };
 inline constexpr int32_t kStateAt = int32_t(sizeof(abi::KernelCtxExt));
@@ -141,7 +142,8 @@ struct Layout {
     uint32_t pml4 = 0, pdpt = 0, pd_low = 0, pd_high = 0, pt_ioapic = 0, pt_lapic = 0, pt = 0, npt = 0;
     uint32_t gdt = 0, tss = 0, idt = 0, ctx = 0, state = 0;
     uint32_t stack = 0, stack_top = 0, fault_top = 0, user_code = 0, user_stack = 0, user_stack_top = 0;
-    uint32_t user_stack1 = 0, user_stack1_top = 0, dma_vring = 0, dma_data = 0, end = 0;
+    uint32_t user_stack1 = 0, user_stack1_top = 0, dma_vring = 0, dma_data = 0;
+    uint32_t dma_net_rx_vring = 0, dma_net_tx_vring = 0, dma_net_buf = 0, end = 0;
     std::vector<Region> regions;
     std::vector<uint32_t> guards;  // pages that stay not present
     bool ok = false;
@@ -198,6 +200,14 @@ inline Layout lay_out(uint32_t ro_end, size_t text_size, const exe::ExeConfig& c
             L.dma_vring = pages(8);  // 32 KiB identity-mapped legacy VirtIO split-virtqueue (supports qsz up to 1024)
             guard();
             L.dma_data = pages(1);   // 4 KiB identity-mapped DMA bounce page (hdr + 512B sector + status)
+            guard();
+        }
+        if ((cfg.hal_ops_v024 & 4u) != 0) {
+            L.dma_net_rx_vring = pages(8);  // 32 KiB RX queue 0
+            guard();
+            L.dma_net_tx_vring = pages(8);  // 32 KiB TX queue 1
+            guard();
+            L.dma_net_buf = pages(4);       // 16 KiB: 4 x 2048B RX bufs (+0..+6144) + 2048B TX buf (+8192)
             guard();
         }
         for (const exe::RegionProvision& r : cfg.regions) {
@@ -909,7 +919,8 @@ private:
             a.jcc(CC::B, loop);
         }
         // 2. a HAL operation whose capability the unit was granted
-        const Asm::Label ring3_exec = a.label(), hal_blk_rw = a.label(), hal_fb_blit = a.label();
+        const Asm::Label ring3_exec = a.label(), hal_blk_rw = a.label(), hal_fb_blit = a.label(),
+                         hal_net_tx = a.label(), hal_net_rx = a.label();
         if (granted(kOpHalRing3Exec)) {
             a.alu(Alu::Cmp, exe::rbp, int32_t(kOpHalRing3Exec));
             const Asm::Label not_r3 = a.label();
@@ -954,6 +965,34 @@ private:
             a.load(exe::r15, M{exe::rdi, abi::cap_arg_offset(3)});
             a.jmp(hal_fb_blit);
             a.bind(not_fb);
+        }
+        if ((cfg_.hal_ops_v024 & 4u) != 0 && granted(kOpHalNetTx)) {
+            a.alu(Alu::Cmp, exe::rbp, int32_t(kOpHalNetTx));
+            const Asm::Label not_ntx = a.label();
+            a.jcc(CC::NE, not_ntx);
+            a.imm(exe::rax, B_.exe_const);
+            a.load(exe::rax, M{exe::rax, int32_t(offsetof(exe::ExeConst, allowed_ops))});
+            a.imm(exe::rcx, kOpHalPortIn);          // kOpHalNetTx shares kCapMmio with kOpHalPortIn
+            raw({0x48, 0x0F, 0xA3, 0xC8});          // bt rax, rcx
+            a.jcc(CC::AE, denied);
+            a.load(exe::r12, M{exe::rdi, abi::cap_arg_offset(0)});
+            a.load(exe::r13, M{exe::rdi, abi::cap_arg_offset(1)});
+            a.jmp(hal_net_tx);
+            a.bind(not_ntx);
+
+            a.alu(Alu::Cmp, exe::rbp, int32_t(kOpHalNetRx));
+            const Asm::Label not_nrx = a.label();
+            a.jcc(CC::NE, not_nrx);
+            a.imm(exe::rax, B_.exe_const);
+            a.load(exe::rax, M{exe::rax, int32_t(offsetof(exe::ExeConst, allowed_ops))});
+            a.imm(exe::rcx, kOpHalPortIn);          // kOpHalNetRx shares kCapMmio with kOpHalPortIn
+            raw({0x48, 0x0F, 0xA3, 0xC8});          // bt rax, rcx
+            a.jcc(CC::AE, denied);
+            a.load(exe::r12, M{exe::rdi, abi::cap_arg_offset(0)});
+            a.load(exe::r13, M{exe::rdi, abi::cap_arg_offset(1)});
+            a.load(exe::r14, M{exe::rdi, abi::cap_arg_offset(2)});
+            a.jmp(hal_net_rx);
+            a.bind(not_nrx);
         }
         a.lea(exe::rax, M{exe::rbp, -int32_t(kCapOpHalMin)});
         a.alu(Alu::Cmp, exe::rax, int32_t(kCapOpHalLast - kCapOpHalMin));
@@ -1586,6 +1625,341 @@ private:
             }
             a.bind(rb_done);
             a.mov(exe::rax, exe::r10);
+            a.jmp(leave);
+        }
+        // v0.2.6: VirtIO-net legacy PCI (0x1AF4:0x1000) split-virtqueue RX/TX DMA (10-byte legacy virtio_net_hdr)
+        if ((cfg_.hal_ops_v024 & 4u) != 0 && granted(kOpHalNetTx)) {
+            const Asm::Label vnet_init = a.label(), init_fail = a.label(), found_net = a.label();
+            const Asm::Label tx_ready = a.label(), tx_poll_ok = a.label();
+            const Asm::Label rx_ready = a.label(), rx_got = a.label(), rx_short = a.label();
+
+            // Helper vnet_init() -> rax=0 on success, 1 on failure (preserves rbx, r12..r15)
+            a.align(16);
+            a.bind(vnet_init);
+            a.imm(exe::rsi, 0);
+            {
+                const Asm::Label scan = a.here();
+                a.mov(exe::rax, exe::rsi);
+                a.shl(exe::rax, 11);
+                a.imm(exe::rcx, 0x80000000u);
+                a.alu(Alu::Or, exe::rax, exe::rcx);
+                a.imm(exe::rdx, 0xCF8);
+                raw({0xEF});
+                a.imm(exe::rdx, 0xCFC);
+                raw({0xED});
+                a.alu(Alu::Cmp, exe::rax, int32_t(0x10001AF4u));  // Legacy VirtIO-net PCI 0x1AF4:0x1000
+                a.jcc(CC::E, found_net);
+                a.inc(exe::rsi);
+                a.alu(Alu::Cmp, exe::rsi, 32);
+                a.jcc(CC::B, scan);
+                a.jmp(init_fail);
+            }
+            a.bind(found_net);
+            a.mov(exe::r8, exe::rsi);
+            a.shl(exe::r8, 11);
+            a.imm(exe::rax, 0x80000000u);
+            a.alu(Alu::Or, exe::r8, exe::rax);
+            // Enable PCI I/O Space (bit 0) + Bus Master DMA (bit 2)
+            a.mov(exe::rax, exe::r8);
+            a.alu(Alu::Or, exe::rax, 0x04);
+            a.imm(exe::rdx, 0xCF8);
+            raw({0xEF});
+            a.imm(exe::rdx, 0xCFC);
+            raw({0xED});
+            a.alu(Alu::Or, exe::rax, 0x05);
+            a.mov(exe::r9, exe::rax);
+            a.mov(exe::rax, exe::r8);
+            a.alu(Alu::Or, exe::rax, 0x04);
+            a.imm(exe::rdx, 0xCF8);
+            raw({0xEF});
+            a.mov(exe::rax, exe::r9);
+            a.imm(exe::rdx, 0xCFC);
+            raw({0xEF});
+            // Read BAR0 (I/O port BAR)
+            a.mov(exe::rax, exe::r8);
+            a.alu(Alu::Or, exe::rax, 0x10);
+            a.imm(exe::rdx, 0xCF8);
+            raw({0xEF});
+            a.imm(exe::rdx, 0xCFC);
+            raw({0xED});
+            a.test_imm(exe::rax, 1);
+            a.jcc(CC::E, init_fail);
+            a.alu(Alu::And, exe::rax, int32_t(~3));
+            a.test(exe::rax, exe::rax);
+            a.jcc(CC::E, init_fail);
+            a.mov(exe::r9, exe::rax);               // r9 = vnet_iobase
+            // Legacy VirtIO reset -> ACK|DRIVER -> guest_features=0 (enforces 10-byte legacy virtio_net_hdr)
+            a.lea(exe::rdx, M{exe::r9, 18});
+            a.imm(exe::rax, 0);
+            raw({0xEE});
+            a.imm(exe::rax, 3);
+            raw({0xEE});
+            a.lea(exe::rdx, M{exe::r9, 4});
+            a.imm(exe::rax, 0);
+            raw({0xEF});
+            // Queue 0 (RX)
+            a.lea(exe::rdx, M{exe::r9, 14});
+            a.imm(exe::rax, 0);
+            raw({0x66, 0xEF});
+            a.lea(exe::rdx, M{exe::r9, 12});
+            a.imm(exe::rax, 0);
+            raw({0x66, 0xED});
+            a.alu(Alu::Cmp, exe::rax, 4);
+            a.jcc(CC::B, init_fail);
+            a.alu(Alu::Cmp, exe::rax, 1024);
+            a.jcc(CC::A, init_fail);
+            a.mov(exe::r10, exe::rax);              // r10 = rx_qsz
+            a.lea(exe::rdx, M{exe::r9, 8});
+            a.imm(exe::rax, L_.dma_net_rx_vring >> 12);
+            raw({0xEF});
+            // Populate 4 RX descriptors (0..3) -> dma_net_buf + k*2048, len=2048, flags=WRITE(2)
+            a.imm(exe::rdi, L_.dma_net_rx_vring);
+            a.imm(exe::rcx, 0);
+            {
+                const Asm::Label rx_fill = a.here();
+                a.mov(exe::rax, exe::rcx);
+                a.shl(exe::rax, 11);                // k * 2048
+                a.imm(exe::rdx, L_.dma_net_buf);
+                a.alu(Alu::Add, exe::rax, exe::rdx);
+                a.mov(exe::rsi, exe::rcx);
+                a.shl(exe::rsi, 4);                 // k * 16
+                a.alu(Alu::Add, exe::rsi, exe::rdi);
+                a.store(M{exe::rsi, 0}, exe::rax);
+                a.imm(exe::rax, 2048);
+                a.store32(M{exe::rsi, 8}, exe::rax);
+                a.imm(exe::rax, 2);                 // VRING_DESC_F_WRITE
+                a.store16(M{exe::rsi, 12}, exe::rax);
+                a.imm(exe::rax, 0);
+                a.store16(M{exe::rsi, 14}, exe::rax);
+                a.inc(exe::rcx);
+                a.alu(Alu::Cmp, exe::rcx, 4);
+                a.jcc(CC::B, rx_fill);
+            }
+            // rx_avail = dma_net_rx_vring + 16*rx_qsz; post ring[0..3]=0..3, idx=4
+            a.mov(exe::rsi, exe::r10);
+            a.shl(exe::rsi, 4);
+            a.alu(Alu::Add, exe::rsi, exe::rdi);
+            a.imm(exe::rcx, 0);
+            {
+                const Asm::Label av_fill = a.here();
+                a.store16(M{exe::rsi, 4, exe::rcx, 2}, exe::rcx);
+                a.inc(exe::rcx);
+                a.alu(Alu::Cmp, exe::rcx, 4);
+                a.jcc(CC::B, av_fill);
+            }
+            a.mfence();
+            a.imm(exe::rax, 4);
+            a.store16(M{exe::rsi, 2}, exe::rax);
+            a.mfence();
+            // Queue 1 (TX)
+            a.lea(exe::rdx, M{exe::r9, 14});
+            a.imm(exe::rax, 1);
+            raw({0x66, 0xEF});
+            a.lea(exe::rdx, M{exe::r9, 12});
+            a.imm(exe::rax, 0);
+            raw({0x66, 0xED});
+            a.alu(Alu::Cmp, exe::rax, 4);
+            a.jcc(CC::B, init_fail);
+            a.alu(Alu::Cmp, exe::rax, 1024);
+            a.jcc(CC::A, init_fail);
+            a.mov(exe::r11, exe::rax);              // r11 = tx_qsz
+            a.lea(exe::rdx, M{exe::r9, 8});
+            a.imm(exe::rax, L_.dma_net_tx_vring >> 12);
+            raw({0xEF});
+            // DRIVER_OK (7) + notify RX queue 0 so QEMU starts delivering frames into our 4 RX descriptors
+            a.lea(exe::rdx, M{exe::r9, 18});
+            a.imm(exe::rax, 7);
+            raw({0xEE});
+            a.lea(exe::rdx, M{exe::r9, 16});
+            a.imm(exe::rax, 0);
+            raw({0x66, 0xEF});
+            a.store(M{exe::rbx, int32_t(offsetof(HalState, vnet_iobase))}, exe::r9);
+            a.store(M{exe::rbx, int32_t(offsetof(HalState, vnet_rx_qsz))}, exe::r10);
+            a.store(M{exe::rbx, int32_t(offsetof(HalState, vnet_tx_qsz))}, exe::r11);
+            a.store_imm(M{exe::rbx, int32_t(offsetof(HalState, vnet_rx_avail_idx))}, 4);
+            a.store_imm(M{exe::rbx, int32_t(offsetof(HalState, vnet_rx_used_idx))}, 0);
+            a.store_imm(M{exe::rbx, int32_t(offsetof(HalState, vnet_tx_avail_idx))}, 0);
+            a.imm(exe::rax, 0);
+            a.ret();
+            a.bind(init_fail);
+            a.imm(exe::rax, 1);
+            a.ret();
+
+            // hal_net_tx(r12=Frame, r13=len) -> len or kHalDenied
+            a.align(16);
+            a.bind(hal_net_tx);
+            a.alu(Alu::Cmp, exe::r13, 14);
+            a.jcc(CC::B, denied);
+            a.alu(Alu::Cmp, exe::r13, 1514);
+            a.jcc(CC::A, denied);
+            a.imm(exe::rdx, 0);
+            a.call(room);
+            a.alu(Alu::Cmp, exe::rax, -1);
+            a.jcc(CC::E, denied);
+            a.alu(Alu::Cmp, exe::rax, exe::r13);
+            a.jcc(CC::B, denied);
+            a.load(exe::rax, M{exe::rbx, int32_t(offsetof(HalState, vnet_iobase))});
+            a.test(exe::rax, exe::rax);
+            a.jcc(CC::NE, tx_ready);
+            a.call(vnet_init);
+            a.test(exe::rax, exe::rax);
+            a.jcc(CC::NE, denied);
+            a.bind(tx_ready);
+            a.load(exe::r9, M{exe::rbx, int32_t(offsetof(HalState, vnet_iobase))});
+            a.load(exe::r10, M{exe::rbx, int32_t(offsetof(HalState, vnet_tx_qsz))});
+            a.imm(exe::r8, L_.dma_net_buf + 8192);
+            // Zero 10-byte legacy virtio_net_hdr at tx_buf+0..9, then copy frame -> tx_buf+10
+            a.imm(exe::rax, 0);
+            a.store(M{exe::r8, 0}, exe::rax);
+            a.store16(M{exe::r8, 8}, exe::rax);
+            a.mov(exe::rsi, exe::r12);
+            a.lea(exe::rdi, M{exe::r8, 10});
+            a.mov(exe::rcx, exe::r13);
+            a.rep_movsb();
+            // Descriptor 0 in tx_vring
+            a.imm(exe::r11, L_.dma_net_tx_vring);
+            a.store(M{exe::r11, 0}, exe::r8);
+            a.lea(exe::rax, M{exe::r13, 10});
+            a.store32(M{exe::r11, 8}, exe::rax);
+            a.imm(exe::rax, 0);
+            a.store16(M{exe::r11, 12}, exe::rax);   // flags = 0 (device reads)
+            a.store16(M{exe::r11, 14}, exe::rax);   // next = 0
+            // tx_avail & tx_used
+            a.mov(exe::rdi, exe::r10);
+            a.shl(exe::rdi, 4);
+            a.alu(Alu::Add, exe::rdi, exe::r11);    // tx_avail
+            a.mov(exe::rsi, exe::r10);
+            a.shl(exe::rsi, 4);
+            a.lea(exe::rsi, M{exe::rsi, 4101, exe::r10, 2});
+            a.alu(Alu::And, exe::rsi, -4096);
+            a.alu(Alu::Add, exe::rsi, exe::r11);    // tx_used
+            a.load(exe::rax, M{exe::rbx, int32_t(offsetof(HalState, vnet_tx_avail_idx))});
+            a.mov(exe::rcx, exe::r10);
+            a.dec(exe::rcx);
+            a.alu(Alu::And, exe::rcx, exe::rax);
+            a.imm(exe::rdx, 0);
+            a.store16(M{exe::rdi, 4, exe::rcx, 2}, exe::rdx);
+            a.mfence();
+            a.inc(exe::rax);
+            a.store(M{exe::rbx, int32_t(offsetof(HalState, vnet_tx_avail_idx))}, exe::rax);
+            a.store16(M{exe::rdi, 2}, exe::rax);
+            a.mfence();
+            a.mov(exe::rbp, exe::rax);
+            a.alu(Alu::And, exe::rbp, 0xFFFF);
+            // Notify TX queue 1
+            a.lea(exe::rdx, M{exe::r9, 16});
+            a.imm(exe::rax, 1);
+            raw({0x66, 0xEF});
+            a.imm(exe::rcx, 10'000'000);
+            {
+                const Asm::Label poll = a.here();
+                a.load16(exe::rax, M{exe::rsi, 2});
+                a.alu(Alu::Cmp, exe::rax, exe::rbp);
+                a.jcc(CC::E, tx_poll_ok);
+                a.pause();
+                a.dec(exe::rcx);
+                a.jcc(CC::NE, poll);
+                a.jmp(denied);
+            }
+            a.bind(tx_poll_ok);
+            a.mfence();
+            a.mov(exe::rax, exe::r13);
+            a.jmp(leave);
+
+            // hal_net_rx(r12=Buf, r13=cap, r14=poll_iters) -> frame_len (0 on timeout) or kHalDenied
+            a.align(16);
+            a.bind(hal_net_rx);
+            a.alu(Alu::Cmp, exe::r13, 14);
+            a.jcc(CC::B, denied);
+            a.imm(exe::rdx, 1);
+            a.call(room);
+            a.alu(Alu::Cmp, exe::rax, -1);
+            a.jcc(CC::E, denied);
+            a.alu(Alu::Cmp, exe::rax, exe::r13);
+            a.jcc(CC::B, denied);
+            a.load(exe::rax, M{exe::rbx, int32_t(offsetof(HalState, vnet_iobase))});
+            a.test(exe::rax, exe::rax);
+            a.jcc(CC::NE, rx_ready);
+            a.call(vnet_init);
+            a.test(exe::rax, exe::rax);
+            a.jcc(CC::NE, denied);
+            a.bind(rx_ready);
+            a.load(exe::r9, M{exe::rbx, int32_t(offsetof(HalState, vnet_iobase))});
+            a.load(exe::r10, M{exe::rbx, int32_t(offsetof(HalState, vnet_rx_qsz))});
+            a.imm(exe::r11, L_.dma_net_rx_vring);
+            a.mov(exe::rsi, exe::r10);
+            a.shl(exe::rsi, 4);
+            a.lea(exe::rsi, M{exe::rsi, 4101, exe::r10, 2});
+            a.alu(Alu::And, exe::rsi, -4096);
+            a.alu(Alu::Add, exe::rsi, exe::r11);    // rsi = rx_used
+            // Clamp poll iterations into [1, 2000000]
+            a.mov(exe::rcx, exe::r14);
+            a.imm(exe::rax, 1);
+            a.test(exe::rcx, exe::rcx);
+            a.cmov(CC::E, exe::rcx, exe::rax);
+            a.imm(exe::rax, 2'000'000);
+            a.alu(Alu::Cmp, exe::rcx, exe::rax);
+            a.cmov(CC::A, exe::rcx, exe::rax);
+            a.load(exe::rbp, M{exe::rbx, int32_t(offsetof(HalState, vnet_rx_used_idx))});
+            a.mov(exe::r8, exe::rbp);
+            a.alu(Alu::And, exe::r8, 0xFFFF);
+            {
+                const Asm::Label poll = a.here();
+                a.load16(exe::rax, M{exe::rsi, 2});
+                a.alu(Alu::Cmp, exe::rax, exe::r8);
+                a.jcc(CC::NE, rx_got);
+                a.pause();
+                a.dec(exe::rcx);
+                a.jcc(CC::NE, poll);
+                a.imm(exe::rax, 0);                 // timeout: no packet yet
+                a.jmp(leave);
+            }
+            a.bind(rx_got);
+            a.mfence();
+            a.mov(exe::rcx, exe::r10);
+            a.dec(exe::rcx);
+            a.alu(Alu::And, exe::rcx, exe::rbp);    // used ring slot
+            a.load32(exe::r14, M{exe::rsi, 4, exe::rcx, 8});  // r14 = desc_id (0..3)
+            a.load32(exe::r15, M{exe::rsi, 8, exe::rcx, 8});  // r15 = total_len (10B hdr + frame)
+            a.inc(exe::rbp);
+            a.store(M{exe::rbx, int32_t(offsetof(HalState, vnet_rx_used_idx))}, exe::rbp);
+            a.alu(Alu::Cmp, exe::r14, 4);
+            a.jcc(CC::AE, denied);
+            a.alu(Alu::Cmp, exe::r15, 10);
+            const Asm::Label rx_repost = a.label();
+            a.jcc(CC::BE, rx_short);
+            a.alu(Alu::Sub, exe::r15, 10);
+            a.alu(Alu::Cmp, exe::r15, exe::r13);
+            a.cmov(CC::A, exe::r15, exe::r13);      // r15 = copy_len = min(frame_len, cap)
+            a.mov(exe::rsi, exe::r14);
+            a.shl(exe::rsi, 11);                    // desc_id * 2048
+            a.imm(exe::rax, L_.dma_net_buf + 10);
+            a.alu(Alu::Add, exe::rsi, exe::rax);
+            a.mov(exe::rdi, exe::r12);
+            a.mov(exe::rcx, exe::r15);
+            a.rep_movsb();
+            a.jmp(rx_repost);
+            a.bind(rx_short);
+            a.imm(exe::r15, 0);
+            a.bind(rx_repost);
+            // Re-post desc_id (r14) to rx_avail & notify queue 0
+            a.mov(exe::rdi, exe::r10);
+            a.shl(exe::rdi, 4);
+            a.alu(Alu::Add, exe::rdi, exe::r11);    // rx_avail
+            a.load(exe::rax, M{exe::rbx, int32_t(offsetof(HalState, vnet_rx_avail_idx))});
+            a.mov(exe::rcx, exe::r10);
+            a.dec(exe::rcx);
+            a.alu(Alu::And, exe::rcx, exe::rax);
+            a.store16(M{exe::rdi, 4, exe::rcx, 2}, exe::r14);
+            a.mfence();
+            a.inc(exe::rax);
+            a.store(M{exe::rbx, int32_t(offsetof(HalState, vnet_rx_avail_idx))}, exe::rax);
+            a.store16(M{exe::rdi, 2}, exe::rax);
+            a.mfence();
+            a.lea(exe::rdx, M{exe::r9, 16});
+            a.imm(exe::rax, 0);
+            raw({0x66, 0xEF});                      // notify RX queue 0
+            a.mov(exe::rax, exe::r15);
             a.jmp(leave);
         }
 

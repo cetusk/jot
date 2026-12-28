@@ -4134,6 +4134,137 @@ void test_phase_7_11_v025() {
                 live_rv64_ran ? "LIVE PASS" : "build-only", live_kernels_rv64, live_vlen_checks);
 }
 
+// ---- Suite 84 (v0.2.6): Bare-Metal jot OS v6 on Live QEMU SLIRP — Real VirtIO-net Legacy PCI RX/TX DMA (ARP + ICMP Ping) ----
+void test_phase_7_12_v026() {
+    using namespace jot;
+    int passed = 0;
+    const fs::path root = repo_root();
+
+    // 1. Full 3-tier verification (verify_ir + JOT-CERT/6 zero_alloc + JOT-HYBRID/8) & zero-linker ElfKernel emission
+    const UnitIR ir = load_with_imports(root / "examples/jot_os_kernel_v6.jots");
+    const auto irv = verify_ir(ir);
+    check(irv.ok, "verify_ir(examples/jot_os_kernel_v6.jots): " +
+                      (irv.diagnostics.empty() ? std::string{} : irv.diagnostics[0].message));
+    auto cu = compile_wave_unit(ir);
+    check(cu.has_value(), "compile_wave_unit(jot_os_kernel_v6): " + (cu ? std::string{} : cu.error()));
+    const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+    check(cert.verified && cert.rt.zero_alloc && cert.granted_caps == kFreestandingCapsMask,
+          "jot_os_kernel_v6 JOT-CERT/6 + zero_alloc + freestanding caps");
+    const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+    check(hv.verified, "jot_os_kernel_v6 JOT-HYBRID/8 3-tier verification");
+    ++passed;
+
+    const auto ei = make_emit(ir, irv.contract, cert, cu->kernel.code);
+    const auto elf = aot::emit_binary(ei, aot::Format::ElfKernel);
+    check(elf.has_value() && elf->bytes.size() > 8192,
+          "emit_binary(ElfKernel, jot_os_kernel_v6): " + (elf ? std::string{} : elf.error()));
+    check(elf->bytes[0] == 0x7F && elf->bytes[1] == 'E' && elf->bytes[2] == 'L' && elf->bytes[3] == 'F',
+          "jot_os_kernel_v6 valid ELF64 magic");
+    ++passed;
+
+    // 2. Adversarial fail-closed capability checks: hal_net_tx & hal_net_rx MUST fail verify_ir without mmio grant
+    {
+        const std::string bad_tx = R"jot(
+@module v6_bad_tx_mod
+@unit v6_bad_tx
+@cap.grant(serial)
+@axiom spec(B:region<u8,64>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: B -> r, map: bad_tx(), oracle: spec(B) == 0)
+  req proof.align(B, 64)
+}
+@topology topo(B) {
+  tier.residency(B, l1_hot)
+  layout.synthesize(B, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(B) verifies_algebraic(spec) {
+  %rc:u64 = cap.hal_net_tx(B, 42)
+  wave.return(%rc)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)jot";
+        const std::string bad_rx = R"jot(
+@module v6_bad_rx_mod
+@unit v6_bad_rx
+@cap.grant(serial)
+@axiom spec(B:region_mut<u8,64>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: B -> r, map: bad_rx(), oracle: spec(B) == 0)
+  req proof.align(B, 64)
+  req proof.borrow(B, exclusive)
+  ensures writes(B)
+}
+@topology topo(B) {
+  tier.residency(B, l1_hot)
+  layout.synthesize(B, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(B) verifies_algebraic(spec) {
+  %rc:u64 = cap.hal_net_rx(B, 64, 100)
+  wave.return(%rc)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)jot";
+        const auto p1 = parse_jots(bad_tx);
+        check(p1.has_value() && !verify_ir(*p1).ok, "hal_net_tx without mmio grant must fail verify_ir");
+        const auto p2 = parse_jots(bad_rx);
+        check(p2.has_value() && !verify_ir(*p2).ok, "hal_net_rx without mmio grant must fail verify_ir");
+        ++passed;
+    }
+
+    // 3. Live QEMU bare-metal boot with VirtIO-net legacy PCI + SLIRP user-mode router (10.0.2.2):
+    //    Real Ethernet+ARP Request/Reply + real IPv4+ICMP Echo Request/Reply (PING) over Split-Virtqueue DMA!
+    bool qemu_ran = false;
+#ifndef _WIN32
+    std::string qemu_exe = get_env_str("JOT_QEMU");
+    if (qemu_exe.empty()) qemu_exe = find_on_path("qemu-system-x86_64");
+    if (!qemu_exe.empty()) {
+        const fs::path tmp_elf = fs::temp_directory_path() / "jot_os_kernel_v6_test.elf";
+        {
+            std::ofstream out(tmp_elf, std::ios::binary);
+            check(out.is_open(), "cannot write temp jot_os_kernel_v6.elf");
+            out.write(reinterpret_cast<const char*>(elf->bytes.data()), std::streamsize(elf->bytes.size()));
+        }
+        const std::string cmd = std::format(
+            "timeout 15 \"{}\" -kernel \"{}\" -cpu max -m 128M -nographic -monitor none -serial stdio -no-reboot "
+            "-device isa-debug-exit,iobase=0xf4,iosize=0x04 "
+            "-netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-modern=on,mac=52:54:00:12:34:56 2>&1",
+            qemu_exe, tmp_elf.string());
+        const auto [rc, log] = run_cmd_capture(cmd);
+        std::error_code ec;
+        fs::remove(tmp_elf, ec);
+
+        check(rc == 1, std::format("QEMU jot_os_kernel_v6 expected isa-debug-exit rc=1, got {}: {}", rc, log));
+        check(log.find("[P1][P2]") != std::string::npos,
+              "QEMU jot_os_kernel_v6 missing multi-process Ring-3 IPC markers [P1][P2]: " + log);
+        check(log.find("[JOT-OS-V6] BOOT cr3=0x") != std::string::npos &&
+                  log.find("wx=1") != std::string::npos &&
+                  log.find("arp_ok=1") != std::string::npos &&
+                  log.find("icmp_ok=1") != std::string::npos &&
+                  log.find("p1_exit=1042") != std::string::npos &&
+                  log.find("p2_ipc=966 PASS") != std::string::npos,
+              "QEMU jot_os_kernel_v6 serial output mismatch: " + log);
+        qemu_ran = true;
+        ++passed;
+    }
+#endif
+    std::printf("[7.12/v0.2.6] %d passed, 0 failed (ElfKernel=%zu B + VirtIO-net Legacy PCI Split-Virtqueue RX/TX DMA + ARP & ICMP Ping QEMU=%s)\n",
+                passed, size_t(elf->bytes.size()), qemu_ran ? "LIVE SLIRP ARP+ICMP PASS" : "build-only (no qemu)");
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -4196,6 +4327,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(83, "v0.2.5 Live Cross-ISA Parity: x86-64 AVX2 == qemu-aarch64 NEON == qemu-riscv64 RVV 1.0 (VLEN=128/256/512)", [] {
         test_phase_7_11_v025();
+    });
+    suite(84, "v0.2.6 Bare-Metal jot OS v6 on Live QEMU SLIRP: Real VirtIO-net Split-Virtqueue RX/TX DMA (ARP + ICMP Ping)", [] {
+        test_phase_7_12_v026();
     });
 }
 

@@ -624,6 +624,10 @@ inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in, bo
                         cfg.hal_ops_v024 |= 2u;
                         continue;
                     }
+                    if (o->id == kOpHalNetTx || o->id == kOpHalNetRx) {
+                        cfg.hal_ops_v024 |= 4u;
+                        continue;
+                    }
                     if (!cap_op_needs_ext_ctx(o->id)) continue;
                     if (o->id >= kOpMmapOpenRo && o->id <= kOpAtomicCas) {
                         cfg.ext_ops_v016 |= uint64_t(1) << (o->id - kOpMmapOpenRo);

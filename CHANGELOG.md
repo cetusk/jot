@@ -6,6 +6,22 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.2.6] - 2026-12-28 — Bare-Metal `jot OS v6` on Live QEMU SLIRP: Real VirtIO-net Legacy PCI Split-Virtqueue RX/TX DMA (ARP + ICMP Ping)
+
+`v0.2.6` completes the core bare-metal hardware I/O triad for `jot`'s zero-linker microkernel (`--format elf-kernel`): **storage** (`v0.2.4` VirtIO-blk DMA), **graphics** (`v0.2.4` Bochs VBE LFB), and now **live Ethernet networking** via real **VirtIO-net legacy PCI split-virtqueue RX/TX DMA**—demonstrating pure-`.jots` ARP resolution and IPv4/ICMP Echo Request-Reply (PING) live against QEMU 10.1.2's SLIRP router (`10.0.2.15 ↔ 10.0.2.2`) with zero C, zero libc, zero linker, and full 3-tier `JOT-CERT/6` + `JOT-HYBRID/8` verification.
+
+### Highlights
+
+- **Real VirtIO-net Legacy PCI Split-Virtqueue RX/TX DMA (`cap.hal_net_tx` / `cap.hal_net_rx`)** (`src/jot_ir.hpp`, `src/jot_aot_emit.hpp`, `src/jot_hybrid_verify.hpp`, `src/jot_kernel_emit.hpp`):
+  Added freestanding HAL capabilities `cap.hal_net_tx(Frame, len)` (`CapOpId 92`, `@cap.grant(mmio)`) and `cap.hal_net_rx(Buf, cap, poll_iters)` (`CapOpId 93`, `@cap.grant(mmio)`). Strictly gated on `ExeConfig::hal_ops_v024` bit 2 (0-byte impact on `jot_os_kernel` through `v5`), `jot_kernel_emit.hpp` allocates guarded `.bss` RX/TX split-virtqueue rings (`32 KiB` each) and `16 KiB` DMA packet buffers (`4 × 2048 B` RX + `2048 B` TX), probes legacy VirtIO-net PCI (`0x1AF4:0x1000`), enables PCI I/O + Bus Master DMA (`0x0005`), negotiates `GUEST_FEATURES = 0` (exact 10-byte legacy `virtio_net_hdr`), pre-posts 4 RX descriptors on queue 0, transmits frames on queue 1 with bounded `used.idx` polling, and automatically strips/re-posts RX frames on receive.
+- **Deterministic SLIRP ARP/ICMP Model in `CapHost` (`JOT-HYBRID/8`)** (`src/jot_hybrid_verify.hpp`):
+  Modeled deterministic ARP reply and ICMP Echo Reply loopback inside `CapHost` so `jot_os_kernel_v6.jots` passes full 3-tier `JOT-CERT/6` (`zero_alloc=PASS`, `2,394` insts) + `JOT-HYBRID/8` (`IR == x86-64 machine code`) with cross-OS bit-identical `cert_digest` (`09a0cf521be943c0476c92b7cb4aa673e5b3975073ef1bad9ca00510afc290b9`).
+- **Verified Bare-Metal `jot OS v6` Live ARP & ICMP Ping** (`examples/jot_os_kernel_v6.jots`):
+  Zero-linker `ElfKernel = 26,576 B`. Booted live on `qemu-system-x86_64 10.1.2` (`-netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-modern=on,mac=52:54:00:12:34:56`), `jot OS v6` executes Ring-3 IPC (`[P1][P2]`), sends a 42-byte Ethernet+ARP request to `10.0.2.2`, receives the live gateway ARP reply (`arp_ok=1`), constructs a 64-byte IPv4+ICMP Echo Request with pure-`.jots` RFC 1071 checksums (`v6_inet_csum`), and validates the live ICMP Echo Reply plus all 22 payload bytes (`"JOT-OS-V6-VIRTIO-PING!"`, `icmp_ok=1`).
+- **Verification**: Added adversarial **Suite 84** (`kTotalSuites = 84`, synced Suite 57 `kCapOpLast == 93`), passing Windows MSVC `/W4 /WX` (Suite 84, 82, 57) and Linux GCC 14.3.0 `-Wall -Wextra -Werror` (Suite 84 live QEMU SLIRP ARP+ICMP PASS, Suite 82 live QEMU `v5` zero-regression PASS, 0 warnings).
+
+---
+
 ## [v0.2.5] - 2026-12-28 — Live 3-ISA Bit-Exact Parity via Official `qemu-aarch64` & `qemu-riscv64` (`RVV 1.0` VLA `VLEN=128/256/512`)
 
 `v0.2.5` closes the ARM64 & RISC-V 64 "accomplice bug" gap between our zero-LLVM compilers and internal emulators by executing all 7 certified compute, scalar, and hard real-time kernels live under official **`qemu-aarch64 10.1.2`** and **`qemu-riscv64 10.1.2`** across **three independent hardware vector widths (`VLEN=128`, `256`, `512`)**—proving **0-ULP bit-exact parity** (`x86-64 AVX2 == ARM64 NEON == RISC-V 64 RVV 1.0`) and catching two real RVV 1.0 silicon bugs on the first run.

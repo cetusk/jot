@@ -12141,6 +12141,7 @@ private:
     // Phase 4.9B: the model machine behind the freestanding HAL (virtual COM1 = `out`)
     uint64_t hal_seed_ = 0, hal_ticks_ = 0, hal_denied_ = 0, hal_ipc_msg_ = 0;
     std::map<uint64_t, std::array<uint8_t, 512>> hal_blk_sectors_;
+    std::deque<std::vector<uint8_t>> hal_net_rx_queue_;
     std::map<uint64_t, uint32_t> hal_ports_, hal_mmio_;  // the last value written to a byte port / an MMIO dword
     std::map<std::string, std::vector<uint8_t>> written_;
     // ---- Phase 4.4 model state: 64-slot fd / arena / socket tables, removed paths ----
@@ -13132,6 +13133,62 @@ private:
                 }
                 io_bytes += need;
                 return acc;
+            }
+            case kOpHalNetTx: {
+                // v0.2.6: deterministic SLIRP-like ARP/ICMP responder model for VirtIO-net legacy PCI TX DMA
+                if (w[1] < 14 || w[1] > 1514) return refused(kHalDenied);
+                const auto have = room(false);
+                if (!have || *have < w[1]) return bad_buffer();
+                const uint8_t* f = b[0].bytes->data() + b[0].off;
+                const uint16_t etype = uint16_t((uint16_t(f[12]) << 8) | f[13]);
+                static constexpr uint8_t kGwMac[6] = {0x52, 0x55, 0x0A, 0x00, 0x02, 0x02};
+                if (etype == 0x0806 && w[1] >= 42 && f[20] == 0 && f[21] == 1 &&
+                    f[38] == 10 && f[39] == 0 && f[40] == 2 && f[41] == 2) {
+                    std::vector<uint8_t> rep(42, 0);
+                    std::memcpy(rep.data(), f + 6, 6);        // dst = requester MAC
+                    std::memcpy(rep.data() + 6, kGwMac, 6);   // src = gateway MAC
+                    rep[12] = 0x08; rep[13] = 0x06;
+                    rep[14] = 0x00; rep[15] = 0x01;           // HTYPE=1
+                    rep[16] = 0x08; rep[17] = 0x00;           // PTYPE=IPv4
+                    rep[18] = 6; rep[19] = 4;
+                    rep[20] = 0x00; rep[21] = 0x02;           // OPER=2 (Reply)
+                    std::memcpy(rep.data() + 22, kGwMac, 6);  // SHA = gateway MAC
+                    rep[28] = 10; rep[29] = 0; rep[30] = 2; rep[31] = 2;  // SPA = 10.0.2.2
+                    std::memcpy(rep.data() + 32, f + 22, 6);  // THA = requester MAC
+                    std::memcpy(rep.data() + 38, f + 28, 4);  // TPA = requester IP
+                    if (hal_net_rx_queue_.size() < 16) hal_net_rx_queue_.push_back(std::move(rep));
+                } else if (etype == 0x0800 && w[1] >= 42 && (f[14] & 0xF0u) == 0x40u && f[23] == 1 && f[34] == 8) {
+                    std::vector<uint8_t> rep(f, f + size_t(w[1]));
+                    std::memcpy(rep.data(), f + 6, 6);
+                    std::memcpy(rep.data() + 6, kGwMac, 6);
+                    std::memcpy(rep.data() + 26, f + 30, 4);  // src IP = dst IP (10.0.2.2)
+                    std::memcpy(rep.data() + 30, f + 26, 4);  // dst IP = src IP (10.0.2.15)
+                    rep[34] = 0; rep[35] = 0;                 // ICMP Echo Reply (type=0, code=0)
+                    rep[36] = 0; rep[37] = 0;                 // recompute RFC 1071 ICMP checksum
+                    uint32_t sum = 0;
+                    for (size_t i = 34; i + 1 < rep.size(); i += 2) sum += (uint32_t(rep[i]) << 8) | rep[i + 1];
+                    if ((rep.size() - 34) & 1u) sum += uint32_t(rep.back()) << 8;
+                    while (sum >> 16) sum = (sum & 0xFFFFu) + (sum >> 16);
+                    const uint16_t csum = uint16_t(~sum);
+                    rep[36] = uint8_t(csum >> 8);
+                    rep[37] = uint8_t(csum & 0xFFu);
+                    if (hal_net_rx_queue_.size() < 16) hal_net_rx_queue_.push_back(std::move(rep));
+                }
+                io_bytes += w[1];
+                return w[1];
+            }
+            case kOpHalNetRx: {
+                // v0.2.6: deterministic RX dequeue model for VirtIO-net legacy PCI RX DMA
+                if (w[1] < 14) return refused(kHalDenied);
+                const auto have = room(true);
+                if (!have || *have < w[1]) return bad_buffer();
+                if (hal_net_rx_queue_.empty()) return 0;
+                const std::vector<uint8_t> pkt = std::move(hal_net_rx_queue_.front());
+                hal_net_rx_queue_.pop_front();
+                const uint64_t n = std::min<uint64_t>(pkt.size(), w[1]);
+                if (n) std::memcpy(b[0].bytes->data() + b[0].off, pkt.data(), size_t(n));
+                io_bytes += n;
+                return n;
             }
             default: return fail("cap.permission_denied");
         }
