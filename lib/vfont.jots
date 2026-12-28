@@ -1,0 +1,196 @@
+@const bytes VFONT_SEGS = hex(02020e020e0e0e0e020e020202020e020802080e020e0e0e02020e020e020e080e0802080208020e020e0e0e02020e020e020e080e0802080e080e0e0e0e020e0202020802080e080c020c0e0e0202020202020802080e080e080e0e0e0e020e0e0202020202020e020e0e0e0e0e0e080e08020802020e020e02060e02020e020e020e0e0e0e020e020e020202080e0802020e020e020e0e0e0e020e0202020802080e08020e080208020e0e040a0c0a0202020e02020c020c020c0802080d080d080d0e020e0d0e0e0202020202020e020e0e0e0202020e02020c020c020e080e080c0e0c0e020e0e0202020202020e02080b08020e0e0e0e0202020202020e02080b080e0202020202020e020e0e0e0e0e0e080e0808080202020e0e020e0e02080e0805020b020802080e050e0b0e02020e020a020a0e0a0e020e020e020a0202020e0e02020802080e0e0202020e020e0e0e020e02020202080808080e020e020e0e020e020202020e0e0e0e0e0202020e020e020e0e0e0e020e020e02020202020e02020d020d020d080d08020802020e020e020e0e0e0e020e020e020209090f0f0202020e02020d020d020d080d08020808080e0e0e0202020202020802080e080e080e0e0e0e020e02020e020802080e0202020e020e0e0e0e0e0e020202080e080e0e020202040e040e080708070c0e0c0e0e0202020e0e0e02020e020208080e0208080808080e02020e020e02020e020e0e0e)
+@const bytes VFONT_GLYPH_OFF = hex(0004060b0f12171c1e23282b3134393d4045484b4f5254585c6064696e7375787a7e808386)
+@const bytes VFONT_GLYPH_CNT = hex(04020504030505020505030603050403050303040302040404040505050203020402030300)
+
+@fn vfont_blend_px(Fb:region_mut<u32,N>, N:u64, w:u64, h:u64, x:u64, y:u64, col:u32, alpha:u64) -> void {
+  proof.stack_bound(256)
+  %okx:bool = cmp.lt(x, w)
+  %oky:bool = cmp.lt(y, h)
+  %ok0:bool = bit.and(%okx, %oky)
+  %has_a:bool = cmp.gt(alpha, 0)
+  %ok:bool = bit.and(%ok0, %has_a)
+  wave.if (%ok) {
+    %row:u64 = imul(y, w)
+    %idx:u64 = iadd(%row, x)
+    %inb:bool = cmp.lt(%idx, N)
+    wave.if (%inb) {
+      proof.bounds(%idx < N)
+      %a_cap:bool = cmp.le(alpha, 255)
+      %a:u64 = select.scalar(%a_cap, alpha, 255)
+      %ia:u64 = isub(255, %a)
+      %dst32:u32 = load.scalar<u32>(Fb, %idx)
+      %dst:u64 = cast.zext<u64>(%dst32)
+      %src:u64 = cast.zext<u64>(col)
+      %sr:u64 = bit.and(%src, 255)
+      %sg0:u64 = bit.shr(%src, 8)
+      %sg:u64 = bit.and(%sg0, 255)
+      %sb0:u64 = bit.shr(%src, 16)
+      %sb:u64 = bit.and(%sb0, 255)
+      %dr:u64 = bit.and(%dst, 255)
+      %dg0:u64 = bit.shr(%dst, 8)
+      %dg:u64 = bit.and(%dg0, 255)
+      %db0:u64 = bit.shr(%dst, 16)
+      %db:u64 = bit.and(%db0, 255)
+      %r0:u64 = imul(%sr, %a)
+      %r1:u64 = imul(%dr, %ia)
+      %r2:u64 = iadd(%r0, %r1)
+      %rr:u64 = bit.shr(%r2, 8)
+      %g0:u64 = imul(%sg, %a)
+      %g1:u64 = imul(%dg, %ia)
+      %g2:u64 = iadd(%g0, %g1)
+      %gg:u64 = bit.shr(%g2, 8)
+      %b0:u64 = imul(%sb, %a)
+      %b1:u64 = imul(%db, %ia)
+      %b2:u64 = iadd(%b0, %b1)
+      %bb:u64 = bit.shr(%b2, 8)
+      %al:u64 = const.u64(4278190080)
+      %gs:u64 = bit.shl(%gg, 8)
+      %bs:u64 = bit.shl(%bb, 16)
+      %p0:u64 = bit.or(%al, %rr)
+      %p1:u64 = bit.or(%p0, %gs)
+      %px:u64 = bit.or(%p1, %bs)
+      %px32:u32 = cast.trunc<u32>(%px)
+      store.scalar(Fb, %idx, %px32)
+    }
+  }
+  wave.return_void
+}
+
+@fn vfont_stroke_seg(Fb:region_mut<u32,N>, N:u64, w:u64, h:u64, x0:u64, y0:u64, size:u64, ax:u64, ay:u64, bx:u64, by:u64, col:u32) -> void {
+  proof.stack_bound(384)
+  %s_ok:bool = cmp.gt(size, 0)
+  wave.if (%s_ok) {
+    %x0_fp:u64 = imul(ax, size)
+    %y0_fp:u64 = imul(ay, size)
+    %x1_fp:u64 = imul(bx, size)
+    %y1_fp:u64 = imul(by, size)
+    %steps:u64 = const.u64(24)
+    %z0:u64 = const.u64(0)
+    wave.while iter(%t = %z0) -> (%tE) {
+      proof.terminates(max_steps = 25)
+      %go:bool = cmp.le(%t, %steps)
+      wave.cond(%go)
+      %u:u64 = isub(%steps, %t)
+      %xa:u64 = imul(%u, %x0_fp)
+      %xb:u64 = imul(%t, %x1_fp)
+      %xsum:u64 = iadd(%xa, %xb)
+      %ya:u64 = imul(%u, %y0_fp)
+      %yb:u64 = imul(%t, %y1_fp)
+      %ysum:u64 = iadd(%ya, %yb)
+      %px_fp:u64 = udiv.checked(%xsum, 384, 0)
+      %py_fp:u64 = udiv.checked(%ysum, 384, 0)
+      %px:u64 = iadd(x0, %px_fp)
+      %py:u64 = iadd(y0, %py_fp)
+      call.direct(vfont_blend_px, Fb, N, w, h, %px, %py, col, 255)
+      %px1:u64 = iadd(%px, 1)
+      %py1:u64 = iadd(%py, 1)
+      call.direct(vfont_blend_px, Fb, N, w, h, %px1, %py, col, 112)
+      call.direct(vfont_blend_px, Fb, N, w, h, %px, %py1, col, 112)
+      %nt:u64 = iadd(%t, 1)
+      wave.yield(%nt)
+    }
+  }
+  wave.return_void
+}
+
+@fn vfont_glyph_idx(ch:u64) -> u64 {
+  proof.stack_bound(128)
+  %d0:bool = cmp.ge(ch, 48)
+  %d9:bool = cmp.le(ch, 57)
+  %is_dig:bool = bit.and(%d0, %d9)
+  %dig_i:u64 = isub(ch, 48)
+  %la:bool = cmp.ge(ch, 97)
+  %lz:bool = cmp.le(ch, 122)
+  %is_lo:bool = bit.and(%la, %lz)
+  %up_c:u64 = isub(ch, 32)
+  %c1:u64 = select.scalar(%is_lo, %up_c, ch)
+  %ua:bool = cmp.ge(%c1, 65)
+  %uz:bool = cmp.le(%c1, 90)
+  %is_up:bool = bit.and(%ua, %uz)
+  %up_i0:u64 = isub(%c1, 65)
+  %up_i:u64 = iadd(10, %up_i0)
+  %r0:u64 = select.scalar(%is_up, %up_i, 36)
+  %res:u64 = select.scalar(%is_dig, %dig_i, %r0)
+  wave.return(%res)
+}
+
+@fn vfont_draw_seg_at(Fb:region_mut<u32,N>, N:u64, w:u64, h:u64, x0:u64, y0:u64, size:u64, sidx:u64, col:u32) -> void {
+  proof.stack_bound(512)
+  %sl:u64 = const.len(VFONT_SEGS)
+  %b0i:u64 = bit.shl(sidx, 2)
+  %b1i:u64 = iadd(%b0i, 1)
+  %b2i:u64 = iadd(%b0i, 2)
+  %b3i:u64 = iadd(%b0i, 3)
+  %in_s:bool = cmp.lt(%b3i, %sl)
+  wave.if (%in_s) {
+    proof.bounds(%b0i < %sl)
+    proof.bounds(%b1i < %sl)
+    proof.bounds(%b2i < %sl)
+    proof.bounds(%b3i < %sl)
+    %ax8:u8 = const.load<u8>(VFONT_SEGS, %b0i)
+    %ay8:u8 = const.load<u8>(VFONT_SEGS, %b1i)
+    %bx8:u8 = const.load<u8>(VFONT_SEGS, %b2i)
+    %by8:u8 = const.load<u8>(VFONT_SEGS, %b3i)
+    %ax:u64 = cast.zext<u64>(%ax8)
+    %ay:u64 = cast.zext<u64>(%ay8)
+    %bx:u64 = cast.zext<u64>(%bx8)
+    %by:u64 = cast.zext<u64>(%by8)
+    call.direct(vfont_stroke_seg, Fb, N, w, h, x0, y0, size, %ax, %ay, %bx, %by, col)
+  }
+  wave.return_void
+}
+
+@fn vfont_draw_glyph(Fb:region_mut<u32,N>, N:u64, w:u64, h:u64, x0:u64, y0:u64, size:u64, ch:u64, col:u32) -> void {
+  proof.stack_bound(1024)
+  %gi:u64 = call.direct(vfont_glyph_idx, ch)
+  %ol:u64 = const.len(VFONT_GLYPH_OFF)
+  %cl:u64 = const.len(VFONT_GLYPH_CNT)
+  %gi_ok:bool = cmp.lt(%gi, %ol)
+  %gc_ok:bool = cmp.lt(%gi, %cl)
+  %ok:bool = bit.and(%gi_ok, %gc_ok)
+  wave.if (%ok) {
+    proof.bounds(%gi < %ol)
+    %off8:u8 = const.load<u8>(VFONT_GLYPH_OFF, %gi)
+    proof.bounds(%gi < %cl)
+    %cnt8:u8 = const.load<u8>(VFONT_GLYPH_CNT, %gi)
+    %off:u64 = cast.zext<u64>(%off8)
+    %cnt:u64 = cast.zext<u64>(%cnt8)
+    %z0:u64 = const.u64(0)
+    wave.while iter(%si = %z0) -> (%siE) {
+      proof.terminates(max_steps = 8)
+      %go:bool = cmp.lt(%si, %cnt)
+      wave.cond(%go)
+      %sidx:u64 = iadd(%off, %si)
+      call.direct(vfont_draw_seg_at, Fb, N, w, h, x0, y0, size, %sidx, col)
+      %nsi:u64 = iadd(%si, 1)
+      wave.yield(%nsi)
+    }
+  }
+  wave.return_void
+}
+
+@fn vfont_draw_text(Fb:region_mut<u32,N>, N:u64, w:u64, h:u64, x0:u64, y0:u64, size:u64, Str:region<u8,S>, S:u64, len:u64, col:u32) -> u64 {
+  proof.stack_bound(1536)
+  %le_s:bool = cmp.le(len, S)
+  %lim:u64 = select.scalar(%le_s, len, S)
+  %z0:u64 = const.u64(0)
+  %adv:u64 = iadd(size, 2)
+  wave.while iter(%i = %z0, %cx = x0) -> (%iE, %cxE) {
+    proof.terminates(max_steps = 32)
+    %g0:bool = cmp.lt(%i, %lim)
+    %g1:bool = cmp.lt(%cx, w)
+    %go:bool = bit.and(%g0, %g1)
+    wave.cond(%go)
+    proof.bounds(%i < S)
+    %ch8:u8 = load.scalar<u8>(Str, %i)
+    %ch:u64 = cast.zext<u64>(%ch8)
+    call.direct(vfont_draw_glyph, Fb, N, w, h, %cx, y0, size, %ch, col)
+    %ni:u64 = iadd(%i, 1)
+    %ncx:u64 = iadd(%cx, %adv)
+    wave.yield(%ni, %ncx)
+  }
+  %drawn:u64 = isub(%cxE, x0)
+  %zi:u64 = bit.and(%iE, 0)
+  %out:u64 = bit.or(%drawn, %zi)
+  wave.return(%out)
+}

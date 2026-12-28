@@ -6,6 +6,23 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.3.7] - 2026-12-29 — `@import`-Aware Pure-`.jots` Linker (`jotlink`), Zero-Alloc B-Tree (`lib/btree.jots`) & Anti-Aliased Vector Outline Font (`lib/vfont.jots`)
+
+`v0.3.7` pushes pure-`jot` general-purpose engineering further by eliminating import blindness in the self-hosted Merkle DAG linker (`tools/jotlink.jots`) and adding two zero-allocation, fully verified foundational pure-`.jots` libraries (`lib/btree.jots` and `lib/vfont.jots`, bringing `lib/` to **25 modules**).
+
+### Highlights
+
+- **`@import`-Aware Pure-`.jots` Compositional Linker (`tools/jotlink.jots`)**:
+  Parses `@import "..."` directives inside every graph node (supporting both repo-root `"lib/..."` and manifest-relative `"./..."` paths), reads and SHA-256 hashes every imported dependency directly into the compositional Merkle root (`MerkleIn`), reports `imports_resolved` in both JSON and text outputs, and rejects missing imports fail-closed (`JOT-COMP-CERT/1 REJECTED error=import_missing`). Certified through full 3-tier `JOT-HYBRID/8` without increasing region count or stack budget.
+- **Zero-Alloc Ordered B-Tree (`lib/btree.jots`) & Scalable Anti-Aliased Vector Outline Font (`lib/vfont.jots`)**:
+  - `lib/btree.jots`: Iterative CLRS order-4 B-Tree (`btree_init`, `btree_split_child`, `btree_insert`, `btree_get`, `btree_range_count`, `btree_min_key`, `btree_max_key`, `btree_verify_order`) with zero dynamic allocation and static step-budget proofs.
+  - `lib/vfont.jots`: Scalable anti-aliased vector outline font rasterizer covering `'0'..'9'`, `'A'..'Z'`, and space (`vfont_blend_px`, `vfont_stroke_seg`, `vfont_draw_seg_at`, `vfont_draw_glyph`, `vfont_draw_text`) at arbitrary pixel scales.
+  - `examples/app_btree_vfont.jots`: Hard real-time (`proof.zero_alloc()` + `proof.wcet_cycles(8000000)`, verified `7,023,256` cycles, `808 B` max stack) demonstration uniting both libraries.
+- **Adversarial Suite 95 & Dual-OS Verification**:
+  Added **Suite 95** (`kTotalSuites = 95`) verifying `examples/app_btree_vfont.jots` (3-tier `JOT-HYBRID/8` + live execution with 20 inserts, `>= 4` B-Tree splits, ordering verification, and dual-scale AA vector rendering), `tools/jotlink.jots` 3-tier verification + zero-C++ `jotc2` build, `jot link examples/app_modular_tick.jotg --json` (`imports_resolved: 4`), 1-byte import-tamper Merkle sensitivity, and fail-closed `error=import_missing` rejection on Windows MSVC `/W4 /WX` and Linux GCC 14.3.0 `-Wall -Wextra -Werror` (0 warnings).
+
+---
+
 ## [v0.3.6] - 2026-12-29 — Pure-`.jots` Migration & Differential Equivalence Harness (`jotmigrate` / `jot migrate`)
 
 `v0.3.6` completes the 100% pure-`jot` stack roadmap (`v0.3.2`–`v0.3.6`), adding a self-hosted zero-C++ migration and bit-exact equivalence verification harness (`tools/jotmigrate.jots`, bringing the pure-`.jots` self-hosted suite to **20 programs**), integrated into the unified pure-`.jots` `jot` CLI (`jot migrate`) and documented in `docs/MIGRATION_TO_PURE_JOT.md`.

@@ -1,0 +1,155 @@
+@import "lib/btree.jots"
+@import "lib/vfont.jots"
+@module app_btree_vfont_mod
+@unit app_btree_vfont
+@cap.grant(none)
+
+@const bytes VF_LABEL = utf8("JOT 04")
+
+@fn bv_main(Tree:region_mut<u64,1024>, Fb:region_mut<u32,8192>, OutStats:region_mut<u64,8>) -> u64 {
+  proof.stack_bound(2048)
+  call.direct(btree_init, Tree)
+  %z0:u64 = const.u64(0)
+  wave.for %i = 0 to 20 step 1 unroll(1) {
+    proof.terminates(steps = 20)
+    proof.affine_bounds(%i < 20)
+    %t0:u64 = imul(%i, 37)
+    %t1:u64 = iadd(%t0, 11)
+    %k0:u64 = urem.checked(%t1, 97, 0)
+    %k:u64 = iadd(%k0, 10)
+    %v:u64 = imul(%k, 100)
+    %ok:u64 = call.direct(btree_insert, Tree, %k, %v)
+    %zk:u64 = bit.and(%ok, 0)
+    store.scalar(OutStats, 7, %zk)
+  }
+  %upd:u64 = call.direct(btree_insert, Tree, 58, 9999)
+  %VOut:local_mut<u64,1> = local.buf<u64,1>()
+  %f58:u64 = call.direct(btree_get, Tree, 58, %VOut)
+  %v58:u64 = load.scalar<u64>(%VOut, 0)
+  %fmiss:u64 = call.direct(btree_get, Tree, 99999, %VOut)
+  %ord:u64 = call.direct(btree_verify_order, Tree)
+  %mink:u64 = call.direct(btree_min_key, Tree)
+  %maxk:u64 = call.direct(btree_max_key, Tree)
+  %rcnt:u64 = call.direct(btree_range_count, Tree, 30, 70)
+  %splits:u64 = load.scalar<u64>(Tree, 3)
+  %tkeys:u64 = load.scalar<u64>(Tree, 2)
+
+  %bg:u32 = const.u32(4279308562)
+  wave.for %p = 0 to 8192 step 1 unroll(1) {
+    proof.terminates(steps = 8192)
+    proof.affine_bounds(%p < 8192)
+    store.scalar(Fb, %p, %bg)
+  }
+  %Lbl:local_mut<u8,8> = local.buf<u8,8>()
+  %ll:u64 = const.len(VF_LABEL)
+  wave.for %li = 0 to 6 step 1 unroll(1) {
+    proof.terminates(steps = 6)
+    proof.affine_bounds(%li < 6)
+    %lok:bool = cmp.lt(%li, %ll)
+    %ls:u64 = select.scalar(%lok, %li, 0)
+    proof.bounds(%ls < %ll)
+    %ch:u8 = const.load<u8>(VF_LABEL, %ls)
+    store.scalar(%Lbl, %li, %ch)
+  }
+  %col1:u32 = const.u32(4294955120)
+  %col2:u32 = const.u32(4286120184)
+  %w1:u64 = call.direct(vfont_draw_text, Fb, 8192, 128, 64, 4, 6, 12, %Lbl, 8, 6, %col1)
+  %w2:u64 = call.direct(vfont_draw_text, Fb, 8192, 128, 64, 4, 28, 18, %Lbl, 8, 6, %col2)
+
+  wave.for %pi = 0 to 8192 step 1 unroll(1) iter(%lit = %z0, %aa = %z0) -> (%litE, %aaE) {
+    proof.terminates(steps = 8192)
+    proof.affine_bounds(%pi < 8192)
+    %px:u32 = load.scalar<u32>(Fb, %pi)
+    %not_bg:bool = cmp.ne(%px, %bg)
+    %not_c1:bool = cmp.ne(%px, %col1)
+    %not_c2:bool = cmp.ne(%px, %col2)
+    %is_a0:bool = bit.and(%not_bg, %not_c1)
+    %is_aa:bool = bit.and(%is_a0, %not_c2)
+    %d_lit:u64 = select.scalar(%not_bg, 1, 0)
+    %d_aa:u64 = select.scalar(%is_aa, 1, 0)
+    %nlit:u64 = iadd(%lit, %d_lit)
+    %naa:u64 = iadd(%aa, %d_aa)
+    wave.yield(%nlit, %naa)
+  }
+
+  store.scalar(OutStats, 0, %tkeys)
+  store.scalar(OutStats, 1, %splits)
+  store.scalar(OutStats, 2, %ord)
+  store.scalar(OutStats, 3, %mink)
+  store.scalar(OutStats, 4, %maxk)
+  store.scalar(OutStats, 5, %rcnt)
+  store.scalar(OutStats, 6, %litE)
+  store.scalar(OutStats, 7, %aaE)
+
+  %c0:bool = cmp.eq(%upd, 1)
+  %c1:bool = cmp.eq(%f58, 1)
+  %c2:bool = cmp.eq(%v58, 9999)
+  %c3:bool = cmp.eq(%fmiss, 0)
+  %c4:bool = cmp.eq(%ord, 1)
+  %c5:bool = cmp.ge(%splits, 4)
+  %c6:bool = cmp.eq(%tkeys, 20)
+  %c7:bool = cmp.gt(%litE, 300)
+  %c8:bool = cmp.gt(%aaE, 100)
+  %c9:bool = cmp.gt(%w2, %w1)
+  %a0:bool = bit.and(%c0, %c1)
+  %a1:bool = bit.and(%a0, %c2)
+  %a2:bool = bit.and(%a1, %c3)
+  %a3:bool = bit.and(%a2, %c4)
+  %a4:bool = bit.and(%a3, %c5)
+  %a5:bool = bit.and(%a4, %c6)
+  %a6:bool = bit.and(%a5, %c7)
+  %a7:bool = bit.and(%a6, %c8)
+  %all:bool = bit.and(%a7, %c9)
+  %rc:u64 = select.scalar(%all, 0, 1)
+  wave.return(%rc)
+}
+
+@axiom spec(Run:u64, Tree:region_mut<u64,1024>, Fb:region_mut<u32,8192>, OutStats:region_mut<u64,8>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: Tree -> Fb -> OutStats -> status, map: app_btree_vfont(Run), oracle: spec(0, Tree, Fb, OutStats) == 0)
+  req region.disjoint_all(Tree, Fb, OutStats)
+  req proof.align(Tree, 64)
+  req proof.align(Fb, 64)
+  req proof.align(OutStats, 64)
+  req proof.size(Run <= 1)
+  req proof.zero_alloc()
+  req proof.wcet_cycles(8000000)
+  ensures writes(Tree, Fb, OutStats)
+}
+
+@topology topo(Run, Tree, Fb, OutStats) {
+  tier.residency(Tree, l1_hot)
+  tier.residency(Fb, l2_stream)
+  tier.residency(OutStats, l1_hot)
+  layout.synthesize(Tree, contiguous<align=64>)
+  layout.synthesize(Fb, contiguous<align=64>)
+  layout.synthesize(OutStats, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}
+
+@wave pipe<W=1>(Run, Tree, Fb, OutStats) verifies_algebraic(spec) {
+  %z0:u64 = const.u64(0)
+  wave.for %wi = 0 to 8 step 1 unroll(1) {
+    proof.terminates(steps = 8)
+    proof.affine_bounds(%wi < 8)
+    store.scalar(OutStats, %wi, %z0)
+  }
+  %do_run:bool = cmp.gt(Run, 0)
+  wave.if (%do_run) -> (%rc:u64) {
+    %r:u64 = call.direct(bv_main, Tree, Fb, OutStats)
+    wave.yield(%r)
+  }
+  wave.else {
+    wave.yield(%z0)
+  }
+  wave.return(%rc)
+}
+
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=2048)
+  abi.call_graph(max_depth=12, max_stack_bytes=8192, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

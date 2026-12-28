@@ -6109,6 +6109,207 @@ void test_phase_7_22_v036() {
                 passed);
 }
 
+// ---- Suite 95 (v0.3.7): @import-Aware Pure-.jots jotlink + Zero-Alloc Ordered B-Tree & Anti-Aliased Vector Outline Font ----
+void test_phase_7_23_v037() {
+    using namespace jot;
+    int passed = 0;
+    const fs::path root = repo_root();
+    const fs::path tmp = fs::temp_directory_path() / "jot_v037_suite95";
+    const fs::path tools_dir = tmp / "tools";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tools_dir, ec);
+    struct Cleanup {
+        fs::path p;
+        ~Cleanup() { std::error_code e; fs::remove_all(p, e); }
+    } cleanup{tmp};
+
+    auto make_exec = [](const fs::path& p) {
+#ifndef _WIN32
+        std::error_code e;
+        fs::permissions(p, fs::perms::owner_all, fs::perm_options::replace, e);
+#else
+        (void)p;
+#endif
+    };
+    auto quote_run = [](const std::string& exe, const std::vector<std::string>& args) -> std::pair<int, std::string> {
+        std::string cmd;
+#ifdef _WIN32
+        cmd = "\"\"" + exe + "\"";
+        for (const auto& a : args) cmd += " \"" + a + "\"";
+        cmd += "\" 2>&1";
+#else
+        cmd = "\"" + exe + "\"";
+        for (const auto& a : args) cmd += " \"" + a + "\"";
+        cmd += " 2>&1";
+#endif
+        return run_cmd_capture(cmd);
+    };
+
+    // 1. Full 3-tier verification + live native execution of examples/app_btree_vfont.jots (lib/btree.jots + lib/vfont.jots)
+    uint64_t btree_keys = 0, btree_splits = 0, vfont_lit = 0, vfont_aa = 0;
+    {
+        const UnitIR ir = load_with_imports(root / "examples/app_btree_vfont.jots");
+        const auto irv = verify_ir(ir);
+        check(irv.ok, "verify_ir(examples/app_btree_vfont.jots) failed");
+        auto cu = compile_wave_unit(ir);
+        check(cu.has_value(), "compile_wave_unit(app_btree_vfont) failed");
+        const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+        check(cert.verified && cert.rt.zero_alloc && cert.wcet_upper_cycles > 0 && cert.wcet_upper_cycles <= 8000000,
+              "JOT-CERT/6 RT failed on examples/app_btree_vfont.jots");
+        const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+        check(hv.verified, "JOT-HYBRID/8 failed on examples/app_btree_vfont.jots");
+
+        auto unit = ExecutableUnit::load(cu->kernel.code, cert, abi::KernelAbi::WaveGeneric, 64);
+        check(unit.has_value(), "ExecutableUnit::load(app_btree_vfont) failed");
+        alignas(64) std::array<uint64_t, 1024> tree{};
+        alignas(64) std::array<uint32_t, 8192> fb{};
+        alignas(64) std::array<uint64_t, 8> stats{};
+        const GenericArg args[] = {
+            GenericArg::u64(1),
+            GenericArg::region_mut(tree.data(), tree.size(), 64),
+            GenericArg::region_mut(fb.data(), fb.size(), 64),
+            GenericArg::region_mut(stats.data(), stats.size(), 64),
+        };
+        auto res = ffi_call_wave_generic(*unit, irv.contract, args);
+        check(res.has_value() && res->gpr_bits == 0,
+              "live app_btree_vfont execution failed: rc=" + std::to_string(res ? res->gpr_bits : 999ULL));
+        btree_keys = stats[0];
+        btree_splits = stats[1];
+        vfont_lit = stats[6];
+        vfont_aa = stats[7];
+        check(stats[0] == 20 && stats[1] >= 4 && stats[2] == 1 && stats[3] == 12 && stats[4] == 105 &&
+                  stats[5] == 9 && stats[6] > 300 && stats[7] > 100,
+              std::format("app_btree_vfont stats mismatch: keys={} splits={} ord={} min={} max={} rng={} lit={} aa={}",
+                          stats[0], stats[1], stats[2], stats[3], stats[4], stats[5], stats[6], stats[7]));
+        ++passed;
+    }
+
+    // 2. Full 3-tier verification of upgraded @import-aware tools/jotlink.jots
+    {
+        const UnitIR ir = load_with_imports(root / "tools/jotlink.jots");
+        const auto irv = verify_ir(ir);
+        check(irv.ok, "verify_ir(tools/jotlink.jots) failed");
+        auto cu = compile_wave_unit(ir);
+        check(cu.has_value(), "compile_wave_unit(tools/jotlink.jots) failed");
+        const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+        check(cert.verified, "JOT-CERT/6 failed on tools/jotlink.jots");
+        const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+        check(hv.verified, "JOT-HYBRID/8 failed on tools/jotlink.jots");
+        ++passed;
+    }
+
+    // 3. Zero-C++ pure-.jots build: Stage 1 jotc -> jotc2 -> jotlink, jotbuild -> unified jot
+#ifdef _WIN32
+    const std::string native_fmt = "pe-exe";
+    const fs::path jotc1_bin = tmp / "jotc1.exe";
+    const fs::path jotc2_bin = tools_dir / "jotc2.exe";
+    const fs::path jotbuild_bin = tools_dir / "jotbuild.exe";
+    const fs::path jotlink_bin = tools_dir / "jotlink.exe";
+    const fs::path jot_bin = tools_dir / "jot.exe";
+#else
+    const std::string native_fmt = "elf-exe";
+    const fs::path jotc1_bin = tmp / "jotc1";
+    const fs::path jotc2_bin = tools_dir / "jotc2";
+    const fs::path jotbuild_bin = tools_dir / "jotbuild";
+    const fs::path jotlink_bin = tools_dir / "jotlink";
+    const fs::path jot_bin = tools_dir / "jot";
+#endif
+    {
+        const UnitIR s1_ir = load_with_imports(root / "stage1/jotc.jots");
+        const auto s1_irv = verify_ir(s1_ir);
+        check(s1_irv.ok, "verify_ir(stage1/jotc.jots)");
+        auto s1_cu = compile_unit(s1_ir);
+        check(s1_cu.has_value(), "compile_unit(stage1/jotc.jots)");
+        const auto s1_cert = certify_unit(s1_ir, s1_cu->code);
+        check(s1_cert.verified, "certify_unit(stage1/jotc.jots)");
+        auto ei = make_emit(s1_ir, s1_irv.contract, s1_cert, s1_cu->code);
+#ifdef _WIN32
+        auto img = aot::emit_binary(ei, aot::Format::PeExe);
+#else
+        auto img = aot::emit_binary(ei, aot::Format::ElfExe);
+#endif
+        check(img.has_value(), "emit jotc1 failed");
+        {
+            std::ofstream f(jotc1_bin, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(img->bytes.data()), std::streamsize(img->bytes.size()));
+        }
+        make_exec(jotc1_bin);
+        auto [r2, o2] = quote_run(jotc1_bin.string(), {(root / "stage1/jotc.jots").string(), jotc2_bin.string(), native_fmt});
+        check(r2 == 0 && o2.contains("BUILT "), "jotc1 -> jotc2 failed: " + o2);
+        make_exec(jotc2_bin);
+        auto [rb, ob] = quote_run(jotc2_bin.string(), {(root / "tools/jotbuild.jots").string(), jotbuild_bin.string(), native_fmt});
+        check(rb == 0 && ob.contains("BUILT "), "jotc2 -> jotbuild failed: " + ob);
+        make_exec(jotbuild_bin);
+        auto [rl, ol] = quote_run(jotc2_bin.string(), {(root / "tools/jotlink.jots").string(), jotlink_bin.string(), native_fmt});
+        check(rl == 0 && ol.contains("BUILT "), "jotc2 -> jotlink failed: " + ol);
+        make_exec(jotlink_bin);
+        auto [rj, oj] = quote_run(jotbuild_bin.string(),
+                                  {(root / "tools/jot.jots").string(), "-o", jot_bin.string(), "--format", native_fmt, "--diag"});
+        check(rj == 0 && oj.contains("BUILT "), "jotbuild -> jot failed: " + oj);
+        make_exec(jot_bin);
+        ++passed;
+    }
+
+    // 4. Unified pure-.jots `jot link examples/app_modular_tick.jotg --json`: verifies nodes=2, edges=1, imports_resolved=4
+    {
+        const fs::path prev_cwd = fs::current_path();
+        fs::current_path(root);
+        struct CwdGuard {
+            fs::path p;
+            ~CwdGuard() { std::error_code e; fs::current_path(p, e); }
+        } guard{prev_cwd};
+
+        auto [rc, out] = quote_run(jot_bin.string(),
+                                   {"link", "examples/app_modular_tick.jotg", "--json", "--tools-dir", tools_dir.string()});
+        check(rc == 0 && out.contains("\"verdict\":\"VERIFIED\"") && out.contains("\"nodes\":2") &&
+                  out.contains("\"edges\":1") && out.contains("\"acyclic\":true") && out.contains("\"imports_resolved\":4"),
+              "pure jot link examples/app_modular_tick.jotg failed: rc=" + std::to_string(rc) + " out=" + out);
+        ++passed;
+    }
+
+    // 5. Adversarial: missing @import MUST be rejected fail-closed (`error=import_missing`), and 1-byte import edit MUST change merkle_root!
+    {
+        const fs::path gdir = tmp / "imp_graph";
+        fs::create_directories(gdir, ec);
+        const fs::path helper_p = gdir / "helper_v037.jots";
+        const fs::path node_ok = gdir / "node_ok.jots";
+        const fs::path node_bad = gdir / "node_bad.jots";
+        const fs::path man_ok = gdir / "ok.jotg";
+        const fs::path man_bad = gdir / "bad.jotg";
+        auto write_txt = [](const fs::path& p, std::string_view s) {
+            std::ofstream f(p, std::ios::binary);
+            check(f.is_open(), "write_txt failed: " + p.string());
+            f.write(s.data(), std::streamsize(s.size()));
+        };
+        write_txt(helper_p, "@fn helper_v1(x:u64) -> u64 {\n  wave.return(x)\n}\n");
+        write_txt(node_ok, "@import \"./helper_v037.jots\"\n@unit ok_u\n@axiom spec()\n@wave pipe<W=1>()\n@silicon[x86_64.avx2_golden_cove]\n");
+        write_txt(node_bad, "@import \"lib/nonexistent_v037_missing.jots\"\n@unit bad_u\n@axiom spec()\n@wave pipe<W=1>()\n@silicon[x86_64.avx2_golden_cove]\n");
+        write_txt(man_ok, "@graph imp_test\n@node a ./node_ok.jots\n");
+        write_txt(man_bad, "@graph imp_bad\n@node a ./node_bad.jots\n");
+
+        auto [r_ok1, o_ok1] = quote_run(jotlink_bin.string(), {man_ok.string(), "--json"});
+        check(r_ok1 == 0 && o_ok1.contains("\"verdict\":\"VERIFIED\"") && o_ok1.contains("\"imports_resolved\":1"),
+              "jotlink local import PASS failed: " + o_ok1);
+
+        // Mutate 1 byte of imported helper -> Merkle root MUST change!
+        write_txt(helper_p, "@fn helper_v2(x:u64) -> u64 {\n  wave.return(x)\n}\n");
+        auto [r_ok2, o_ok2] = quote_run(jotlink_bin.string(), {man_ok.string(), "--json"});
+        check(r_ok2 == 0 && o_ok2.contains("\"verdict\":\"VERIFIED\"") && o_ok2 != o_ok1,
+              "jotlink merkle_root must change when imported file changes: " + o_ok2);
+
+        // Missing import MUST fail closed!
+        auto [r_bad, o_bad] = quote_run(jotlink_bin.string(), {man_bad.string(), "--json"});
+        check(r_bad == 1 && o_bad.contains("REJECTED error=import_missing"),
+              "jotlink missing import must fail closed: rc=" + std::to_string(r_bad) + " out=" + o_bad);
+        ++passed;
+    }
+
+    std::printf("[7.23/v0.3.7] %d passed, 0 failed (B-Tree keys=%llu splits=%llu + Vector Font lit=%llu aa=%llu + @import-Aware Pure-.jots jotlink PASS)\n",
+                passed, static_cast<unsigned long long>(btree_keys), static_cast<unsigned long long>(btree_splits),
+                static_cast<unsigned long long>(vfont_lit), static_cast<unsigned long long>(vfont_aa));
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -6204,6 +6405,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(94, "v0.3.6 Pure-.jots Migration & Equivalence Harness (jotmigrate, Unified `jot migrate` & Verified 4-Layer Scaffold)", [] {
         test_phase_7_22_v036();
+    });
+    suite(95, "v0.3.7 @import-Aware Pure-.jots jotlink + Zero-Alloc Ordered B-Tree & Anti-Aliased Vector Outline Font", [] {
+        test_phase_7_23_v037();
     });
 }
 

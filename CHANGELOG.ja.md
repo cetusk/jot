@@ -6,6 +6,23 @@
 
 ---
 
+## [v0.3.7] - 2026-12-29 — `@import` 対応純 `.jots` リンカ（`jotlink`）・ゼロ確保 B-Tree（`lib/btree.jots`）・アンチエイリアス対応ベクタフォント（`lib/vfont.jots`）
+
+`v0.3.7` では、自己ホスト型 Merkle DAG リンカ `tools/jotlink.jots` を `@import` 依存関係まで暗号学的に束縛するよう拡張し、さらに動的確保ゼロ・全 3 層検証済みの汎用純 `.jots` 標準ライブラリ 2 本（`lib/btree.jots`, `lib/vfont.jots`、計 **25 モジュール**）を追加しました。
+
+### 主な変更点
+
+- **`@import` 対応・自己ホスト型 Merkle DAG リンカ（`tools/jotlink.jots`）**:
+  各ノード内の `@import "..."` 宣言（リポジトリ基準 `"lib/..."`・相対パス `"./..."` 両対応）を自動解決して SHA-256 ダイジェストを `MerkleIn` へ織り込み、JSON/テキスト出力へ `imports_resolved` を追加。依存ファイル欠損時は `JOT-COMP-CERT/1 REJECTED error=import_missing` でフェイルクローズ拒否。リージョン数増加ゼロのまま全 3 層 `JOT-HYBRID/8` 検証に合格。
+- **ゼロ確保順序付き B-Tree（`lib/btree.jots`）＆ スケーラブル AA ベクタ輪郭フォント（`lib/vfont.jots`）**:
+  - `lib/btree.jots`：反復型 CLRS 4 次 B-Tree（`btree_init` / `btree_split_child` / `btree_insert` / `btree_get` / `btree_range_count` / `btree_min_key` / `btree_max_key` / `btree_verify_order`）。動的確保ゼロ・全ループ上限証明付き。
+  - `lib/vfont.jots`：`'0'..'9'`・`'A'..'Z'`・空白を任意ピクセルサイズでアンチエイリアス描画する純 `.jots` ベクタ輪郭フォントラスタライザ。
+  - `examples/app_btree_vfont.jots`：両ライブラリを統合したハードリアルタイム実証アプリ（`proof.zero_alloc()` + `wcet_upper=7,023,256 / 8,000,000`・最悪スタック `808 B`）。
+- **敵対的 Suite 95 ＆ Dual-OS 検証**:
+  **Suite 95**（全 95 スイート）を追加し、`examples/app_btree_vfont.jots` 全 3 層検証＆実機実行（20 件挿入・4 回以上ノード分割・順序検証・2 スケール AA ベクタ描画）、`tools/jotlink.jots` 全 3 層検証＆ゼロ C++ `jotc2` ビルド、`jot link examples/app_modular_tick.jotg --json`（`imports_resolved=4`）、インポート 1 バイト改ざんに対する Merkle ルート感度、および欠損インポートのフェイルクローズ拒否を Windows MSVC `/W4 /WX`・Linux GCC 14.3.0 `-Wall -Wextra -Werror`（警告 0）で確認。
+
+---
+
 ## [v0.3.6] - 2026-12-29 — 純 `.jots` 移行・差分等価性検証ハーネス（`jotmigrate` / 統一 `jot migrate` CLI）
 
 `v0.3.6` では完全純 `jot` スタック構想（`v0.3.2`〜`v0.3.6`）の仕上げとして、既存ソフトウェアを 100% 純 `.jots` へ安全に置換するための自己ホスト型移行・差分等価性検証ツール（`tools/jotmigrate.jots`、純 `.jots` プログラム全 **20 本**体制）と統一 `jot migrate` CLI・移行ガイド（`docs/MIGRATION_TO_PURE_JOT.md`）を実装しました。

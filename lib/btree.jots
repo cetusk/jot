@@ -1,0 +1,485 @@
+@fn btree_init(Tree:region_mut<u64,1024>) -> void {
+  proof.stack_bound(128)
+  %z:u64 = const.u64(0)
+  wave.for %i = 0 to 528 step 1 unroll(1) {
+    proof.terminates(steps = 528)
+    proof.affine_bounds(%i < 528)
+    store.scalar(Tree, %i, %z)
+  }
+  store.scalar(Tree, 0, 0)
+  store.scalar(Tree, 1, 1)
+  store.scalar(Tree, 2, 0)
+  store.scalar(Tree, 3, 0)
+  store.scalar(Tree, 16, 1)
+  wave.return_void
+}
+
+@fn btree_ld(Tree:region<u64,1024>, node:u64, fld:u64) -> u64 {
+  proof.stack_bound(128)
+  %n_ok:bool = cmp.lt(node, 32)
+  %f_ok:bool = cmp.lt(fld, 16)
+  %ns:u64 = select.scalar(%n_ok, node, 0)
+  %fs:u64 = select.scalar(%f_ok, fld, 0)
+  %nb:u64 = bit.shl(%ns, 4)
+  %i0:u64 = iadd(16, %nb)
+  %idx:u64 = iadd(%i0, %fs)
+  proof.bounds(%idx < 1024)
+  %v:u64 = load.scalar<u64>(Tree, %idx)
+  wave.return(%v)
+}
+
+@fn btree_st(Tree:region_mut<u64,1024>, node:u64, fld:u64, val:u64) -> void {
+  proof.stack_bound(128)
+  %n_ok:bool = cmp.lt(node, 32)
+  %f_ok:bool = cmp.lt(fld, 16)
+  %ok:bool = bit.and(%n_ok, %f_ok)
+  wave.if (%ok) {
+    %nb:u64 = bit.shl(node, 4)
+    %i0:u64 = iadd(16, %nb)
+    %idx:u64 = iadd(%i0, fld)
+    proof.bounds(%idx < 1024)
+    store.scalar(Tree, %idx, val)
+  }
+  wave.return_void
+}
+
+@fn btree_split_child(Tree:region_mut<u64,1024>, parent:u64, ci:u64) -> u64 {
+  proof.stack_bound(512)
+  %nc:u64 = load.scalar<u64>(Tree, 1)
+  %room:bool = cmp.lt(%nc, 32)
+  %ci_ok:bool = cmp.lt(ci, 4)
+  %ok:bool = bit.and(%room, %ci_ok)
+  wave.if (%ok) -> (%res:u64) {
+    %z:u64 = iadd(%nc, 0)
+    %nc1:u64 = iadd(%nc, 1)
+    store.scalar(Tree, 1, %nc1)
+    %sp:u64 = load.scalar<u64>(Tree, 3)
+    %sp1:u64 = iadd(%sp, 1)
+    store.scalar(Tree, 3, %sp1)
+
+    %cfld:u64 = iadd(8, ci)
+    %y:u64 = call.direct(btree_ld, Tree, parent, %cfld)
+    %y_leaf:u64 = call.direct(btree_ld, Tree, %y, 0)
+    %med_k:u64 = call.direct(btree_ld, Tree, %y, 3)
+    %med_v:u64 = call.direct(btree_ld, Tree, %y, 6)
+    %r_k:u64 = call.direct(btree_ld, Tree, %y, 4)
+    %r_v:u64 = call.direct(btree_ld, Tree, %y, 7)
+
+    call.direct(btree_st, Tree, %z, 0, %y_leaf)
+    call.direct(btree_st, Tree, %z, 1, 1)
+    call.direct(btree_st, Tree, %z, 2, %r_k)
+    call.direct(btree_st, Tree, %z, 5, %r_v)
+    %is_int:bool = cmp.eq(%y_leaf, 0)
+    wave.if (%is_int) {
+      %yc2:u64 = call.direct(btree_ld, Tree, %y, 10)
+      %yc3:u64 = call.direct(btree_ld, Tree, %y, 11)
+      call.direct(btree_st, Tree, %z, 8, %yc2)
+      call.direct(btree_st, Tree, %z, 9, %yc3)
+    }
+    call.direct(btree_st, Tree, %y, 1, 1)
+
+    %pn:u64 = call.direct(btree_ld, Tree, parent, 1)
+    %z0:u64 = const.u64(0)
+    wave.while iter(%s = %z0) -> (%sE) {
+      proof.terminates(max_steps = 4)
+      %rem:u64 = isub(%pn, %s)
+      %gt:bool = cmp.gt(%rem, ci)
+      %lt4:bool = cmp.lt(%s, 4)
+      %go:bool = bit.and(%gt, %lt4)
+      wave.cond(%go)
+      %src_c:u64 = iadd(8, %rem)
+      %dst_c:u64 = iadd(9, %rem)
+      %cv:u64 = call.direct(btree_ld, Tree, parent, %src_c)
+      call.direct(btree_st, Tree, parent, %dst_c, %cv)
+      %s1:u64 = iadd(%s, 1)
+      wave.yield(%s1)
+    }
+    %zc_fld:u64 = iadd(9, ci)
+    call.direct(btree_st, Tree, parent, %zc_fld, %z)
+
+    wave.while iter(%t = %z0) -> (%tE) {
+      proof.terminates(max_steps = 4)
+      %gt2:bool = cmp.gt(%pn, %t)
+      %j:u64 = isub(%pn, 1)
+      %j2:u64 = isub(%j, %t)
+      %ge_ci:bool = cmp.ge(%j2, ci)
+      %lt4b:bool = cmp.lt(%t, 4)
+      %g0:bool = bit.and(%gt2, %ge_ci)
+      %go2:bool = bit.and(%g0, %lt4b)
+      wave.cond(%go2)
+      %kf:u64 = iadd(2, %j2)
+      %kf1:u64 = iadd(3, %j2)
+      %vf:u64 = iadd(5, %j2)
+      %vf1:u64 = iadd(6, %j2)
+      %kv:u64 = call.direct(btree_ld, Tree, parent, %kf)
+      %vv:u64 = call.direct(btree_ld, Tree, parent, %vf)
+      call.direct(btree_st, Tree, parent, %kf1, %kv)
+      call.direct(btree_st, Tree, parent, %vf1, %vv)
+      %t1:u64 = iadd(%t, 1)
+      wave.yield(%t1)
+    }
+    %pk:u64 = iadd(2, ci)
+    %pv:u64 = iadd(5, ci)
+    call.direct(btree_st, Tree, parent, %pk, %med_k)
+    call.direct(btree_st, Tree, parent, %pv, %med_v)
+    %pn1:u64 = iadd(%pn, 1)
+    call.direct(btree_st, Tree, parent, 1, %pn1)
+    %zs:u64 = bit.and(%sE, 0)
+    %zt:u64 = bit.and(%tE, 0)
+    %zst:u64 = bit.or(%zs, %zt)
+    %one:u64 = iadd(1, %zst)
+    wave.yield(%one)
+  }
+  wave.else {
+    %zero:u64 = const.u64(0)
+    wave.yield(%zero)
+  }
+  wave.return(%res)
+}
+
+@fn btree_insert(Tree:region_mut<u64,1024>, key:u64, val:u64) -> u64 {
+  proof.stack_bound(1024)
+  %root0:u64 = load.scalar<u64>(Tree, 0)
+  %rn:u64 = call.direct(btree_ld, Tree, %root0, 1)
+  %r_full:bool = cmp.eq(%rn, 3)
+  wave.if (%r_full) -> (%cur0:u64, %ok0:u64) {
+    %nc:u64 = load.scalar<u64>(Tree, 1)
+    %has_rm:bool = cmp.lt(%nc, 31)
+    wave.if (%has_rm) -> (%r_c1:u64, %r_o1:u64) {
+      %nr:u64 = iadd(%nc, 0)
+      %nc1:u64 = iadd(%nc, 1)
+      store.scalar(Tree, 1, %nc1)
+      store.scalar(Tree, 0, %nr)
+      call.direct(btree_st, Tree, %nr, 0, 0)
+      call.direct(btree_st, Tree, %nr, 1, 0)
+      call.direct(btree_st, Tree, %nr, 8, %root0)
+      %sp_ok:u64 = call.direct(btree_split_child, Tree, %nr, 0)
+      wave.yield(%nr, %sp_ok)
+    }
+    wave.else {
+      %z:u64 = const.u64(0)
+      wave.yield(%root0, %z)
+    }
+    wave.yield(%r_c1, %r_o1)
+  }
+  wave.else {
+    %o:u64 = const.u64(1)
+    wave.yield(%root0, %o)
+  }
+
+  %z0:u64 = const.u64(0)
+  %done0:u64 = const.u64(0)
+  %is_ok0:bool = cmp.eq(%ok0, 1)
+  wave.if (%is_ok0) -> (%rc:u64) {
+    wave.while iter(%cur = %cur0, %done = %done0, %step = %z0, %ret = %z0) -> (%curE, %doneE, %stepE, %retE) {
+      proof.terminates(max_steps = 8)
+      %g0:bool = cmp.eq(%done, 0)
+      %g1:bool = cmp.lt(%step, 8)
+      %go:bool = bit.and(%g0, %g1)
+      wave.cond(%go)
+      %leaf:u64 = call.direct(btree_ld, Tree, %cur, 0)
+      %nk:u64 = call.direct(btree_ld, Tree, %cur, 1)
+      wave.while iter(%fi = %z0, %pos = %z0, %hit = %z0) -> (%fiE, %posE, %hitE) {
+        proof.terminates(max_steps = 3)
+        %c0:bool = cmp.lt(%fi, %nk)
+        %c1:bool = cmp.lt(%fi, 3)
+        %cg:bool = bit.and(%c0, %c1)
+        wave.cond(%cg)
+        %kf:u64 = iadd(2, %fi)
+        %ek:u64 = call.direct(btree_ld, Tree, %cur, %kf)
+        %is_eq:bool = cmp.eq(%ek, key)
+        %is_lt:bool = cmp.lt(%ek, key)
+        %nhit:u64 = select.scalar(%is_eq, 1, %hit)
+        %npos0:u64 = iadd(%pos, 1)
+        %npos:u64 = select.scalar(%is_lt, %npos0, %pos)
+        %nfi:u64 = iadd(%fi, 1)
+        wave.yield(%nfi, %npos, %nhit)
+      }
+      %was_hit:bool = cmp.eq(%hitE, 1)
+      wave.if (%was_hit) -> (%ncur:u64, %ndone:u64, %nret:u64) {
+        %vf:u64 = iadd(5, %posE)
+        call.direct(btree_st, Tree, %cur, %vf, val)
+        %o1:u64 = const.u64(1)
+        wave.yield(%cur, %o1, %o1)
+      }
+      wave.else {
+        %is_lf:bool = cmp.eq(%leaf, 1)
+        wave.if (%is_lf) -> (%nc2:u64, %nd2:u64, %nr2:u64) {
+          wave.while iter(%sh = %z0) -> (%shE) {
+            proof.terminates(max_steps = 3)
+            %gt_s:bool = cmp.gt(%nk, %sh)
+            %idx_j:u64 = isub(%nk, 1)
+            %j2:u64 = isub(%idx_j, %sh)
+            %ge_p:bool = cmp.ge(%j2, %posE)
+            %lt3:bool = cmp.lt(%sh, 3)
+            %sa:bool = bit.and(%gt_s, %ge_p)
+            %sgo:bool = bit.and(%sa, %lt3)
+            wave.cond(%sgo)
+            %skf:u64 = iadd(2, %j2)
+            %dkf:u64 = iadd(3, %j2)
+            %svf:u64 = iadd(5, %j2)
+            %dvf:u64 = iadd(6, %j2)
+            %kv:u64 = call.direct(btree_ld, Tree, %cur, %skf)
+            %vv:u64 = call.direct(btree_ld, Tree, %cur, %svf)
+            call.direct(btree_st, Tree, %cur, %dkf, %kv)
+            call.direct(btree_st, Tree, %cur, %dvf, %vv)
+            %sh1:u64 = iadd(%sh, 1)
+            wave.yield(%sh1)
+          }
+          %pkf:u64 = iadd(2, %posE)
+          %pvf:u64 = iadd(5, %posE)
+          call.direct(btree_st, Tree, %cur, %pkf, key)
+          call.direct(btree_st, Tree, %cur, %pvf, val)
+          %nk1:u64 = iadd(%nk, 1)
+          call.direct(btree_st, Tree, %cur, 1, %nk1)
+          %tk:u64 = load.scalar<u64>(Tree, 2)
+          %tk1:u64 = iadd(%tk, 1)
+          store.scalar(Tree, 2, %tk1)
+          %zsh:u64 = bit.and(%shE, 0)
+          %o2:u64 = iadd(1, %zsh)
+          wave.yield(%cur, %o2, %o2)
+        }
+        wave.else {
+          %cfld:u64 = iadd(8, %posE)
+          %ch0:u64 = call.direct(btree_ld, Tree, %cur, %cfld)
+          %chn:u64 = call.direct(btree_ld, Tree, %ch0, 1)
+          %ch_full:bool = cmp.eq(%chn, 3)
+          wave.if (%ch_full) -> (%nc3:u64, %nd3:u64, %nr3:u64) {
+            %sp_r:u64 = call.direct(btree_split_child, Tree, %cur, %posE)
+            %sp_ok2:bool = cmp.eq(%sp_r, 1)
+            wave.if (%sp_ok2) -> (%nc4:u64, %nd4:u64, %nr4:u64) {
+              %mkf:u64 = iadd(2, %posE)
+              %mk:u64 = call.direct(btree_ld, Tree, %cur, %mkf)
+              %eq_m:bool = cmp.eq(%mk, key)
+              wave.if (%eq_m) -> (%nc5:u64, %nd5:u64, %nr5:u64) {
+                %mvf:u64 = iadd(5, %posE)
+                call.direct(btree_st, Tree, %cur, %mvf, val)
+                %o3:u64 = const.u64(1)
+                wave.yield(%cur, %o3, %o3)
+              }
+              wave.else {
+                %gt_m:bool = cmp.gt(key, %mk)
+                %pos_r:u64 = iadd(%posE, 1)
+                %ci2:u64 = select.scalar(%gt_m, %pos_r, %posE)
+                %cf2:u64 = iadd(8, %ci2)
+                %nxt:u64 = call.direct(btree_ld, Tree, %cur, %cf2)
+                wave.yield(%nxt, %z0, %z0)
+              }
+              wave.yield(%nc5, %nd5, %nr5)
+            }
+            wave.else {
+              %o4:u64 = const.u64(1)
+              wave.yield(%cur, %o4, %z0)
+            }
+            wave.yield(%nc4, %nd4, %nr4)
+          }
+          wave.else {
+            wave.yield(%ch0, %z0, %z0)
+          }
+          wave.yield(%nc3, %nd3, %nr3)
+        }
+        wave.yield(%nc2, %nd2, %nr2)
+      }
+      %zfi:u64 = bit.and(%fiE, 0)
+      %nstep0:u64 = iadd(%step, 1)
+      %nstep:u64 = bit.or(%nstep0, %zfi)
+      wave.yield(%ncur, %ndone, %nstep, %nret)
+    }
+    %zc:u64 = bit.and(%curE, 0)
+    %zd:u64 = bit.and(%doneE, 0)
+    %zs:u64 = bit.and(%stepE, 0)
+    %za:u64 = bit.or(%zc, %zd)
+    %zb:u64 = bit.or(%za, %zs)
+    %out:u64 = bit.or(%retE, %zb)
+    wave.yield(%out)
+  }
+  wave.else {
+    wave.yield(%z0)
+  }
+  wave.return(%rc)
+}
+
+@fn btree_get(Tree:region<u64,1024>, key:u64, OutVal:region_mut<u64,1>) -> u64 {
+  proof.stack_bound(512)
+  %root:u64 = load.scalar<u64>(Tree, 0)
+  %z0:u64 = const.u64(0)
+  wave.while iter(%cur = %root, %done = %z0, %found = %z0, %step = %z0) -> (%curE, %doneE, %foundE, %stepE) {
+    proof.terminates(max_steps = 8)
+    %g0:bool = cmp.eq(%done, 0)
+    %g1:bool = cmp.lt(%step, 8)
+    %go:bool = bit.and(%g0, %g1)
+    wave.cond(%go)
+    %leaf:u64 = call.direct(btree_ld, Tree, %cur, 0)
+    %nk:u64 = call.direct(btree_ld, Tree, %cur, 1)
+    wave.while iter(%fi = %z0, %pos = %z0, %hit = %z0) -> (%fiE, %posE, %hitE) {
+      proof.terminates(max_steps = 3)
+      %c0:bool = cmp.lt(%fi, %nk)
+      %c1:bool = cmp.lt(%fi, 3)
+      %cg:bool = bit.and(%c0, %c1)
+      wave.cond(%cg)
+      %kf:u64 = iadd(2, %fi)
+      %ek:u64 = call.direct(btree_ld, Tree, %cur, %kf)
+      %is_eq:bool = cmp.eq(%ek, key)
+      %is_lt:bool = cmp.lt(%ek, key)
+      %nhit:u64 = select.scalar(%is_eq, 1, %hit)
+      %npos0:u64 = iadd(%pos, 1)
+      %npos:u64 = select.scalar(%is_lt, %npos0, %pos)
+      %nfi:u64 = iadd(%fi, 1)
+      wave.yield(%nfi, %npos, %nhit)
+    }
+    %was_hit:bool = cmp.eq(%hitE, 1)
+    wave.if (%was_hit) -> (%ncur:u64, %ndone:u64, %nfound:u64) {
+      %vf:u64 = iadd(5, %posE)
+      %v:u64 = call.direct(btree_ld, Tree, %cur, %vf)
+      store.scalar(OutVal, 0, %v)
+      %o1:u64 = const.u64(1)
+      wave.yield(%cur, %o1, %o1)
+    }
+    wave.else {
+      %is_lf:bool = cmp.eq(%leaf, 1)
+      wave.if (%is_lf) -> (%nc2:u64, %nd2:u64, %nf2:u64) {
+        %o2:u64 = const.u64(1)
+        wave.yield(%cur, %o2, %z0)
+      }
+      wave.else {
+        %cfld:u64 = iadd(8, %posE)
+        %nxt:u64 = call.direct(btree_ld, Tree, %cur, %cfld)
+        wave.yield(%nxt, %z0, %z0)
+      }
+      wave.yield(%nc2, %nd2, %nf2)
+    }
+    %zfi:u64 = bit.and(%fiE, 0)
+    %nstep0:u64 = iadd(%step, 1)
+    %nstep:u64 = bit.or(%nstep0, %zfi)
+    wave.yield(%ncur, %ndone, %nfound, %nstep)
+  }
+  %zc:u64 = bit.and(%curE, 0)
+  %zd:u64 = bit.and(%doneE, 0)
+  %zs:u64 = bit.and(%stepE, 0)
+  %za:u64 = bit.or(%zc, %zd)
+  %zb:u64 = bit.or(%za, %zs)
+  %out:u64 = bit.or(%foundE, %zb)
+  wave.return(%out)
+}
+
+@fn btree_range_count(Tree:region<u64,1024>, lo:u64, hi:u64) -> u64 {
+  proof.stack_bound(384)
+  %nc:u64 = load.scalar<u64>(Tree, 1)
+  %le32:bool = cmp.le(%nc, 32)
+  %lim:u64 = select.scalar(%le32, %nc, 32)
+  %z0:u64 = const.u64(0)
+  wave.while iter(%ni = %z0, %cnt = %z0) -> (%niE, %cntE) {
+    proof.terminates(max_steps = 32)
+    %go:bool = cmp.lt(%ni, %lim)
+    wave.cond(%go)
+    %nk:u64 = call.direct(btree_ld, Tree, %ni, 1)
+    wave.while iter(%ki = %z0, %sub = %z0) -> (%kiE, %subE) {
+      proof.terminates(max_steps = 3)
+      %c0:bool = cmp.lt(%ki, %nk)
+      %c1:bool = cmp.lt(%ki, 3)
+      %cg:bool = bit.and(%c0, %c1)
+      wave.cond(%cg)
+      %kf:u64 = iadd(2, %ki)
+      %k:u64 = call.direct(btree_ld, Tree, %ni, %kf)
+      %ge:bool = cmp.ge(%k, lo)
+      %le:bool = cmp.le(%k, hi)
+      %in_r:bool = bit.and(%ge, %le)
+      %inc:u64 = select.scalar(%in_r, 1, 0)
+      %nsub:u64 = iadd(%sub, %inc)
+      %nki:u64 = iadd(%ki, 1)
+      wave.yield(%nki, %nsub)
+    }
+    %zki:u64 = bit.and(%kiE, 0)
+    %ncnt0:u64 = iadd(%cnt, %subE)
+    %ncnt:u64 = bit.or(%ncnt0, %zki)
+    %nni:u64 = iadd(%ni, 1)
+    wave.yield(%nni, %ncnt)
+  }
+  %zn:u64 = bit.and(%niE, 0)
+  %out:u64 = bit.or(%cntE, %zn)
+  wave.return(%out)
+}
+
+@fn btree_min_key(Tree:region<u64,1024>) -> u64 {
+  proof.stack_bound(256)
+  %root:u64 = load.scalar<u64>(Tree, 0)
+  %z0:u64 = const.u64(0)
+  wave.while iter(%cur = %root, %step = %z0) -> (%curE, %stepE) {
+    proof.terminates(max_steps = 8)
+    %lf:u64 = call.direct(btree_ld, Tree, %cur, 0)
+    %not_lf:bool = cmp.eq(%lf, 0)
+    %g1:bool = cmp.lt(%step, 8)
+    %go:bool = bit.and(%not_lf, %g1)
+    wave.cond(%go)
+    %nxt:u64 = call.direct(btree_ld, Tree, %cur, 8)
+    %nstep:u64 = iadd(%step, 1)
+    wave.yield(%nxt, %nstep)
+  }
+  %mk:u64 = call.direct(btree_ld, Tree, %curE, 2)
+  %zs:u64 = bit.and(%stepE, 0)
+  %out:u64 = bit.or(%mk, %zs)
+  wave.return(%out)
+}
+
+@fn btree_max_key(Tree:region<u64,1024>) -> u64 {
+  proof.stack_bound(256)
+  %root:u64 = load.scalar<u64>(Tree, 0)
+  %z0:u64 = const.u64(0)
+  wave.while iter(%cur = %root, %step = %z0) -> (%curE, %stepE) {
+    proof.terminates(max_steps = 8)
+    %lf:u64 = call.direct(btree_ld, Tree, %cur, 0)
+    %not_lf:bool = cmp.eq(%lf, 0)
+    %g1:bool = cmp.lt(%step, 8)
+    %go:bool = bit.and(%not_lf, %g1)
+    wave.cond(%go)
+    %nk:u64 = call.direct(btree_ld, Tree, %cur, 1)
+    %cfld:u64 = iadd(8, %nk)
+    %nxt:u64 = call.direct(btree_ld, Tree, %cur, %cfld)
+    %nstep:u64 = iadd(%step, 1)
+    wave.yield(%nxt, %nstep)
+  }
+  %nkE:u64 = call.direct(btree_ld, Tree, %curE, 1)
+  %has:bool = cmp.gt(%nkE, 0)
+  %m1:u64 = isub(%nkE, 1)
+  %idx:u64 = select.scalar(%has, %m1, 0)
+  %kf:u64 = iadd(2, %idx)
+  %mk:u64 = call.direct(btree_ld, Tree, %curE, %kf)
+  %zs:u64 = bit.and(%stepE, 0)
+  %out:u64 = bit.or(%mk, %zs)
+  wave.return(%out)
+}
+
+@fn btree_verify_order(Tree:region<u64,1024>) -> u64 {
+  proof.stack_bound(384)
+  %nc:u64 = load.scalar<u64>(Tree, 1)
+  %le32:bool = cmp.le(%nc, 32)
+  %lim:u64 = select.scalar(%le32, %nc, 32)
+  %z0:u64 = const.u64(0)
+  %o1:u64 = const.u64(1)
+  wave.while iter(%ni = %z0, %ok = %o1) -> (%niE, %okE) {
+    proof.terminates(max_steps = 32)
+    %g0:bool = cmp.lt(%ni, %lim)
+    %g1:bool = cmp.eq(%ok, 1)
+    %go:bool = bit.and(%g0, %g1)
+    wave.cond(%go)
+    %nk:u64 = call.direct(btree_ld, Tree, %ni, 1)
+    %nk_ok:bool = cmp.le(%nk, 3)
+    %k0:u64 = call.direct(btree_ld, Tree, %ni, 2)
+    %k1:u64 = call.direct(btree_ld, Tree, %ni, 3)
+    %k2:u64 = call.direct(btree_ld, Tree, %ni, 4)
+    %lt2:bool = cmp.lt(%nk, 2)
+    %lt3:bool = cmp.lt(%nk, 3)
+    %ord01:bool = cmp.lt(%k0, %k1)
+    %ord12:bool = cmp.lt(%k1, %k2)
+    %ok01:bool = bit.or(%lt2, %ord01)
+    %ok12:bool = bit.or(%lt3, %ord12)
+    %oa:bool = bit.and(%nk_ok, %ok01)
+    %ob:bool = bit.and(%oa, %ok12)
+    %nok:u64 = select.scalar(%ob, 1, 0)
+    %nni:u64 = iadd(%ni, 1)
+    wave.yield(%nni, %nok)
+  }
+  %zn:u64 = bit.and(%niE, 0)
+  %out:u64 = bit.or(%okE, %zn)
+  wave.return(%out)
+}
