@@ -148,6 +148,7 @@ struct ExeConfig {
     uint64_t ext_ops = 0;                    // Phase 4.4: bit k set: the unit uses CapOpId k (9..53); 0: the Phase S1 image
     uint64_t ext_ops_hi = 0;                 // Phase 4.10C: bit k - 64 set: the unit uses CapOpId k (64..71)
     uint64_t ext_ops_v016 = 0;               // v0.1.6: bit k - 77 set: the unit uses CapOpId k (77..82: mmap + atomic)
+    uint64_t hal_ops_v024 = 0;               // v0.2.4: bit 0 = kOpHalBlkRw, bit 1 = kOpHalFbBlit (zero impact on earlier kernels)
     uint64_t max_io_ops = kMaxIoOps;         // ExeConst quotas (jot build --max-io-ops / --max-io-mb; UINT64_MAX: unlimited)
     uint64_t max_io_bytes = kMaxIoBytes;
     uint64_t max_alloc_bytes = kMaxAllocBytes;

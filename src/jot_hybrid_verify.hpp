@@ -12140,6 +12140,7 @@ private:
     uint64_t last_err_ = 0;  // Phase 4.7C: cap.last_error()
     // Phase 4.9B: the model machine behind the freestanding HAL (virtual COM1 = `out`)
     uint64_t hal_seed_ = 0, hal_ticks_ = 0, hal_denied_ = 0, hal_ipc_msg_ = 0;
+    std::map<uint64_t, std::array<uint8_t, 512>> hal_blk_sectors_;
     std::map<uint64_t, uint32_t> hal_ports_, hal_mmio_;  // the last value written to a byte port / an MMIO dword
     std::map<std::string, std::vector<uint8_t>> written_;
     // ---- Phase 4.4 model state: 64-slot fd / arena / socket tables, removed paths ----
@@ -13093,6 +13094,44 @@ private:
                     exit_code = (payload * 100ull + 7ull) & 0xFFFFFFFFull;
                 }
                 return (uint64_t(2) << 32) | exit_code;
+            }
+            case kOpHalBlkRw: {
+                // v0.2.4: deterministic reference model for VirtIO-blk legacy PCI 512-byte sector DMA
+                const auto have = room(true);
+                if (!have || *have < 512 || w[1] < 512 || w[3] > 1) return bad_buffer();
+                uint8_t* ptr = b[0].bytes->data() + b[0].off;
+                if (w[3] == 1) {
+                    auto& sec = hal_blk_sectors_[w[2]];
+                    std::memcpy(sec.data(), ptr, 512);
+                } else {
+                    const auto it = hal_blk_sectors_.find(w[2]);
+                    if (it != hal_blk_sectors_.end()) {
+                        std::memcpy(ptr, it->second.data(), 512);
+                    } else {
+                        for (uint64_t i = 0; i < 512; ++i) {
+                            ptr[i] = uint8_t(reset_value(0xB10C0000ull + w[2] * 512ull + i));
+                        }
+                    }
+                }
+                io_bytes += 512;
+                return 0;
+            }
+            case kOpHalFbBlit: {
+                // v0.2.4: deterministic reference model for Bochs VBE 32bpp linear framebuffer blit + readback checksum
+                if (w[2] == 0 || w[2] > 1024 || (w[2] & 7u) != 0 || w[3] == 0 || w[3] > 768) return refused(kHalDenied);
+                const uint64_t count = w[2] * w[3];
+                const uint64_t need = count * 4ull;
+                const auto have = room(false);
+                if (!have || *have < need || w[1] < need) return bad_buffer();
+                const uint8_t* src = b[0].bytes->data() + b[0].off;
+                uint64_t acc = 0;
+                for (uint64_t i = 0; i < count; ++i) {
+                    uint32_t px = 0;
+                    std::memcpy(&px, src + i * 4, 4);
+                    acc = (acc << 5) + acc + uint64_t(px) + 1ull;
+                }
+                io_bytes += need;
+                return acc;
             }
             default: return fail("cap.permission_denied");
         }

@@ -615,7 +615,16 @@ inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in, bo
             for (const Stmt& stmt : body) {
                 for (const tcb_detail::CapOpUse& u : tcb_detail::find_cap_ops(stmt.head)) {
                     const CapOpInfo* o = cap_op_info(u.name);
-                    if (o == nullptr || !cap_op_needs_ext_ctx(o->id) || (o->bits & c.granted_caps) == 0) continue;
+                    if (o == nullptr || (o->bits & c.granted_caps) == 0) continue;
+                    if (o->id == kOpHalBlkRw) {
+                        cfg.hal_ops_v024 |= 1u;
+                        continue;
+                    }
+                    if (o->id == kOpHalFbBlit) {
+                        cfg.hal_ops_v024 |= 2u;
+                        continue;
+                    }
+                    if (!cap_op_needs_ext_ctx(o->id)) continue;
                     if (o->id >= kOpMmapOpenRo && o->id <= kOpAtomicCas) {
                         cfg.ext_ops_v016 |= uint64_t(1) << (o->id - kOpMmapOpenRo);
                         continue;

@@ -6,6 +6,22 @@
 
 ---
 
+## [v0.2.4] - 2026-12-28 — 実機 QEMU ベアメタル `jot OS v5`：実 VirtIO-blk レガシー PCI Split-Virtqueue DMA ＆ Bochs VBE リニアフレームバッファ
+
+`v0.2.4` では、ゼロリンカ・ベアメタルマイクロカーネル（`--format elf-kernel`）を PCI デバイス検出段階から **実機 `qemu-system-x86_64` 上での実ハードウェア DMA ストレージ読み書きおよび実リニアフレームバッファ描画** へ引き上げました。既存の `jot_os_kernel`〜`v4` への回帰をゼロに保ちつつ、すべての Ring-0 特権命令をカーネルエミッタのケイパビリティディスパッチャ内に厳格に閉じ込めています。
+
+### 主な変更点
+
+- **実 VirtIO-blk レガシー PCI Split-Virtqueue 512B セクタ DMA（`cap.hal_blk_rw`）**（`src/jot_ir.hpp`, `src/jot_aot_exe_runtime.hpp`, `src/jot_aot_emit.hpp`, `src/jot_hybrid_verify.hpp`, `src/jot_kernel_emit.hpp`）:
+  フリースタンディング HAL ケイパビリティ `cap.hal_blk_rw(Buf, len, sector, is_write)`（CapOpId `90`、`@cap.grant(mmio)` 必須）を追加しました。`hal_blk_rw` を使うユニットに限って（`ExeConfig::hal_ops_v024`）ハードウェアガード付き 1:1 `.bss` DMA ページ（`dma_vring` 32 KiB・`dma_data` 4 KiB バウンスページ）を配置し、レガシー VirtIO-blk PCI（`0x1AF4:0x1001`）の PCI I/O + Bus Master DMA（`0x0005`）を有効化、BAR0 I/O ポート経由で Split-Virtqueue を初期化し、3 記述子チェーン（`virtio_blk_outhdr → 512B データ → ステータス`）による実セクタ DMA 読み書きと `VIRTIO_BLK_S_OK == 0` 検証を行います。
+- **実 Bochs VBE 32bpp リニアフレームバッファ描画＆実 VRAM リードバック検証（`cap.hal_fb_blit`）**（`src/jot_kernel_emit.hpp`, `src/jot_hybrid_verify.hpp`）:
+  フリースタンディング HAL ケイパビリティ `cap.hal_fb_blit(Pixels, bytes, width, height)`（CapOpId `91`、`@cap.grant(mmio)` 必須）を追加しました。Bochs VGA（`0x1234:0x1111`）の PCI Memory Space を有効化して BAR0 LFB を `pd_high` に W^X `NX | Uncached | RW` 2 MiB ページ×2 枚として動的マップ＋`cr3` TLB フラッシュし、Bochs VBE DISPI（`0x01CE`/`0x01CF`）を `width × height × 32bpp LFB` へ設定したうえで検証済みピクセル列を実 VRAM へ書き込み、`mfence` 後に実 VRAM から全ピクセルを読み戻して `CapHost`（`JOT-HYBRID/8`）とビット一致する順序依存チェックサムを返します。
+- **検証済みベアメタル `jot OS v5` ＆ 実機 QEMU ホストディスク永続化実証**（`examples/jot_os_kernel_v5.jots`）:
+  `JOT-CERT/6`（`zero_alloc=PASS`, `4,317` 命令）＋ `JOT-HYBRID/8` 全 3 層 `VERIFIED` のゼロリンカ `ElfKernel`（`35,048 B`）を生成しました。実機 `qemu-system-x86_64 10.1.2`（`-vga std -drive ... -device virtio-blk-pci,disable-modern=on`）上で起動し、マルチプロセス Ring-3 IPC（`[P1][P2]`）、ホスト側初期シード済みセクタ `0` の実 DMA 読込、純粋 `.jots` RFC 6234 SHA-256 ダイジェスト計算、認証ブロック `"JOTBLK5!" || SHA-256(sector0) || (sector0[40..511] ^ 0x5A)` の実ディスクセクタ `1` への DMA 書込＆読戻一致（`crypto_ct_eq`）、`64×64` ARGB32 パターンの実 Bochs VBE LFB 描画＆VRAM リードバック一致（`fb_ok=1`）を完走し、QEMU 終了後にホスト側 `disk.img` セクタ `1` の SHA-256・全バイト永続化を検証しました。
+- **検証**: 敵対的テスト **Suite 82**（全 82 スイート）を追加し、3 層検証・`@cap.grant(mmio)` 未付与時のフェイルクローズ拒否、`jot_os_kernel_v4`（`37,416 B`）・`v3`（`25,744 B`）の無回帰、および Linux 実機 QEMU 10.1.2 ブート＋ホストディスク永続化検証を Windows MSVC `/W4 /WX`・Linux GCC 14.3.0 `-Wall -Wextra -Werror` 双方（警告 0）で PASS 確認しました。
+
+---
+
 ## [v0.2.3] - 2026-12-28 — Stage 1 自己ホスト同期（16 スロット `local.buf`・ゼロ C++ CDCL SMT 検証・Stage 1 生成ゼロ libc TLS 1.3 PKI 単独バイナリ）
 
 `v0.2.3` では、純粋 `.jots` 自己ホストコンパイラ（`stage1/jotc.jots`）およびゼロ C++ CDCL SAT-SMT 検証器（`tools/jotverify.jots`）を `v0.2.2` の X.509 v3 PKI・認証付き TLS 1.3 スタックと完全同期しました。Linux Peak RSS 増分 **0 KiB** のままクロス OS ビット一致 3 段不動点を達成し、Stage 1 単体（C++・LLVM・リンカ・OpenSSL すべて不使用）で自己認証およびゼロ libc 単独実行ファイル（Windows `pe-exe` `74,752 B` / Linux 静的 PIE `elf-exe` `76,456 B`）を出力して実機 OpenSSL 3 とのライブ 3 層 PKI TLS 1.3 通信・MITM 遮断を実証しています。

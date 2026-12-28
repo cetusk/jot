@@ -6,6 +6,22 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.2.4] - 2026-12-28 — Bare-Metal `jot OS v5` on Live QEMU: Real VirtIO-blk Legacy PCI Split-Virtqueue DMA & Bochs VBE Linear Framebuffer
+
+`v0.2.4` advances `jot`'s zero-linker bare-metal microkernel (`--format elf-kernel`) from PCI device discovery to **live hardware DMA storage and linear framebuffer graphics** on real `qemu-system-x86_64` hardware—while preserving byte-exact zero regression on earlier kernels (`jot_os_kernel` through `v4`) and keeping every Ring-0 privileged instruction strictly confined to the kernel emitter's capability dispatcher.
+
+### Highlights
+
+- **Real VirtIO-blk Legacy PCI Split-Virtqueue 512B Sector DMA (`cap.hal_blk_rw`)** (`src/jot_ir.hpp`, `src/jot_aot_exe_runtime.hpp`, `src/jot_aot_emit.hpp`, `src/jot_hybrid_verify.hpp`, `src/jot_kernel_emit.hpp`):
+  Added freestanding HAL capability `cap.hal_blk_rw(Buf, len, sector, is_write)` (CapOpId `90`, requires `@cap.grant(mmio)`). Only when a unit uses `hal_blk_rw` (`ExeConfig::hal_ops_v024`), `jot_kernel_emit.hpp` allocates guarded identity-mapped `.bss` DMA pages (`dma_vring` 32 KiB for `qsz <= 1024`, `dma_data` 4 KiB bounce page), probes legacy VirtIO-blk PCI (`0x1AF4:0x1001`), enables PCI I/O Space & Bus Master DMA (`0x0005`), initializes the split-virtqueue via BAR0 I/O ports (`reset → ACK|DRIVER → features → PFN → DRIVER_OK`), builds 3-descriptor chains (`virtio_blk_outhdr → 512B bounce → status`), notifies queue 0, polls `used.idx` with `mfence`/`pause`, and checks `VIRTIO_BLK_S_OK == 0`.
+- **Real Bochs VBE 32bpp Linear Framebuffer Blit & Hardware VRAM Readback (`cap.hal_fb_blit`)** (`src/jot_kernel_emit.hpp`, `src/jot_hybrid_verify.hpp`):
+  Added freestanding HAL capability `cap.hal_fb_blit(Pixels, bytes, width, height)` (CapOpId `91`, requires `@cap.grant(mmio)`). Probes Bochs VGA (`0x1234:0x1111`), enables PCI Memory Space, dynamically maps BAR0 LFB (`0xC0000000..0xFE000000`) into `pd_high` using two W^X `NX | Uncached | RW` 2 MiB huge pages + `cr3` TLB reload, programs Bochs VBE DISPI (`0x01CE`/`0x01CF`) for `width × height × 32bpp LFB`, blits the verified pixel buffer to VRAM, issues `mfence`, and reads back every pixel from hardware VRAM to return an order-sensitive deterministic checksum matching `CapHost` (`JOT-HYBRID/8`).
+- **Verified Bare-Metal `jot OS v5` Microkernel & Live QEMU Host-Disk Persistence Proof** (`examples/jot_os_kernel_v5.jots`):
+  Full 3-tier `VERIFIED` (`JOT-CERT/6` `zero_alloc=PASS`, `4,317` insts + `JOT-HYBRID/8`, zero-linker `ElfKernel = 35,048 B`). Booted live on `qemu-system-x86_64 10.1.2` (`-vga std -drive ... -device virtio-blk-pci,disable-modern=on`), `jot OS v5` executes multi-process Ring-3 IPC (`[P1][P2]`), DMA-reads a host-seeded sector `0`, computes its pure-`.jots` RFC 6234 SHA-256 digest, DMA-writes a certified `"JOTBLK5!" || SHA-256(sector0) || (sector0[40..511] ^ 0x5A)` block to real disk sector `1`, verifies byte-exact DMA readback (`crypto_ct_eq`), renders a `64×64` ARGB32 pattern to the Bochs VBE linear framebuffer with hardware VRAM readback checksum verification (`fb_ok=1`), and persists sector `1` onto the host filesystem—verified cryptographically on the host after QEMU exits.
+- **Verification**: Added adversarial **Suite 82** (`kTotalSuites = 82`), verifying full 3-tier verification, fail-closed `@cap.grant(mmio)` enforcement, zero regression on `jot_os_kernel_v4` (`37,416 B`) and `v3` (`25,744 B`), and live QEMU 10.1.2 boot + host disk persistence across Windows MSVC `/W4 /WX` and Linux GCC 14.3.0 `-Wall -Wextra -Werror` (0 warnings).
+
+---
+
 ## [v0.2.3] - 2026-12-28 — Stage 1 Self-Hosted Sync (16-Slot `local.buf`, Zero-C++ CDCL SMT Verification & Stage-1 Standalone Zero-Libc TLS 1.3 PKI Binaries)
 
 `v0.2.3` synchronizes the pure-`.jots` self-hosted compiler (`stage1/jotc.jots`) and zero-C++ CDCL SAT-SMT verifier (`tools/jotverify.jots`) with the `v0.2.2` X.509 v3 PKI & authenticated TLS 1.3 stack—achieving a new cross-OS bit-identical 3-stage fixed point with **0 KiB Linux Peak RSS regression** while enabling Stage 1 itself (zero C++, zero LLVM, zero linker, zero OpenSSL) to self-certify and emit standalone zero-libc Windows `pe-exe` (`74,752 B`) and Linux static-PIE `elf-exe` (`76,456 B`) authenticated TLS 1.3 PKI HTTPS clients that interoperate live with OpenSSL 3.

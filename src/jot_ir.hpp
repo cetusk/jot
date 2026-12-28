@@ -1626,6 +1626,9 @@ enum CapOpId : uint32_t {
     kOpGpuDownload = 87,
     kOpGpuFree = 88,
     kOpGpuDispatchPtx = 89,
+    // ---- v0.2.4: bare-metal VirtIO-blk legacy PCI split-virtqueue DMA & Bochs VBE linear framebuffer ----
+    kOpHalBlkRw = 90,
+    kOpHalFbBlit = 91,
 };
 // The Phase 2.4 / S2 range (the standalone S1 permission mask and the Stage 1 runtime are defined over it) ...
 inline constexpr uint32_t kCapOpMin = kOpStdioWrite;
@@ -1639,11 +1642,11 @@ inline constexpr uint32_t kCapOpHalMin = kOpHalSerialWrite;
 inline constexpr uint32_t kCapOpHalLast = kOpHalHalt;
 inline constexpr uint32_t kCapOpHiMin = kOpProcSpawn;
 inline constexpr uint32_t kCapOpAotHiLast = kOpExecFree;  // last hi op supported by standalone zero-linker pe-exe/elf-exe
-inline constexpr uint32_t kCapOpLast = kOpGpuDispatchPtx;
+inline constexpr uint32_t kCapOpLast = kOpHalFbBlit;
 static_assert(kCapOpHostedLast == 54 && kCapOpHalMin == kCapOpHostedLast + 1 && kCapOpHalLast == 63 && kCapOpHiMin == 64 &&
-              kCapOpAotHiLast == 71 && kCapOpLast == 89);
+              kCapOpAotHiLast == 71 && kCapOpLast == 91);
 inline constexpr bool cap_op_is_hal(uint32_t op) noexcept {
-    return (op >= kCapOpHalMin && op <= kCapOpHalLast) || op == kOpHalRing3Exec;
+    return (op >= kCapOpHalMin && op <= kCapOpHalLast) || op == kOpHalRing3Exec || op == kOpHalBlkRw || op == kOpHalFbBlit;
 }
 inline constexpr bool cap_op_is_hosted(uint32_t op) noexcept {
     return (op >= kCapOpMin && op <= kCapOpHostedLast) || (op >= kCapOpHiMin && op <= kCapOpLast && !cap_op_is_hal(op));
@@ -1784,6 +1787,9 @@ inline constexpr CapOpInfo kCapOps[] = {
     {kOpGpuDownload, "gpu_download", kCapGpu, "uuWu"},
     {kOpGpuFree, "gpu_free", kCapGpu, "u"},
     {kOpGpuDispatchPtx, "gpu_dispatch_ptx", kCapGpu, "RuRuuu"},
+    // v0.2.4: bare-metal VirtIO-blk legacy PCI split-virtqueue DMA & Bochs VBE linear framebuffer
+    {kOpHalBlkRw, "hal_blk_rw", kCapMmio, "Wuuu"},
+    {kOpHalFbBlit, "hal_fb_blit", kCapMmio, "Ruuu"},
 };
 static_assert([] {
     uint32_t id = kCapOpMin;

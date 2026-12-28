@@ -118,6 +118,7 @@ struct HalState {
     uint64_t stack_min, stack_hi;                   // the verified code's stack (units with local.buf only, else empty)
     uint64_t stats[kHalStatsSlots];                 // cap.hal_irq_stats, in slot order
     uint64_t k_rsp, user_rsp, ring3_syscalls, ipc_msg;  // v0.1.3/v0.1.9: Ring-0/Ring-3 syscall & IPC mailbox state
+    uint64_t vblk_iobase, vblk_qsz, vblk_avail_idx, vblk_used_idx, fb_phys;  // v0.2.4: VirtIO-blk DMA & Bochs VBE LFB state
 };
 enum Stat : size_t { kTicks, kSpurious, kFaults, kCr3, kWxOk, kAvxOk, kDenied, kMagic };
 inline constexpr int32_t kStateAt = int32_t(sizeof(abi::KernelCtxExt));
@@ -140,7 +141,7 @@ struct Layout {
     uint32_t pml4 = 0, pdpt = 0, pd_low = 0, pd_high = 0, pt_ioapic = 0, pt_lapic = 0, pt = 0, npt = 0;
     uint32_t gdt = 0, tss = 0, idt = 0, ctx = 0, state = 0;
     uint32_t stack = 0, stack_top = 0, fault_top = 0, user_code = 0, user_stack = 0, user_stack_top = 0;
-    uint32_t user_stack1 = 0, user_stack1_top = 0, end = 0;
+    uint32_t user_stack1 = 0, user_stack1_top = 0, dma_vring = 0, dma_data = 0, end = 0;
     std::vector<Region> regions;
     std::vector<uint32_t> guards;  // pages that stay not present
     bool ok = false;
@@ -193,6 +194,12 @@ inline Layout lay_out(uint32_t ro_end, size_t text_size, const exe::ExeConfig& c
         L.user_stack1 = pages(1);
         L.user_stack1_top = uint32_t(at);
         guard();
+        if ((cfg.hal_ops_v024 & 1u) != 0) {
+            L.dma_vring = pages(8);  // 32 KiB identity-mapped legacy VirtIO split-virtqueue (supports qsz up to 1024)
+            guard();
+            L.dma_data = pages(1);   // 4 KiB identity-mapped DMA bounce page (hdr + 512B sector + status)
+            guard();
+        }
         for (const exe::RegionProvision& r : cfg.regions) {
             const uint64_t n = (r.bytes + kPage - 1) / kPage;
             if (at + n * kPage > kMaxImageEnd) return L;
@@ -902,7 +909,7 @@ private:
             a.jcc(CC::B, loop);
         }
         // 2. a HAL operation whose capability the unit was granted
-        const Asm::Label ring3_exec = a.label();
+        const Asm::Label ring3_exec = a.label(), hal_blk_rw = a.label(), hal_fb_blit = a.label();
         if (granted(kOpHalRing3Exec)) {
             a.alu(Alu::Cmp, exe::rbp, int32_t(kOpHalRing3Exec));
             const Asm::Label not_r3 = a.label();
@@ -915,6 +922,38 @@ private:
             a.load(exe::r12, M{exe::rdi, abi::cap_arg_offset(0)});
             a.jmp(ring3_exec);
             a.bind(not_r3);
+        }
+        if ((cfg_.hal_ops_v024 & 1u) != 0 && granted(kOpHalBlkRw)) {
+            a.alu(Alu::Cmp, exe::rbp, int32_t(kOpHalBlkRw));
+            const Asm::Label not_blk = a.label();
+            a.jcc(CC::NE, not_blk);
+            a.imm(exe::rax, B_.exe_const);
+            a.load(exe::rax, M{exe::rax, int32_t(offsetof(exe::ExeConst, allowed_ops))});
+            a.imm(exe::rcx, kOpHalPortIn);          // kOpHalBlkRw shares kCapMmio with kOpHalPortIn
+            raw({0x48, 0x0F, 0xA3, 0xC8});          // bt rax, rcx
+            a.jcc(CC::AE, denied);
+            a.load(exe::r12, M{exe::rdi, abi::cap_arg_offset(0)});
+            a.load(exe::r13, M{exe::rdi, abi::cap_arg_offset(1)});
+            a.load(exe::r14, M{exe::rdi, abi::cap_arg_offset(2)});
+            a.load(exe::r15, M{exe::rdi, abi::cap_arg_offset(3)});
+            a.jmp(hal_blk_rw);
+            a.bind(not_blk);
+        }
+        if ((cfg_.hal_ops_v024 & 2u) != 0 && granted(kOpHalFbBlit)) {
+            a.alu(Alu::Cmp, exe::rbp, int32_t(kOpHalFbBlit));
+            const Asm::Label not_fb = a.label();
+            a.jcc(CC::NE, not_fb);
+            a.imm(exe::rax, B_.exe_const);
+            a.load(exe::rax, M{exe::rax, int32_t(offsetof(exe::ExeConst, allowed_ops))});
+            a.imm(exe::rcx, kOpHalPortIn);          // kOpHalFbBlit shares kCapMmio with kOpHalPortIn
+            raw({0x48, 0x0F, 0xA3, 0xC8});          // bt rax, rcx
+            a.jcc(CC::AE, denied);
+            a.load(exe::r12, M{exe::rdi, abi::cap_arg_offset(0)});
+            a.load(exe::r13, M{exe::rdi, abi::cap_arg_offset(1)});
+            a.load(exe::r14, M{exe::rdi, abi::cap_arg_offset(2)});
+            a.load(exe::r15, M{exe::rdi, abi::cap_arg_offset(3)});
+            a.jmp(hal_fb_blit);
+            a.bind(not_fb);
         }
         a.lea(exe::rax, M{exe::rbp, -int32_t(kCapOpHalMin)});
         a.alu(Alu::Cmp, exe::rax, int32_t(kCapOpHalLast - kCapOpHalMin));
@@ -1173,6 +1212,380 @@ private:
             check_mmio(denied_write);
             a.store32(M{exe::r12, 0}, exe::r13);
             a.imm(exe::rax, 0);
+            a.jmp(leave);
+        }
+        // v0.2.4: VirtIO-blk legacy PCI split-virtqueue 512B sector DMA (r12=Buf, r13=len, r14=sector, r15=is_write)
+        if ((cfg_.hal_ops_v024 & 1u) != 0 && granted(kOpHalBlkRw)) {
+            const Asm::Label ready = a.label(), found_pci = a.label(), skip_wr_copy = a.label(), poll_ok = a.label(), blk_done = a.label();
+            a.align(16);
+            a.bind(hal_blk_rw);
+            a.alu(Alu::Cmp, exe::r13, 512);
+            a.jcc(CC::B, denied);
+            a.alu(Alu::Cmp, exe::r15, 1);
+            a.jcc(CC::A, denied);
+            a.imm(exe::rdx, 1);
+            a.call(room);
+            a.alu(Alu::Cmp, exe::rax, -1);
+            a.jcc(CC::E, denied);
+            a.alu(Alu::Cmp, exe::rax, 512);
+            a.jcc(CC::B, denied);
+
+            // Lazy-init VirtIO-blk legacy PCI device (vendor=0x1AF4, device=0x1001)
+            a.load(exe::rax, M{exe::rbx, int32_t(offsetof(HalState, vblk_iobase))});
+            a.test(exe::rax, exe::rax);
+            a.jcc(CC::NE, ready);
+            a.imm(exe::rsi, 0);
+            {
+                const Asm::Label scan = a.here();
+                a.mov(exe::rax, exe::rsi);
+                a.shl(exe::rax, 11);
+                a.imm(exe::rcx, 0x80000000u);
+                a.alu(Alu::Or, exe::rax, exe::rcx);
+                a.imm(exe::rdx, 0xCF8);
+                raw({0xEF});                        // out dx, eax
+                a.imm(exe::rdx, 0xCFC);
+                raw({0xED});                        // in eax, dx
+                a.alu(Alu::Cmp, exe::rax, int32_t(0x10011AF4u));
+                a.jcc(CC::E, found_pci);
+                a.inc(exe::rsi);
+                a.alu(Alu::Cmp, exe::rsi, 32);
+                a.jcc(CC::B, scan);
+                a.jmp(denied);
+            }
+            a.bind(found_pci);
+            a.mov(exe::r8, exe::rsi);
+            a.shl(exe::r8, 11);
+            a.imm(exe::rax, 0x80000000u);
+            a.alu(Alu::Or, exe::r8, exe::rax);
+            // Enable PCI I/O Space (bit 0) + Bus Master DMA (bit 2) at reg 0x04
+            a.mov(exe::rax, exe::r8);
+            a.alu(Alu::Or, exe::rax, 0x04);
+            a.imm(exe::rdx, 0xCF8);
+            raw({0xEF});
+            a.imm(exe::rdx, 0xCFC);
+            raw({0xED});
+            a.alu(Alu::Or, exe::rax, 0x05);
+            a.mov(exe::r9, exe::rax);
+            a.mov(exe::rax, exe::r8);
+            a.alu(Alu::Or, exe::rax, 0x04);
+            a.imm(exe::rdx, 0xCF8);
+            raw({0xEF});
+            a.mov(exe::rax, exe::r9);
+            a.imm(exe::rdx, 0xCFC);
+            raw({0xEF});
+            // Read BAR0 (reg 0x10): must be I/O BAR (bit 0 == 1)
+            a.mov(exe::rax, exe::r8);
+            a.alu(Alu::Or, exe::rax, 0x10);
+            a.imm(exe::rdx, 0xCF8);
+            raw({0xEF});
+            a.imm(exe::rdx, 0xCFC);
+            raw({0xED});
+            a.test_imm(exe::rax, 1);
+            a.jcc(CC::E, denied);
+            a.alu(Alu::And, exe::rax, int32_t(~3));
+            a.test(exe::rax, exe::rax);
+            a.jcc(CC::E, denied);
+            a.mov(exe::r9, exe::rax);               // r9 = vblk_iobase
+            // Legacy VirtIO init: reset(0) -> ACK|DRIVER(3) -> guest_features(0) -> sel(0) -> qsz -> pfn -> DRIVER_OK(7)
+            a.lea(exe::rdx, M{exe::r9, 18});
+            a.imm(exe::rax, 0);
+            raw({0xEE});                            // out dx, al (reset)
+            a.imm(exe::rax, 3);
+            raw({0xEE});                            // out dx, al (ACKNOWLEDGE | DRIVER)
+            a.lea(exe::rdx, M{exe::r9, 4});
+            a.imm(exe::rax, 0);
+            raw({0xEF});                            // out dx, eax (guest features = 0)
+            a.lea(exe::rdx, M{exe::r9, 14});
+            a.imm(exe::rax, 0);
+            raw({0x66, 0xEF});                      // out dx, ax (queue select = 0)
+            a.lea(exe::rdx, M{exe::r9, 12});
+            a.imm(exe::rax, 0);
+            raw({0x66, 0xED});                      // in ax, dx (queue size)
+            a.alu(Alu::Cmp, exe::rax, 4);
+            a.jcc(CC::B, denied);
+            a.alu(Alu::Cmp, exe::rax, 1024);
+            a.jcc(CC::A, denied);
+            a.mov(exe::r10, exe::rax);              // r10 = qsz
+            a.lea(exe::rdx, M{exe::r9, 8});
+            a.imm(exe::rax, L_.dma_vring >> 12);
+            raw({0xEF});                            // out dx, eax (queue PFN)
+            a.lea(exe::rdx, M{exe::r9, 18});
+            a.imm(exe::rax, 7);
+            raw({0xEE});                            // out dx, al (ACKNOWLEDGE | DRIVER | DRIVER_OK)
+            a.store(M{exe::rbx, int32_t(offsetof(HalState, vblk_iobase))}, exe::r9);
+            a.store(M{exe::rbx, int32_t(offsetof(HalState, vblk_qsz))}, exe::r10);
+            a.store_imm(M{exe::rbx, int32_t(offsetof(HalState, vblk_avail_idx))}, 0);
+            a.store_imm(M{exe::rbx, int32_t(offsetof(HalState, vblk_used_idx))}, 0);
+
+            a.bind(ready);
+            a.load(exe::r9, M{exe::rbx, int32_t(offsetof(HalState, vblk_iobase))});
+            a.load(exe::r10, M{exe::rbx, int32_t(offsetof(HalState, vblk_qsz))});
+            a.imm(exe::r8, L_.dma_data);
+            // virtio_blk_outhdr at dma_data+0: type (0=IN, 1=OUT), ioprio=0, sector=r14; status at dma_data+576 = 0xFF
+            a.store32(M{exe::r8, 0}, exe::r15);
+            a.imm(exe::rax, 0);
+            a.store32(M{exe::r8, 4}, exe::rax);
+            a.store(M{exe::r8, 8}, exe::r14);
+            a.imm(exe::rax, 0xFF);
+            a.store8(M{exe::r8, 576}, exe::rax);
+            // If write (r15 != 0), copy 512B from caller buffer r12 -> dma_data+64
+            a.test(exe::r15, exe::r15);
+            a.jcc(CC::E, skip_wr_copy);
+            a.mov(exe::rsi, exe::r12);
+            a.lea(exe::rdi, M{exe::r8, 64});
+            a.imm(exe::rcx, 512);
+            a.rep_movsb();
+            a.bind(skip_wr_copy);
+            // Build 3-descriptor chain at dma_vring (r11)
+            a.imm(exe::r11, L_.dma_vring);
+            a.store(M{exe::r11, 0}, exe::r8);
+            a.imm(exe::rax, 16);
+            a.store32(M{exe::r11, 8}, exe::rax);
+            a.imm(exe::rax, 1);                     // VRING_DESC_F_NEXT
+            a.store16(M{exe::r11, 12}, exe::rax);
+            a.store16(M{exe::r11, 14}, exe::rax);   // next = 1
+            a.lea(exe::rax, M{exe::r8, 64});
+            a.store(M{exe::r11, 16}, exe::rax);
+            a.imm(exe::rax, 512);
+            a.store32(M{exe::r11, 24}, exe::rax);
+            a.imm(exe::rax, 3);                     // read: NEXT | WRITE (device writes bounce buf)
+            a.imm(exe::rcx, 1);                     // write: NEXT (device reads bounce buf)
+            a.test(exe::r15, exe::r15);
+            a.cmov(CC::NE, exe::rax, exe::rcx);
+            a.store16(M{exe::r11, 28}, exe::rax);
+            a.imm(exe::rax, 2);
+            a.store16(M{exe::r11, 30}, exe::rax);   // next = 2
+            a.lea(exe::rax, M{exe::r8, 576});
+            a.store(M{exe::r11, 32}, exe::rax);
+            a.imm(exe::rax, 1);
+            a.store32(M{exe::r11, 40}, exe::rax);
+            a.imm(exe::rax, 2);                     // VRING_DESC_F_WRITE (device writes status byte)
+            a.store16(M{exe::r11, 44}, exe::rax);
+            a.imm(exe::rax, 0);
+            a.store16(M{exe::r11, 46}, exe::rax);
+            // avail_base = r11 + 16*qsz; used_base = r11 + align_up(18*qsz + 6, 4096)
+            a.mov(exe::rdi, exe::r10);
+            a.shl(exe::rdi, 4);
+            a.alu(Alu::Add, exe::rdi, exe::r11);    // rdi = avail_base
+            a.mov(exe::rsi, exe::r10);
+            a.shl(exe::rsi, 4);
+            a.lea(exe::rsi, M{exe::rsi, 4101, exe::r10, 2});
+            a.alu(Alu::And, exe::rsi, -4096);
+            a.alu(Alu::Add, exe::rsi, exe::r11);    // rsi = used_base
+            // Submit head descriptor 0 into avail ring
+            a.load(exe::rax, M{exe::rbx, int32_t(offsetof(HalState, vblk_avail_idx))});
+            a.mov(exe::rcx, exe::r10);
+            a.dec(exe::rcx);
+            a.alu(Alu::And, exe::rcx, exe::rax);
+            a.imm(exe::rdx, 0);
+            a.store16(M{exe::rdi, 4, exe::rcx, 2}, exe::rdx);
+            a.mfence();
+            a.inc(exe::rax);
+            a.store(M{exe::rbx, int32_t(offsetof(HalState, vblk_avail_idx))}, exe::rax);
+            a.store16(M{exe::rdi, 2}, exe::rax);
+            a.mfence();
+            a.mov(exe::rbp, exe::rax);
+            a.alu(Alu::And, exe::rbp, 0xFFFF);
+            // Notify queue 0
+            a.lea(exe::rdx, M{exe::r9, 16});
+            a.imm(exe::rax, 0);
+            raw({0x66, 0xEF});                      // out dx, ax (QUEUE_NOTIFY = 0)
+            // Bounded poll on used.idx == target
+            a.imm(exe::rcx, 10'000'000);
+            {
+                const Asm::Label poll = a.here();
+                a.load16(exe::rax, M{exe::rsi, 2});
+                a.alu(Alu::Cmp, exe::rax, exe::rbp);
+                a.jcc(CC::E, poll_ok);
+                a.pause();
+                a.dec(exe::rcx);
+                a.jcc(CC::NE, poll);
+                a.jmp(denied);
+            }
+            a.bind(poll_ok);
+            a.mfence();
+            a.store(M{exe::rbx, int32_t(offsetof(HalState, vblk_used_idx))}, exe::rbp);
+            a.load8(exe::rax, M{exe::r8, 576});
+            a.test(exe::rax, exe::rax);
+            a.jcc(CC::NE, denied);                  // status must be VIRTIO_BLK_S_OK (0)
+            a.test(exe::r15, exe::r15);
+            a.jcc(CC::NE, blk_done);
+            // Read: copy 512B from bounce buffer dma_data+64 -> caller buffer r12
+            a.lea(exe::rsi, M{exe::r8, 64});
+            a.mov(exe::rdi, exe::r12);
+            a.imm(exe::rcx, 512);
+            a.rep_movsb();
+            a.bind(blk_done);
+            a.imm(exe::rax, 0);
+            a.jmp(leave);
+        }
+        // v0.2.4: Bochs VBE linear framebuffer 32bpp blit + hardware VRAM readback checksum (r12=Pixels, r13=bytes, r14=w, r15=h)
+        if ((cfg_.hal_ops_v024 & 2u) != 0 && granted(kOpHalFbBlit)) {
+            const Asm::Label fb_ready = a.label(), found_vga = a.label(), blit_done = a.label(), rb_done = a.label();
+            a.align(16);
+            a.bind(hal_fb_blit);
+            a.test(exe::r14, exe::r14);
+            a.jcc(CC::E, denied);
+            a.alu(Alu::Cmp, exe::r14, 1024);
+            a.jcc(CC::A, denied);
+            a.test_imm(exe::r14, 7);                // Bochs VBE XRES must be a multiple of 8
+            a.jcc(CC::NE, denied);
+            a.test(exe::r15, exe::r15);
+            a.jcc(CC::E, denied);
+            a.alu(Alu::Cmp, exe::r15, 768);
+            a.jcc(CC::A, denied);
+            a.mov(exe::rax, exe::r14);
+            a.mul(exe::r15);                        // rax = count = w * h
+            a.mov(exe::rbp, exe::rax);              // rbp = count
+            a.shl(exe::rax, 2);                     // rax = need_bytes = count * 4
+            a.alu(Alu::Cmp, exe::r13, exe::rax);
+            a.jcc(CC::B, denied);
+            a.mov(exe::r13, exe::rax);
+            a.imm(exe::rdx, 0);
+            a.call(room);
+            a.alu(Alu::Cmp, exe::rax, -1);
+            a.jcc(CC::E, denied);
+            a.alu(Alu::Cmp, exe::rax, exe::r13);
+            a.jcc(CC::B, denied);
+
+            // Lazy-init Bochs VGA (vendor=0x1234, device=0x1111) BAR0 LFB & map 2x2 MiB huge pages in L_.pd_high
+            a.load(exe::rax, M{exe::rbx, int32_t(offsetof(HalState, fb_phys))});
+            a.test(exe::rax, exe::rax);
+            a.jcc(CC::NE, fb_ready);
+            a.imm(exe::rsi, 0);
+            {
+                const Asm::Label scan = a.here();
+                a.mov(exe::rax, exe::rsi);
+                a.shl(exe::rax, 11);
+                a.imm(exe::rcx, 0x80000000u);
+                a.alu(Alu::Or, exe::rax, exe::rcx);
+                a.imm(exe::rdx, 0xCF8);
+                raw({0xEF});
+                a.imm(exe::rdx, 0xCFC);
+                raw({0xED});
+                a.alu(Alu::Cmp, exe::rax, int32_t(0x11111234u));
+                a.jcc(CC::E, found_vga);
+                a.inc(exe::rsi);
+                a.alu(Alu::Cmp, exe::rsi, 32);
+                a.jcc(CC::B, scan);
+                a.jmp(denied);
+            }
+            a.bind(found_vga);
+            a.mov(exe::r8, exe::rsi);
+            a.shl(exe::r8, 11);
+            a.imm(exe::rax, 0x80000000u);
+            a.alu(Alu::Or, exe::r8, exe::rax);
+            // Enable PCI Memory Space (bit 1) at reg 0x04
+            a.mov(exe::rax, exe::r8);
+            a.alu(Alu::Or, exe::rax, 0x04);
+            a.imm(exe::rdx, 0xCF8);
+            raw({0xEF});
+            a.imm(exe::rdx, 0xCFC);
+            raw({0xED});
+            a.alu(Alu::Or, exe::rax, 0x02);
+            a.mov(exe::r9, exe::rax);
+            a.mov(exe::rax, exe::r8);
+            a.alu(Alu::Or, exe::rax, 0x04);
+            a.imm(exe::rdx, 0xCF8);
+            raw({0xEF});
+            a.mov(exe::rax, exe::r9);
+            a.imm(exe::rdx, 0xCFC);
+            raw({0xEF});
+            // Read BAR0 (reg 0x10): memory BAR inside [0xC0000000, 0xFE000000), 2 MiB aligned
+            a.mov(exe::rax, exe::r8);
+            a.alu(Alu::Or, exe::rax, 0x10);
+            a.imm(exe::rdx, 0xCF8);
+            raw({0xEF});
+            a.imm(exe::rdx, 0xCFC);
+            raw({0xED});
+            a.test_imm(exe::rax, 1);
+            a.jcc(CC::NE, denied);
+            a.alu(Alu::And, exe::rax, int32_t(~0xF));
+            a.imm(exe::rcx, 0xC0000000u);
+            a.alu(Alu::Cmp, exe::rax, exe::rcx);
+            a.jcc(CC::B, denied);
+            a.imm(exe::rcx, 0xFE000000u);
+            a.alu(Alu::Cmp, exe::rax, exe::rcx);
+            a.jcc(CC::AE, denied);
+            a.test_imm(exe::rax, 0x1FFFFF);
+            a.jcc(CC::NE, denied);
+            a.mov(exe::r9, exe::rax);               // r9 = fb_phys
+            // Map 2 consecutive 2 MiB NX Uncached RW huge pages into L_.pd_high
+            a.mov(exe::rcx, exe::r9);
+            a.imm(exe::rdx, 0xC0000000u);
+            a.alu(Alu::Sub, exe::rcx, exe::rdx);
+            a.shr(exe::rcx, 21);
+            a.imm(exe::rdi, L_.pd_high);
+            a.imm(exe::rdx, (uint64_t(kPteNxHi) << 32) | kPteP | kPteRw | kPteUncached | 0x80u);
+            a.mov(exe::rax, exe::r9);
+            a.alu(Alu::Or, exe::rax, exe::rdx);
+            a.store(M{exe::rdi, 0, exe::rcx, 8}, exe::rax);
+            a.inc(exe::rcx);
+            a.imm(exe::rax, 0x200000u);
+            a.alu(Alu::Add, exe::rax, exe::r9);
+            a.alu(Alu::Or, exe::rax, exe::rdx);
+            a.store(M{exe::rdi, 0, exe::rcx, 8}, exe::rax);
+            raw({0x0F, 0x20, 0xD8, 0x0F, 0x22, 0xD8});  // mov rax, cr3 ; mov cr3, rax (flush TLB)
+            a.store(M{exe::rbx, int32_t(offsetof(HalState, fb_phys))}, exe::r9);
+
+            a.bind(fb_ready);
+            a.load(exe::r9, M{exe::rbx, int32_t(offsetof(HalState, fb_phys))});
+            const auto vbe_imm = [&](uint16_t reg, uint16_t val) {
+                a.imm(exe::rdx, 0x01CE);
+                a.imm(exe::rax, reg);
+                raw({0x66, 0xEF});
+                a.imm(exe::rdx, 0x01CF);
+                a.imm(exe::rax, val);
+                raw({0x66, 0xEF});
+            };
+            const auto vbe_reg = [&](uint16_t reg, Reg val) {
+                a.imm(exe::rdx, 0x01CE);
+                a.imm(exe::rax, reg);
+                raw({0x66, 0xEF});
+                a.imm(exe::rdx, 0x01CF);
+                a.mov32(exe::rax, val);
+                raw({0x66, 0xEF});
+            };
+            vbe_imm(4, 0x0000);                     // DISABLE
+            vbe_reg(1, exe::r14);                   // XRES
+            vbe_reg(2, exe::r15);                   // YRES
+            vbe_imm(3, 32);                         // 32 bpp ARGB
+            vbe_reg(6, exe::r14);                   // VIRT_WIDTH
+            vbe_reg(7, exe::r15);                   // VIRT_HEIGHT
+            vbe_imm(8, 0);                          // X_OFFSET
+            vbe_imm(9, 0);                          // Y_OFFSET
+            vbe_imm(4, 0x0041);                     // ENABLED | LFB_ENABLED
+            // Blit rbp dwords from verified buffer r12 -> hardware LFB r9
+            a.imm(exe::rsi, 0);
+            {
+                const Asm::Label loop = a.here();
+                a.alu(Alu::Cmp, exe::rsi, exe::rbp);
+                a.jcc(CC::AE, blit_done);
+                a.load32(exe::rax, M{exe::r12, 0, exe::rsi, 4});
+                a.store32(M{exe::r9, 0, exe::rsi, 4}, exe::rax);
+                a.inc(exe::rsi);
+                a.jmp(loop);
+            }
+            a.bind(blit_done);
+            a.mfence();
+            // Read back rbp dwords from hardware LFB r9 & compute deterministic checksum
+            a.imm(exe::r10, 0);
+            a.imm(exe::rsi, 0);
+            {
+                const Asm::Label loop = a.here();
+                a.alu(Alu::Cmp, exe::rsi, exe::rbp);
+                a.jcc(CC::AE, rb_done);
+                a.load32(exe::rdx, M{exe::r9, 0, exe::rsi, 4});
+                a.mov(exe::rcx, exe::r10);
+                a.shl(exe::rcx, 5);
+                a.alu(Alu::Add, exe::r10, exe::rcx);
+                a.alu(Alu::Add, exe::r10, exe::rdx);
+                a.inc(exe::r10);
+                a.inc(exe::rsi);
+                a.jmp(loop);
+            }
+            a.bind(rb_done);
+            a.mov(exe::rax, exe::r10);
             a.jmp(leave);
         }
 

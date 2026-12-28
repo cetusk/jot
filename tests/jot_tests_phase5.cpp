@@ -3614,6 +3614,176 @@ srv.listen(0, '127.0.0.1', () => process.stdout.write('PORT=' + srv.address().po
                 passed, live_s1_ok ? "PASS" : "skipped");
 }
 
+// ---- Suite 82 (v0.2.4): Bare-Metal jot OS v5 on Live QEMU — Real VirtIO-blk DMA + Bochs VBE LFB ----
+void test_phase_7_10_v024() {
+    using namespace jot;
+    int passed = 0;
+    const fs::path root = repo_root();
+
+    // 1. Full 3-tier verification (verify_ir + JOT-CERT/6 zero_alloc + JOT-HYBRID/8) & zero-linker ElfKernel emission
+    const UnitIR ir = load_with_imports(root / "examples/jot_os_kernel_v5.jots");
+    const auto irv = verify_ir(ir);
+    check(irv.ok, "verify_ir(examples/jot_os_kernel_v5.jots): " +
+                      (irv.diagnostics.empty() ? std::string{} : irv.diagnostics[0].message));
+    auto cu = compile_wave_unit(ir);
+    check(cu.has_value(), "compile_wave_unit(jot_os_kernel_v5): " + (cu ? std::string{} : cu.error()));
+    const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+    check(cert.verified && cert.rt.zero_alloc && cert.granted_caps == kFreestandingCapsMask,
+          "jot_os_kernel_v5 JOT-CERT/6 + zero_alloc + freestanding caps");
+    const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+    check(hv.verified, "jot_os_kernel_v5 JOT-HYBRID/8 3-tier verification");
+    ++passed;
+
+    const auto ei = make_emit(ir, irv.contract, cert, cu->kernel.code);
+    const auto elf = aot::emit_binary(ei, aot::Format::ElfKernel);
+    check(elf.has_value() && elf->bytes.size() > 8192,
+          "emit_binary(ElfKernel, jot_os_kernel_v5): " + (elf ? std::string{} : elf.error()));
+    check(elf->bytes[0] == 0x7F && elf->bytes[1] == 'E' && elf->bytes[2] == 'L' && elf->bytes[3] == 'F',
+          "jot_os_kernel_v5 valid ELF64 magic");
+    ++passed;
+
+    // 2. Adversarial fail-closed capability checks: hal_blk_rw & hal_fb_blit MUST fail verify_ir without mmio grant
+    {
+        const std::string bad_blk = R"jot(
+@module v5_bad_blk_mod
+@unit v5_bad_blk
+@cap.grant(serial)
+@axiom spec(B:region_mut<u8,512>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: B -> r, map: bad_blk(), oracle: spec(B) == 0)
+  req proof.align(B, 64)
+  req proof.borrow(B, exclusive)
+  ensures writes(B)
+}
+@topology topo(B) {
+  tier.residency(B, l1_hot)
+  layout.synthesize(B, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(B) verifies_algebraic(spec) {
+  %rc:u64 = cap.hal_blk_rw(B, 512, 0, 0)
+  wave.return(%rc)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)jot";
+        const std::string bad_fb = R"jot(
+@module v5_bad_fb_mod
+@unit v5_bad_fb
+@cap.grant(serial)
+@axiom spec(F:region_mut<u32,64>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: F -> r, map: bad_fb(), oracle: spec(F) == 0)
+  req proof.align(F, 64)
+  req proof.borrow(F, exclusive)
+  ensures writes(F)
+}
+@topology topo(F) {
+  tier.residency(F, l1_hot)
+  layout.synthesize(F, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(F) verifies_algebraic(spec) {
+  %rc:u64 = cap.hal_fb_blit(F, 256, 8, 8)
+  wave.return(%rc)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)jot";
+        const auto p1 = parse_jots(bad_blk);
+        check(p1.has_value() && !verify_ir(*p1).ok, "hal_blk_rw without mmio grant must fail verify_ir");
+        const auto p2 = parse_jots(bad_fb);
+        check(p2.has_value() && !verify_ir(*p2).ok, "hal_fb_blit without mmio grant must fail verify_ir");
+        ++passed;
+    }
+
+    // 3. Live QEMU bare-metal boot: real VirtIO-blk legacy PCI split-virtqueue DMA + host disk persistence + Bochs VBE LFB VRAM readback!
+    bool qemu_ran = false;
+#ifndef _WIN32
+    std::string qemu_exe = get_env_str("JOT_QEMU");
+    if (qemu_exe.empty()) qemu_exe = find_on_path("qemu-system-x86_64");
+    if (!qemu_exe.empty()) {
+        const fs::path tmp_elf = fs::temp_directory_path() / "jot_os_kernel_v5_test.elf";
+        const fs::path tmp_disk = fs::temp_directory_path() / "jot_os_v5_disk.img";
+        {
+            std::ofstream out(tmp_elf, std::ios::binary);
+            check(out.is_open(), "cannot write temp jot_os_kernel_v5.elf");
+            out.write(reinterpret_cast<const char*>(elf->bytes.data()), std::streamsize(elf->bytes.size()));
+        }
+        std::vector<uint8_t> disk(65536, 0);
+        constexpr std::string_view kSeedPrefix = "JOT-HOST-SEED-SECTOR-0:";
+        std::memcpy(disk.data(), kSeedPrefix.data(), kSeedPrefix.size());
+        for (size_t i = kSeedPrefix.size(); i < 512; ++i) {
+            disk[i] = uint8_t((i * 37u + 11u) & 0xFFu);
+        }
+        Sha256 sec0_sha;
+        sec0_sha.update(std::span<const uint8_t>(disk.data(), 512));
+        const Digest sec0_digest = sec0_sha.finish();
+        {
+            std::ofstream dout(tmp_disk, std::ios::binary);
+            check(dout.is_open(), "cannot write temp virtio-blk v5 disk image");
+            dout.write(reinterpret_cast<const char*>(disk.data()), std::streamsize(disk.size()));
+        }
+        const std::string cmd = std::format(
+            "timeout 12 \"{}\" -kernel \"{}\" -cpu max -m 128M -display none -vga std -monitor none -serial stdio -no-reboot "
+            "-device isa-debug-exit,iobase=0xf4,iosize=0x04 "
+            "-drive file=\"{}\",if=none,format=raw,id=hd0 -device virtio-blk-pci,drive=hd0,disable-modern=on 2>&1",
+            qemu_exe, tmp_elf.string(), tmp_disk.string());
+        const auto [rc, log] = run_cmd_capture(cmd);
+
+        // Read back host disk image sector 1 BEFORE deleting temp files!
+        std::vector<uint8_t> after_disk(1024, 0);
+        {
+            std::ifstream din(tmp_disk, std::ios::binary);
+            check(din.is_open(), "cannot reopen temp virtio-blk v5 disk image");
+            din.read(reinterpret_cast<char*>(after_disk.data()), std::streamsize(after_disk.size()));
+            check(din.gcount() == 1024, "short read on post-QEMU virtio-blk disk image");
+        }
+        std::error_code ec;
+        fs::remove(tmp_elf, ec);
+        fs::remove(tmp_disk, ec);
+
+        check(rc == 1, std::format("QEMU jot_os_kernel_v5 expected isa-debug-exit rc=1, got {}: {}", rc, log));
+        check(log.find("[P1][P2]") != std::string::npos,
+              "QEMU jot_os_kernel_v5 missing multi-process Ring-3 IPC markers [P1][P2]: " + log);
+        check(log.find("[JOT-OS-V5] BOOT cr3=0x") != std::string::npos &&
+                  log.find("wx=1") != std::string::npos &&
+                  log.find("blk_rd=1") != std::string::npos &&
+                  log.find("blk_wr=1") != std::string::npos &&
+                  log.find("blk_rt=1") != std::string::npos &&
+                  log.find("fb_ok=1") != std::string::npos &&
+                  log.find("p1_exit=1042") != std::string::npos &&
+                  log.find("p2_ipc=966 PASS") != std::string::npos,
+              "QEMU jot_os_kernel_v5 serial output mismatch: " + log);
+
+        // Host-side cryptographic persistence check on sector 1 (bytes 512..1023) written by bare-metal VirtIO-blk DMA!
+        const uint8_t* sec1 = after_disk.data() + 512;
+        check(std::memcmp(sec1, "JOTBLK5!", 8) == 0,
+              "VirtIO-blk DMA sector 1 missing JOTBLK5! magic on host disk image");
+        check(std::memcmp(sec1 + 8, sec0_digest.data(), 32) == 0,
+              "VirtIO-blk DMA sector 1 SHA-256 digest of sector 0 mismatch on host disk image");
+        for (size_t i = 40; i < 512; ++i) {
+            check(sec1[i] == uint8_t(disk[i] ^ 0x5Au),
+                  std::format("VirtIO-blk DMA sector 1 byte {} mismatch (got {}, want {})", i, sec1[i], uint8_t(disk[i] ^ 0x5Au)));
+        }
+        qemu_ran = true;
+        ++passed;
+    }
+#endif
+    std::printf("[7.10/v0.2.4] %d passed, 0 failed (ElfKernel=%zu B + VirtIO-blk Legacy PCI Split-Virtqueue DMA + Bochs VBE LFB + Host Disk Persistence QEMU=%s)\n",
+                passed, size_t(elf->bytes.size()), qemu_ran ? "LIVE BOOT & DMA PERSISTENCE PASS" : "build-only (no qemu)");
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -3670,6 +3840,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(81, "v0.2.3 Stage 1 Self-Hosted Sync: 16-Slot local.buf, Zero-C++ SMT jotverify & Standalone Zero-Libc TLS 1.3 PKI Exe", [] {
         test_phase_7_9_v023();
+    });
+    suite(82, "v0.2.4 Bare-Metal jot OS v5 on Live QEMU: Real VirtIO-blk Split-Virtqueue DMA & Bochs VBE LFB", [] {
+        test_phase_7_10_v024();
     });
 }
 
