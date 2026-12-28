@@ -1,0 +1,53 @@
+@unit gpu_custom_relu_fma_f32
+@cap.grant(none)
+@axiom spec(N:u64, A:region<f32, N>, B:region<f32, N>, C:region<f32, N>, Out:region_mut<f32, N>) -> void {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: (A, B, C) -> Out, oracle: spec(0, A, B, C, Out) == Out)
+  req region.disjoint(A, B)
+  req region.disjoint(A, C)
+  req region.disjoint(A, Out)
+  req region.disjoint(B, C)
+  req region.disjoint(B, Out)
+  req region.disjoint(C, Out)
+  req proof.align(A, 4)
+  req proof.align(B, 4)
+  req proof.align(C, 4)
+  req proof.align(Out, 4)
+  req proof.size(N <= 16777216)
+  req proof.zero_alloc()
+  req proof.wcet_cycles(4000)
+  ensures forall(i in 0..N: Out'[i] == fmax(fma(A[i], B[i], C[i]) - 0.5, 0.0))
+  ensures writes(Out)
+}
+@topology topo(N, A, B, C, Out) {
+  gpu.block(32, 1, 1)
+  gpu.grid(ceil_div(N, 32), 1, 1)
+  tier.residency(A, gpu_global)
+  tier.residency(B, gpu_global)
+  tier.residency(C, gpu_global)
+  tier.residency(Out, gpu_global)
+}
+@wave pipe<W=32>(N, A, B, C, Out) verifies_algebraic(spec) {
+  %tx:u64 = gpu.tid_x()
+  %bx:u64 = gpu.bid_x()
+  %b5:u64 = bit.shl(%bx, 5)
+  %i:u64 = iadd(%b5, %tx)
+  %in:bool = cmp.lt(%i, N)
+  wave.if (%in) {
+    proof.affine_bounds(%i < N)
+    %a:f32 = load.scalar<f32>(A, %i)
+    %b:f32 = load.scalar<f32>(B, %i)
+    %c:f32 = load.scalar<f32>(C, %i)
+    %bias:f32 = const.f32(0.5)
+    %zero:f32 = const.f32(0.0)
+    %fma0:f32 = ffma(%a, %b, %c)
+    %sub0:f32 = fsub(%fma0, %bias)
+    %rel:f32 = fmax(%sub0, %zero)
+    store.scalar(Out, %i, %rel)
+  }
+  wave.return_void
+}
+@silicon[nvidia.ptx_sm75] lowers(pipe<W=32>) verifies_hybrid(spec) {
+  gpu.max_regs(32)
+  proof.hazard_free(no_trap, no_syscall, no_indirect_branch, barrier_uniform, shared_bounds)
+}

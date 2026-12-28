@@ -6,6 +6,21 @@
 
 ---
 
+## [v0.4.0] - 2026-12-29 — 汎用純 `.jots` GPU `@wave` ロワリング（`jotc_spirv` + `jotc_ptx`）＆ 未知カーネル 3 系統 0-ULP 完全一致
+
+`v0.4.0` では純 `.jots` GPU ツールチェーンに残っていたハードコード境界を完全に解消し、`tools/jotc_spirv.jots` へ **汎用純 `.jots` `@wave` 算術ロワリングパス** を実装しました。任意の未知 1D 要素別 `.jots` GPU カーネルから `JOT-SPIRV-CERT/1` 認定 Vulkan SPIR-V 1.3 バイナリを直接生成し、純 `.jots` `jotc_ptx` および IEEE-754 CPU 参照と **3 系統 0-ULP ビット完全一致** を実証しました。
+
+### 主な変更点
+
+- **汎用純 `.jots` SPIR-V 1.3 `@wave` ロワリング（`tools/jotc_spirv.jots`）**:
+  `@axiom` のストレージバッファ引数（最大 4 SSBO バインディング）を動的解析し、任意の `@wave` SSA 算術命令列（`load.scalar<f32>`・IEEE-754 変換付き `const.f32`・`fadd`・`fsub`・`fmul`・`fdiv`・`ffma`・`fmax`・`fmin`・`store.scalar`）から SPIR-V 1.3 バイナリ（`GLSL.std.450`・動的 `OpConstant`・`gid < N` 境界ガード・厳密 SSA ID 上限）を直接出力し、独立純 `.jots` TCB `spv_tcb_verify` で即時自己検証。既存カーネル出力を完全維持したまま全 3 層 `JOT-HYBRID/8` 検証に合格（`10,080` 命令・最悪スタック `1,624 B`）。
+- **未知カーネル（`kernels/gpu_custom_relu_fma_f32.jots`）＆ 動的合成カーネルによる反ハードコード実証（Suite 98）**:
+  **Suite 98**（全 98 スイート）を追加し、ゼロ C++ `jotc2` 自己ビルドした `jotc_spirv`・`jotc_ptx`・統一 `jot` により、`gpu_custom_relu_fma_f32.jots` および実行時に動的合成した完全未知カーネル（`dyn_clamp_mul_f32.jots`）の双方を SPIR-V 1.3 / PTX へコンパイル・Stage 0 TCB 交差検証・**3 系統（CPU IEEE-754 == 純 `.jots` SPIR-V 1.3 == 純 `.jots` PTX）0-ULP ビット完全一致** を実証。
+- **Dual-OS ＆ 脱 C++ フルブートストラップ完走**:
+  Windows MSVC `/W4 /WX`・Linux GCC 14.3.0 `-Wall -Wextra -Werror`（警告 0）および Linux `scripts/bootstrap_pure.sh`（全 **20 純 `.jots` プログラム**＋`jotc2 == jotc3` 不動点＋11 スイート脱 C++ `jot test`）で全合格。
+
+---
+
 ## [v0.3.9] - 2026-12-29 — 完全統合ベアメタル `jot OS v9`：PS/2 i8042 入力・B-Tree Merkle-FS・実 VirtIO-net TLS 1.3 HTTPS・ベクタフォント 2D デスクトップ
 
 `v0.3.9` では、ハードウェア W^X・Ring-3 IPC・PS/2 i8042 ハードウェア入力・VirtIO-blk DMA＋B-Tree Merkle-FS・VirtIO-net DMA＋実 RFC 8446 TLS 1.3 HTTPS・ゼロ JS ベクタフォント 2D デスクトップのすべてを、**単一・ゼロリンカ・`proof.zero_alloc()` の純 `.jots` ELF64 マイクロカーネル（`examples/jot_os_kernel_v9.jots`）** に完全統合し、実機 QEMU 10.1.2 で実証しました。

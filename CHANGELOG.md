@@ -6,6 +6,21 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.4.0] - 2026-12-29 — Generic Pure-`.jots` GPU `@wave` Lowering (`jotc_spirv` + `jotc_ptx`) & 3-Way 0-ULP Parity on Unseen Kernels
+
+`v0.4.0` eliminates the last hardcoded-kernel boundary in the pure-`.jots` GPU toolchain: `tools/jotc_spirv.jots` now includes a generic pure-`.jots` `@wave` arithmetic lowering pass that compiles arbitrary unseen 1D elementwise `.jots` GPU kernels directly into `JOT-SPIRV-CERT/1`-verified Vulkan SPIR-V 1.3 compute binaries, achieving bit-exact 0-ULP parity with both pure-`.jots` `jotc_ptx` and IEEE-754 CPU references.
+
+### Highlights
+
+- **Generic Pure-`.jots` SPIR-V 1.3 `@wave` Lowering (`tools/jotc_spirv.jots`)**:
+  Parses `@axiom` storage-buffer parameters (`region<f32>` / `region_mut<f32>`, up to 4 SSBO bindings), dynamically parses arbitrary elementwise `@wave` SSA statements (`load.scalar<f32>`, `const.f32` via IEEE-754 `f64 -> f32` bit conversion, `fadd`, `fsub`, `fmul`, `fdiv`, `ffma`, `fmax`, `fmin`, `store.scalar`), emits complete SPIR-V 1.3 compute binaries (`GLSL.std.450` + dynamic `OpConstant`s + bounds-checked `gid < N` guard + exact SSA ID bound), and verifies every emitted module with the independent pure-`.jots` `JOT-SPIRV-CERT/1` TCB (`spv_tcb_verify`) while preserving byte-exact outputs for `gpu_shared_reduce_f32` and `axpy_f32`. Certified through full 3-tier `JOT-HYBRID/8` (`10,080` instructions, `1,624 B` worst-case stack).
+- **Unseen GPU Kernel (`kernels/gpu_custom_relu_fma_f32.jots`) & Anti-Hardcoding Dynamic Verification**:
+  Added `kernels/gpu_custom_relu_fma_f32.jots` (`Out[i] = fmax(fma(A[i], B[i], C[i]) - 0.5, 0.0)`, verified `wcet = 2,544 <= 4,000` cycles/thread) and **Suite 98** (`kTotalSuites = 98`), proving zero-C++ `jotc2` self-compilation of `jotc_spirv`, `jotc_ptx`, `jotbuild`, and unified `jot`, Stage 0 `JOT-SPIRV-CERT/1` + `JOT-PTX-CERT/1` cross-verification, and **3-way 0-ULP bit-exact parity** (CPU IEEE-754 == pure-`.jots` `jotc_spirv` SPIR-V 1.3 == pure-`.jots` `jotc_ptx` PTX) on BOTH `gpu_custom_relu_fma_f32.jots` AND a runtime-synthesized unseen kernel (`dyn_clamp_mul_f32.jots`).
+- **Full Dual-OS & Zero-C++ Pure Bootstrap Verification**:
+  Verified with 0 warnings on Windows MSVC `/W4 /WX` and Linux GCC 14.3.0 `-Wall -Wextra -Werror`, plus full Linux `scripts/bootstrap_pure.sh` (all **20 pure-`.jots` programs**, `jotc2 == jotc3` cross-OS fixed point, and 11-suite zero-C++ `jot test`).
+
+---
+
 ## [v0.3.9] - 2026-12-29 — Bare-Metal `jot OS v9`: Interactive PS/2 i8042 Input, B-Tree Merkle-FS, Live VirtIO-net TLS 1.3 HTTPS & Vector-Font 2D Desktop
 
 `v0.3.9` unifies every bare-metal OS capability into a single zero-linker, `proof.zero_alloc()` pure-`.jots` ELF64 microkernel (`examples/jot_os_kernel_v9.jots`) — hardware W^X paging, Ring-3 IPC, PS/2 i8042/COM1 hardware input polling, VirtIO-blk DMA + B-Tree Merkle-FS, VirtIO-net DMA + live RFC 8446 TLS 1.3 HTTPS, and a zero-JS scalable vector-font 2D graphical desktop blitted to Bochs VBE LFB VRAM.

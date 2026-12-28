@@ -6688,6 +6688,305 @@ srv.listen(0, '127.0.0.1', () => process.stdout.write('PORT=' + srv.address().po
                 qemu_v9_ran ? "LIVE FULL-STACK PASS" : "build-only (no qemu)");
 }
 
+// ---- Suite 98 (v0.4.0): Generic Pure-.jots GPU @wave Lowering (jotc_spirv + jotc_ptx) & 3-Way 0-ULP Parity on Unseen Kernels ----
+void test_phase_7_26_v040() {
+    using namespace jot;
+    int passed = 0;
+    const fs::path root = repo_root();
+    const fs::path tmp = fs::temp_directory_path() / "jot_v040_suite98";
+    const fs::path tools_dir = tmp / "tools";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tools_dir, ec);
+    struct Cleanup {
+        fs::path p;
+        ~Cleanup() { std::error_code e; fs::remove_all(p, e); }
+    } cleanup{tmp};
+
+    auto make_exec = [](const fs::path& p) {
+#ifndef _WIN32
+        std::error_code e;
+        fs::permissions(p, fs::perms::owner_all, fs::perm_options::replace, e);
+#else
+        (void)p;
+#endif
+    };
+    auto quote_run = [](const std::string& exe, const std::vector<std::string>& args) -> std::pair<int, std::string> {
+        std::string cmd;
+#ifdef _WIN32
+        cmd = "\"\"" + exe + "\"";
+        for (const auto& a : args) cmd += " \"" + a + "\"";
+        cmd += "\" 2>&1";
+#else
+        cmd = "\"" + exe + "\"";
+        for (const auto& a : args) cmd += " \"" + a + "\"";
+        cmd += " 2>&1";
+#endif
+        return run_cmd_capture(cmd);
+    };
+    auto read_u32_words = [](const fs::path& p) -> std::vector<uint32_t> {
+        std::ifstream f(p, std::ios::binary);
+        check(f.is_open(), "cannot open spv: " + p.string());
+        std::vector<uint8_t> raw((std::istreambuf_iterator<char>(f)), {});
+        check(!raw.empty() && (raw.size() % 4) == 0, "spv size not multiple of 4");
+        std::vector<uint32_t> w(raw.size() / 4);
+        std::memcpy(w.data(), raw.data(), raw.size());
+        return w;
+    };
+    auto read_text = [](const fs::path& p) -> std::string {
+        std::ifstream f(p, std::ios::binary);
+        check(f.is_open(), "cannot open text file: " + p.string());
+        return std::string((std::istreambuf_iterator<char>(f)), {});
+    };
+
+    // 1. Full 3-tier JOT-HYBRID/8 verification of upgraded generic tools/jotc_spirv.jots
+    {
+        const UnitIR ir = load_with_imports(root / "tools/jotc_spirv.jots");
+        const auto irv = verify_ir(ir);
+        check(irv.ok, "verify_ir(tools/jotc_spirv.jots) failed");
+        auto cu = compile_wave_unit(ir);
+        check(cu.has_value(), "compile_wave_unit(tools/jotc_spirv.jots) failed");
+        const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+        check(cert.verified, "JOT-CERT/6 failed on tools/jotc_spirv.jots");
+        const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+        check(hv.verified, "JOT-HYBRID/8 failed on tools/jotc_spirv.jots");
+        ++passed;
+    }
+
+    // 2. Zero-C++ pure-.jots build: Stage 1 jotc -> jotc2 -> jotc_spirv, jotc_ptx, jotbuild -> unified jot
+#ifdef _WIN32
+    const std::string native_fmt = "pe-exe";
+    const fs::path jotc1_bin = tmp / "jotc1.exe";
+    const fs::path jotc2_bin = tools_dir / "jotc2.exe";
+    const fs::path jotbuild_bin = tools_dir / "jotbuild.exe";
+    const fs::path spv_bin = tools_dir / "jotc_spirv.exe";
+    const fs::path ptx_bin = tools_dir / "jotc_ptx.exe";
+    const fs::path jot_bin = tools_dir / "jot.exe";
+#else
+    const std::string native_fmt = "elf-exe";
+    const fs::path jotc1_bin = tmp / "jotc1";
+    const fs::path jotc2_bin = tools_dir / "jotc2";
+    const fs::path jotbuild_bin = tools_dir / "jotbuild";
+    const fs::path spv_bin = tools_dir / "jotc_spirv";
+    const fs::path ptx_bin = tools_dir / "jotc_ptx";
+    const fs::path jot_bin = tools_dir / "jot";
+#endif
+    {
+        const UnitIR s1_ir = load_with_imports(root / "stage1/jotc.jots");
+        const auto s1_irv = verify_ir(s1_ir);
+        check(s1_irv.ok, "verify_ir(stage1/jotc.jots)");
+        auto s1_cu = compile_unit(s1_ir);
+        check(s1_cu.has_value(), "compile_unit(stage1/jotc.jots)");
+        const auto s1_cert = certify_unit(s1_ir, s1_cu->code);
+        check(s1_cert.verified, "certify_unit(stage1/jotc.jots)");
+        auto ei = make_emit(s1_ir, s1_irv.contract, s1_cert, s1_cu->code);
+#ifdef _WIN32
+        auto img = aot::emit_binary(ei, aot::Format::PeExe);
+#else
+        auto img = aot::emit_binary(ei, aot::Format::ElfExe);
+#endif
+        check(img.has_value(), "emit jotc1 failed");
+        {
+            std::ofstream f(jotc1_bin, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(img->bytes.data()), std::streamsize(img->bytes.size()));
+        }
+        make_exec(jotc1_bin);
+        auto [r2, o2] = quote_run(jotc1_bin.string(), {(root / "stage1/jotc.jots").string(), jotc2_bin.string(), native_fmt});
+        check(r2 == 0 && o2.contains("BUILT "), "jotc1 -> jotc2 failed: " + o2);
+        make_exec(jotc2_bin);
+        auto [rb, ob] = quote_run(jotc2_bin.string(), {(root / "tools/jotbuild.jots").string(), jotbuild_bin.string(), native_fmt});
+        check(rb == 0 && ob.contains("BUILT "), "jotc2 -> jotbuild failed: " + ob);
+        make_exec(jotbuild_bin);
+        auto [rs, os] = quote_run(jotc2_bin.string(), {(root / "tools/jotc_spirv.jots").string(), spv_bin.string(), native_fmt});
+        check(rs == 0 && os.contains("BUILT "), "jotc2 -> jotc_spirv failed: " + os);
+        make_exec(spv_bin);
+        auto [rp, op] = quote_run(jotc2_bin.string(), {(root / "tools/jotc_ptx.jots").string(), ptx_bin.string(), native_fmt});
+        check(rp == 0 && op.contains("BUILT "), "jotc2 -> jotc_ptx failed: " + op);
+        make_exec(ptx_bin);
+        auto [rj, oj] = quote_run(jotbuild_bin.string(),
+                                  {(root / "tools/jot.jots").string(), "-o", jot_bin.string(), "--format", native_fmt, "--diag"});
+        check(rj == 0 && oj.contains("BUILT "), "jotbuild -> jot failed: " + oj);
+        make_exec(jot_bin);
+        ++passed;
+    }
+
+    // 3. Unseen kernel #1: kernels/gpu_custom_relu_fma_f32.jots -> pure-.jots `jot build --arch spirv` & `--arch ptx` -> 3-way 0-ULP parity!
+    {
+        const fs::path kpath = root / "kernels/gpu_custom_relu_fma_f32.jots";
+        const fs::path out_spv = tmp / "relu_fma.spv";
+        const fs::path out_ptx = tmp / "relu_fma.ptx";
+        auto [r_s, o_s] = quote_run(jot_bin.string(),
+                                    {"build", kpath.string(), "--arch", "spirv", "-o", out_spv.string(), "--json",
+                                     "--tools-dir", tools_dir.string()});
+        check(r_s == 0 && o_s.contains("\"schema\":\"JOT-SPIRV-CERT/1\"") && o_s.contains("\"verdict\":\"VERIFIED\""),
+              "pure jot build --arch spirv (gpu_custom_relu_fma_f32) failed: " + o_s);
+        auto [r_p, o_p] = quote_run(jot_bin.string(),
+                                    {"build", kpath.string(), "--arch", "ptx", "-o", out_ptx.string(), "--json",
+                                     "--tools-dir", tools_dir.string()});
+        check(r_p == 0 && fs::exists(out_ptx) && fs::file_size(out_ptx) > 100,
+              "pure jot build --arch ptx (gpu_custom_relu_fma_f32) failed: " + o_p);
+
+        const auto spv_words = read_u32_words(out_spv);
+        spirv::SpirvPolicy spol;
+        const auto scert = spirv::verify_spirv_kernel(spv_words, spol);
+        check(scert.verified && scert.binding_count == 4 && scert.local_size[0] == 32,
+              "Stage 0 JOT-SPIRV-CERT/1 rejected pure-.jots generic SPIR-V (gpu_custom_relu_fma_f32)");
+
+        const std::string ptx_txt = read_text(out_ptx);
+        const auto pcert = verify_ptx_kernel(ptx_txt);
+        check(pcert.verified, "Stage 0 JOT-PTX-CERT/1 rejected pure-.jots PTX (gpu_custom_relu_fma_f32)");
+
+        constexpr uint32_t kN = 60;
+        std::vector<float> A(64, 0.0f), B(64, 0.0f), C(64, 0.0f);
+        std::vector<uint32_t> a_u(64, 0), b_u(64, 0), c_u(64, 0), out_spv_u(64, std::bit_cast<uint32_t>(-777.0f));
+        for (uint32_t i = 0; i < kN; ++i) {
+            A[i] = float(int(i % 9) - 4) * 0.5f;
+            B[i] = float(int((i * 3) % 7) - 3) * 0.25f;
+            C[i] = float(int((i * 5) % 11) - 5) * 0.25f;
+            a_u[i] = std::bit_cast<uint32_t>(A[i]);
+            b_u[i] = std::bit_cast<uint32_t>(B[i]);
+            c_u[i] = std::bit_cast<uint32_t>(C[i]);
+        }
+        std::vector<std::vector<uint32_t>> sbufs = {a_u, b_u, c_u, out_spv_u};
+        const std::vector<uint32_t> push = {kN};
+        const auto semu = spirv::emulate_spirv_compute(spv_words, {2, 1, 1}, sbufs, push);
+        check(semu.ok && semu.invocations == 64, "SPIR-V emulate failed on gpu_custom_relu_fma_f32: " + semu.error);
+
+        std::vector<float> out_p(64, -777.0f);
+        std::vector<PtxEmuArg> pargs = {
+            PtxEmuArg::u64(kN),
+            PtxEmuArg::region(std::span<const float>(A)),
+            PtxEmuArg::region(std::span<const float>(B)),
+            PtxEmuArg::region(std::span<const float>(C)),
+            PtxEmuArg::region(std::span<float>(out_p)),
+        };
+        const auto pemu = emulate_ptx_grid(pcert, ptx_txt, PtxLaunchDims{{2, 1, 1}, {32, 1, 1}}, pargs);
+        check(pemu.ok, "PTX emulate failed on gpu_custom_relu_fma_f32: " + pemu.message);
+
+        for (uint32_t i = 0; i < 64; ++i) {
+            const float ref = (i < kN) ? std::max(std::fma(A[i], B[i], C[i]) - 0.5f, 0.0f) : -777.0f;
+            const uint32_t ref_bits = std::bit_cast<uint32_t>(ref);
+            const uint32_t spv_bits = sbufs[3][i];
+            const uint32_t ptx_bits = std::bit_cast<uint32_t>(out_p[i]);
+            check(spv_bits == ref_bits && ptx_bits == ref_bits,
+                  std::format("gpu_custom_relu_fma_f32[{}] 3-way 0-ULP mismatch: ref=0x{:08x} spv=0x{:08x} ptx=0x{:08x}",
+                              i, ref_bits, spv_bits, ptx_bits));
+        }
+        ++passed;
+    }
+
+    // 4. Anti-hardcoding dynamic unseen kernel #2: synthesized at runtime (`Out[i] = fmin(fadd(fmul(X[i], Y[i]), 1.25), 3.0)`)
+    {
+        const fs::path dyn_src = tmp / "dyn_clamp_mul_f32.jots";
+        const fs::path dyn_spv = tmp / "dyn_clamp_mul.spv";
+        const fs::path dyn_ptx = tmp / "dyn_clamp_mul.ptx";
+        {
+            std::ofstream f(dyn_src, std::ios::binary);
+            f << R"jot(@unit dyn_clamp_mul_f32
+@cap.grant(none)
+@axiom spec(N:u64, X:region<f32, N>, Y:region<f32, N>, Out:region_mut<f32, N>) -> void {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: (X, Y) -> Out, oracle: spec(0, X, Y, Out) == Out)
+  req region.disjoint(X, Y)
+  req region.disjoint(X, Out)
+  req region.disjoint(Y, Out)
+  req proof.align(X, 4)
+  req proof.align(Y, 4)
+  req proof.align(Out, 4)
+  req proof.size(N <= 16777216)
+  req proof.zero_alloc()
+  req proof.wcet_cycles(4000)
+  ensures forall(i in 0..N: Out'[i] == fmin(X[i] * Y[i] + 1.25, 3.0))
+  ensures writes(Out)
+}
+@topology topo(N, X, Y, Out) {
+  gpu.block(32, 1, 1)
+  gpu.grid(ceil_div(N, 32), 1, 1)
+  tier.residency(X, gpu_global)
+  tier.residency(Y, gpu_global)
+  tier.residency(Out, gpu_global)
+}
+@wave pipe<W=32>(N, X, Y, Out) verifies_algebraic(spec) {
+  %tx:u64 = gpu.tid_x()
+  %bx:u64 = gpu.bid_x()
+  %b5:u64 = bit.shl(%bx, 5)
+  %i:u64 = iadd(%b5, %tx)
+  %in:bool = cmp.lt(%i, N)
+  wave.if (%in) {
+    proof.affine_bounds(%i < N)
+    %x:f32 = load.scalar<f32>(X, %i)
+    %y:f32 = load.scalar<f32>(Y, %i)
+    %c1:f32 = const.f32(1.25)
+    %c2:f32 = const.f32(3.0)
+    %p:f32 = fmul(%x, %y)
+    %s:f32 = fadd(%p, %c1)
+    %r:f32 = fmin(%s, %c2)
+    store.scalar(Out, %i, %r)
+  }
+  wave.return_void
+}
+@silicon[nvidia.ptx_sm75] lowers(pipe<W=32>) verifies_hybrid(spec) {
+  gpu.max_regs(32)
+  proof.hazard_free(no_trap, no_syscall, no_indirect_branch, barrier_uniform, shared_bounds)
+}
+)jot";
+        }
+        auto [r_s, o_s] = quote_run(jot_bin.string(),
+                                    {"build", dyn_src.string(), "--arch", "spirv", "-o", dyn_spv.string(), "--json",
+                                     "--tools-dir", tools_dir.string()});
+        check(r_s == 0 && o_s.contains("\"verdict\":\"VERIFIED\""), "pure jot build --arch spirv (dyn) failed: " + o_s);
+        auto [r_p, o_p] = quote_run(jot_bin.string(),
+                                    {"build", dyn_src.string(), "--arch", "ptx", "-o", dyn_ptx.string(), "--json",
+                                     "--tools-dir", tools_dir.string()});
+        check(r_p == 0 && fs::exists(dyn_ptx), "pure jot build --arch ptx (dyn) failed: " + o_p);
+
+        const auto spv_words = read_u32_words(dyn_spv);
+        spirv::SpirvPolicy spol;
+        const auto scert = spirv::verify_spirv_kernel(spv_words, spol);
+        check(scert.verified && scert.binding_count == 3, "Stage 0 JOT-SPIRV-CERT/1 rejected dynamic unseen kernel");
+        const std::string ptx_txt = read_text(dyn_ptx);
+        const auto pcert = verify_ptx_kernel(ptx_txt);
+        check(pcert.verified, "Stage 0 JOT-PTX-CERT/1 rejected dynamic unseen kernel");
+
+        constexpr uint32_t kN = 48;
+        std::vector<float> X(64, 0.0f), Y(64, 0.0f);
+        std::vector<uint32_t> x_u(64, 0), y_u(64, 0), out_s(64, 0);
+        for (uint32_t i = 0; i < kN; ++i) {
+            X[i] = float(int(i % 7) - 2) * 0.5f;
+            Y[i] = float(int((i * 2) % 5) + 1) * 0.5f;
+            x_u[i] = std::bit_cast<uint32_t>(X[i]);
+            y_u[i] = std::bit_cast<uint32_t>(Y[i]);
+        }
+        std::vector<std::vector<uint32_t>> sbufs = {x_u, y_u, out_s};
+        const std::vector<uint32_t> push2 = {kN};
+        const auto semu = spirv::emulate_spirv_compute(spv_words, {2, 1, 1}, sbufs, push2);
+        check(semu.ok, "SPIR-V emulate failed on dynamic kernel: " + semu.error);
+
+        std::vector<float> out_p(64, 0.0f);
+        std::vector<PtxEmuArg> pargs = {
+            PtxEmuArg::u64(kN),
+            PtxEmuArg::region(std::span<const float>(X)),
+            PtxEmuArg::region(std::span<const float>(Y)),
+            PtxEmuArg::region(std::span<float>(out_p)),
+        };
+        const auto pemu = emulate_ptx_grid(pcert, ptx_txt, PtxLaunchDims{{2, 1, 1}, {32, 1, 1}}, pargs);
+        check(pemu.ok, "PTX emulate failed on dynamic kernel: " + pemu.message);
+
+        for (uint32_t i = 0; i < kN; ++i) {
+            const float ref = std::min(X[i] * Y[i] + 1.25f, 3.0f);
+            const uint32_t ref_bits = std::bit_cast<uint32_t>(ref);
+            const uint32_t ptx_bits = std::bit_cast<uint32_t>(out_p[i]);
+            check(sbufs[2][i] == ref_bits && ptx_bits == ref_bits,
+                  std::format("dyn_clamp_mul_f32[{}] 3-way 0-ULP mismatch: ref=0x{:08x} spv=0x{:08x} ptx=0x{:08x}",
+                              i, ref_bits, sbufs[2][i], ptx_bits));
+        }
+        ++passed;
+    }
+
+    std::printf("[7.26/v0.4.0] %d passed, 0 failed (Generic Pure-.jots SPIR-V 1.3 + PTX @wave Lowering + 2 Unseen Kernels 3-Way 0-ULP Parity PASS)\n",
+                passed);
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -6792,6 +7091,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(97, "v0.3.9 Bare-Metal jot OS v9 on Live QEMU: PS/2 i8042 + B-Tree Merkle-FS + VirtIO-net TLS 1.3 HTTPS + Vector-Font 2D Desktop", [] {
         test_phase_7_25_v039();
+    });
+    suite(98, "v0.4.0 Generic Pure-.jots GPU @wave Lowering (jotc_spirv + jotc_ptx) & 3-Way 0-ULP Parity on Unseen Kernels", [] {
+        test_phase_7_26_v040();
     });
 }
 
