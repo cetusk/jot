@@ -6,6 +6,23 @@
 
 ---
 
+## [v0.2.7] - 2026-12-28 — 純粋 `.jots` 自己ホスト次世代ツール群（`jotlink`・`jotopt`・`jotc_rv64`）＆ ゼロ C++ 実機 `qemu-riscv64` ビット一致実証
+
+`v0.2.7` では、次世代主力ツール 3 本を純粋 `.jots` のみで新規実装し、ゼロ C++ の Stage 1 コンパイラ `jotc2` から自己ビルド・自己認証（計 **18 純粋 `.jots` プログラム**、C++・LLVM・リンカ一切不使用）する体制へ拡張しました。さらに、純粋 `.jots` 版 `jotc_rv64` が生成した RISC-V 64 + RVV 1.0（`LMUL=m2, tu, mu`）機械語が、独立 TCB 交差検証のうえ公式 `qemu-riscv64 10.1.2`（`VLEN=128/256/512`）上でビット完全一致で動作することを実証しました。
+
+### 主な変更点
+
+- **純粋 `.jots` 構成的 Merkle DAG 証明リンカ（`tools/jotlink.jots`）**:
+  `JOT-COMP-CERT/1` を純粋 `.jots`（`lib/crypto.jots`・`lib/strconv.jots`）で実装しました。`@graph`/`@node`/`@edge` マニフェストを解析し、Windows/Linux 両対応の相対（`../`）・絶対パス解決、`@unit`/`@axiom`/`@wave`/`@silicon` 契約検査、Kahn トポロジカル閉路検出（`cycle_detected` / `unknown_edge_node` をフェイルクローズ拒否）、SHA-256 ノードダイジェスト＋構成的 Merkle ルート計算（`--json` 対応）を備えます。Stage 0 `JOT-CERT/6` + `JOT-HYBRID/8` および純粋 `.jots` CDCL SAT-SMT `jotverify`（`68 proved, 0 refuted`）双方で `VERIFIED` です。
+- **純粋 `.jots` 証明付き `@wave` 超最適化器（`tools/jotopt.jots`）**:
+  `JOT-SUPEROPT/1` を純粋 `.jots` で実装しました。変換前後の `L0 @axiom` を定数時間 `crypto_ct_eq` で不変検証しつつ、副作用命令（`cap.*`/`call.*`/`store.*`）を厳格保持した反復不動点死滅 SSA 除去（`--write <out.jots>`・`--json` 対応）を実行します。`examples/opt_redundant_dsp.jots` を `35 -> 30` 行（`eliminated=5`）に削減し、出力ファイルが Stage 0 `JOT-HYBRID/8` 全 3 層で独立 `VERIFIED` となることを確認済みです（純粋 `.jots` `jotverify`：`54 proved, 0 refuted`）。
+- **純粋 `.jots` ゼロ LLVM RISC-V 64（`RV64GC` + `RVV 1.0`）コンパイラ＆TCB（`tools/jotc_rv64.jots`）**:
+  VLA `RVV 1.0`（`LMUL=m2, tu, mu`）およびスカラ `RV64IM` 機械語（`axpy_f32`、順序付き `vfredosum.vs` による `dot_f64`、`fnv1a_hash_u8`）を生成し、独立した純粋 `.jots` `JOT-RV64-CERT/1` Minimal TCB デコーダ（`ecall`/`ebreak`・間接 `jalr`・不正 `vset*vli` を拒否）で全語を検査した上で、`.text`/`.note.jot.cert`/`.symtab`/`.strtab`/`.shstrtab` を備えたゼロリンカ `EM_RISCV`（`e_machine=243`, `EF_RISCV_FLOAT_ABI_DOUBLE=4`）ELF64 `ET_REL`（`.o`）を出力します（純粋 `.jots` `jotverify`：`60 proved, 0 refuted`）。
+- **ゼロ C++ 純粋ブートストラップ拡張（`scripts/bootstrap_pure.{ps1,sh}` ＆ Suite 58 / 85）**:
+  ゼロ C++ ブートストラップおよび公式リリース配布物を 15 → **18 純粋 `.jots` プログラム**へ拡張しつつ、`jotc2 == jotc3` クロス OS 不動点（`pe-exe: a72036de...`, `elf-exe: 20c3272a...`）を完全維持しました。敵対的テスト **Suite 85**（全 85 スイート）を追加し、Windows MSVC `/W4 /WX`（Suite 85＋Suite 58 `148/148 PASS`、警告 0）および Linux GCC 14.3.0 `-Wall -Wextra -Werror`（**Suite 85 `9/9 PASS`：純粋 `.jots` 生成 RV64+RVV コードの実機 `qemu-riscv64 10.1.2` `VLEN=128/256/512` 7 回実行ビット一致**＋`bootstrap_pure.sh`、警告 0）を確認しました。
+
+---
+
 ## [v0.2.6] - 2026-12-28 — 実機 QEMU SLIRP ベアメタル `jot OS v6`：実 VirtIO-net レガシー PCI Split-Virtqueue RX/TX DMA（ライブ ARP ＆ ICMP Ping）
 
 `v0.2.6` により、ゼロリンカ・ベアメタルマイクロカーネル（`--format elf-kernel`）の 3 大ハードウェア I/O — **ストレージ**（`v0.2.4` VirtIO-blk DMA）・**グラフィックス**（`v0.2.4` Bochs VBE LFB）・**実ネットワーク**（`v0.2.6` VirtIO-net RX/TX DMA）— がすべて実機 QEMU 上で揃いました。C・libc・リンカ・LLVM を一切使わず、`JOT-CERT/6` + `JOT-HYBRID/8` 全 3 層認証済みの純粋 `.jots` ネットワークスタックが QEMU 10.1.2 の SLIRP ルータ（`10.0.2.15 ↔ 10.0.2.2`）とライブで ARP 解決・IPv4/ICMP Ping 往復を完走します。

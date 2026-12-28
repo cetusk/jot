@@ -4265,6 +4265,325 @@ void test_phase_7_12_v026() {
                 passed, size_t(elf->bytes.size()), qemu_ran ? "LIVE SLIRP ARP+ICMP PASS" : "build-only (no qemu)");
 }
 
+// ---- Suite 85 (v0.2.7): Pure-.jots Self-Hosted Next-Gen Tools (jotlink, jotopt, jotc_rv64) + Live qemu-riscv64 Execution ----
+void test_phase_7_13_v027() {
+    using namespace jot;
+    const fs::path root = repo_root();
+    const fs::path tmp = fs::temp_directory_path() / "jot_v027_pure_tools";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() { std::error_code e; fs::remove_all(dir, e); }
+    } cleanup{tmp};
+
+    int passed = 0;
+
+    auto read_bytes = [](const fs::path& p) -> std::vector<uint8_t> {
+        std::ifstream f(p, std::ios::binary);
+        check(f.is_open(), "cannot read " + p.string());
+        return std::vector<uint8_t>(std::istreambuf_iterator<char>(f), {});
+    };
+    auto write_bytes = [](const fs::path& p, const std::vector<uint8_t>& b) {
+        std::ofstream f(p, std::ios::binary);
+        check(f.is_open(), "cannot write " + p.string());
+        f.write(reinterpret_cast<const char*>(b.data()), std::streamsize(b.size()));
+    };
+    auto quote_run = [](const std::string& exe, const std::vector<std::string>& args) -> std::pair<int, std::string> {
+        std::string cmd;
+#ifdef _WIN32
+        cmd = "\"\"" + exe + "\"";
+        for (const auto& a : args) cmd += " \"" + a + "\"";
+        cmd += "\"";
+#else
+        cmd = "\"" + exe + "\"";
+        for (const auto& a : args) cmd += " \"" + a + "\"";
+#endif
+        return run_cmd_capture(cmd);
+    };
+    auto make_exec = [&](const fs::path& p) {
+#ifndef _WIN32
+        fs::permissions(p, fs::perms::owner_all | fs::perms::group_exec | fs::perms::others_exec, ec);
+#else
+        (void)p;
+#endif
+    };
+
+#ifdef _WIN32
+    const std::string native_fmt = "pe-exe";
+    const std::string ext = ".exe";
+#else
+    const std::string native_fmt = "elf-exe";
+    const std::string ext = "";
+#endif
+
+    // 1. Bootstrap pure-.jots jotc2 (zero C++ from jotc2 onward) and compile jotverify, jotlink, jotopt, jotc_rv64
+    const fs::path jotc1 = tmp / ("jotc1" + ext);
+    const fs::path jotc2 = tmp / ("jotc2" + ext);
+    const fs::path jotverify_bin = tmp / ("jotverify" + ext);
+    const fs::path jotlink_bin = tmp / ("jotlink" + ext);
+    const fs::path jotopt_bin = tmp / ("jotopt" + ext);
+    const fs::path jotc_rv64_bin = tmp / ("jotc_rv64" + ext);
+    {
+        const UnitIR s1_ir = load_with_imports(root / "stage1/jotc.jots");
+        const auto s1_irv = verify_ir(s1_ir);
+        check(s1_irv.ok, "verify_ir(stage1/jotc.jots)");
+        auto s1_comp = compile_unit(s1_ir);
+        check(s1_comp.has_value(), "compile_unit(stage1/jotc.jots)");
+        const auto s1_cert = certify_unit(s1_ir, s1_comp->code);
+        check(s1_cert.verified, "JOT-CERT/6(stage1/jotc.jots)");
+        auto ei = make_emit(s1_ir, s1_irv.contract, s1_cert, s1_comp->code);
+#ifdef _WIN32
+        auto img = aot::emit_binary(ei, aot::Format::PeExe);
+#else
+        auto img = aot::emit_binary(ei, aot::Format::ElfExe);
+#endif
+        check(img.has_value(), "emit jotc1 failed");
+        write_bytes(jotc1, img->bytes);
+        make_exec(jotc1);
+
+        auto [r1, o1] = quote_run(jotc1.string(), {(root / "stage1/jotc.jots").string(), jotc2.string(), native_fmt});
+        check(r1 == 0 && o1.contains("BUILT "), "jotc1 -> jotc2 failed: " + o1);
+        make_exec(jotc2);
+
+        const std::array<std::pair<const char*, fs::path>, 4> tools = {{
+            {"tools/jotverify.jots", jotverify_bin},
+            {"tools/jotlink.jots", jotlink_bin},
+            {"tools/jotopt.jots", jotopt_bin},
+            {"tools/jotc_rv64.jots", jotc_rv64_bin},
+        }};
+        for (const auto& [src_rel, dst] : tools) {
+            auto [rb, ob] = quote_run(jotc2.string(), {(root / src_rel).string(), dst.string(), native_fmt});
+            check(rb == 0 && ob.contains("BUILT "), std::string("jotc2 failed to build ") + src_rel + ": " + ob);
+            make_exec(dst);
+            auto [rv, ov] = quote_run(jotc2.string(), {(root / src_rel).string(), "--verify"});
+            check(rv == 0 && ov.contains("VERIFIED "), std::string("jotc2 --verify failed on ") + src_rel + ": " + ov);
+        }
+        ++passed;
+    }
+
+    // 2. Pure-.jots CDCL SAT-SMT jotverify certifies all 3 new pure-.jots tools (0 refuted)
+    for (const char* src_rel : {"tools/jotlink.jots", "tools/jotopt.jots", "tools/jotc_rv64.jots"}) {
+        auto [rv, ov] = quote_run(jotverify_bin.string(), {(root / src_rel).string()});
+        check(rv == 0 && ov.contains("VERIFIED ") && ov.contains("0 refuted"),
+              std::string("pure-.jots jotverify failed on ") + src_rel + ": " + ov);
+        ++passed;
+    }
+
+    // 3. Pure-.jots jotlink: compositional Merkle DAG verification + adversarial cycle & unknown-node rejection
+    {
+        auto [r0, o0] = quote_run(jotlink_bin.string(), {(root / "examples/comp_rt_pipeline.jotg").string(), "--json"});
+        check(r0 == 0 && o0.contains("\"schema\":\"JOT-COMP-CERT/1\"") && o0.contains("\"toolchain\":\"pure-jots\"") &&
+                  o0.contains("\"verdict\":\"VERIFIED\"") && o0.contains("\"nodes\":3") &&
+                  o0.contains("\"edges\":2") && o0.contains("\"acyclic\":true"),
+              "pure-.jots jotlink comp_rt_pipeline.jotg failed: " + o0);
+
+        const fs::path cyc_path = tmp / "cycle.jotg";
+        const std::string cyc_txt =
+            "@graph cyc\n"
+            "@node a " + (root / "examples/axpy_f32.jots").string() + "\n"
+            "@node b " + (root / "examples/dot_f64.jots").string() + "\n"
+            "@edge a -> b\n"
+            "@edge b -> a\n";
+        {
+            std::ofstream f(cyc_path);
+            f << cyc_txt;
+        }
+        auto [rc, oc] = quote_run(jotlink_bin.string(), {cyc_path.string()});
+        check(rc == 1 && oc.contains("REJECTED") && oc.contains("cycle_detected"),
+              "pure-.jots jotlink must reject cyclic graph: " + oc);
+
+        const fs::path bad_edge = tmp / "bad_edge.jotg";
+        {
+            std::ofstream f(bad_edge);
+            f << "@graph be\n@node a " << (root / "examples/axpy_f32.jots").string() << "\n@edge a -> ghost\n";
+        }
+        auto [re, oe] = quote_run(jotlink_bin.string(), {bad_edge.string()});
+        check(re == 1 && oe.contains("REJECTED") && oe.contains("unknown_edge_node"),
+              "pure-.jots jotlink must reject unknown edge target: " + oe);
+        ++passed;
+    }
+
+    // 4. Pure-.jots jotopt: proof-carrying @wave DSE with SHA-256 invariant L0 @axiom + independent Stage 0 verification
+    {
+        const fs::path opt_out = tmp / "opt_dsp_pure.jots";
+        auto [ro, oo] = quote_run(jotopt_bin.string(),
+                                  {(root / "examples/opt_redundant_dsp.jots").string(), "--write", opt_out.string(), "--json"});
+        check(ro == 0 && oo.contains("\"schema\":\"JOT-SUPEROPT/1\"") && oo.contains("\"toolchain\":\"pure-jots\"") &&
+                  oo.contains("\"verdict\":\"VERIFIED\"") && oo.contains("\"eliminated\":5"),
+              "pure-.jots jotopt failed on opt_redundant_dsp.jots: " + oo);
+
+        const UnitIR opt_ir = load_with_imports(opt_out);
+        const auto opt_irv = verify_ir(opt_ir);
+        check(opt_irv.ok, "optimized unit from pure-.jots jotopt failed verify_ir");
+        auto opt_cu = compile_wave_unit(opt_ir);
+        check(opt_cu.has_value(), "optimized unit from pure-.jots jotopt failed compile_wave_unit");
+        const auto opt_cert = certify_unit(opt_ir, opt_cu->kernel.code, opt_cu->fn_spans);
+        check(opt_cert.verified, "optimized unit from pure-.jots jotopt failed JOT-CERT/6");
+        const auto opt_hv = verify_hybrid(opt_ir, opt_cu->kernel.code, opt_cert);
+        check(opt_hv.verified, "optimized unit from pure-.jots jotopt failed JOT-HYBRID/8");
+        ++passed;
+    }
+
+    // 5. Pure-.jots jotc_rv64: emit EM_RISCV ELF64 (.o) with RVV 1.0 VLA (m2/tu/mu), cross-verify with Stage 0 TCB,
+    //    and on Linux execute LIVE on qemu-riscv64 across VLEN=128/256/512 with 0-ULP bit-exact parity!
+    auto extract_elf_text = [&](const fs::path& obj_path) -> std::vector<uint8_t> {
+        const auto b = read_bytes(obj_path);
+        check(b.size() >= 128 && b[0] == 0x7F && b[1] == 'E' && b[2] == 'L' && b[3] == 'F', "valid ELF64 magic");
+        uint16_t e_type = 0, e_machine = 0;
+        uint32_t e_flags = 0;
+        uint64_t e_shoff = 0;
+        std::memcpy(&e_type, b.data() + 16, 2);
+        std::memcpy(&e_machine, b.data() + 18, 2);
+        std::memcpy(&e_shoff, b.data() + 40, 8);
+        std::memcpy(&e_flags, b.data() + 48, 4);
+        check(e_type == 1 && e_machine == 243 && e_flags == 4, "EM_RISCV (243) ET_REL EF_RISCV_FLOAT_ABI_DOUBLE");
+        check(e_shoff + 2 * 64 <= b.size(), "valid section headers");
+        uint64_t sh_off = 0, sh_sz = 0;
+        std::memcpy(&sh_off, b.data() + e_shoff + 64 + 24, 8);
+        std::memcpy(&sh_sz, b.data() + e_shoff + 64 + 32, 8);
+        check(sh_off == 64 && sh_sz > 0 && sh_off + sh_sz <= b.size(), ".text section bounds");
+        return std::vector<uint8_t>(b.begin() + std::ptrdiff_t(sh_off), b.begin() + std::ptrdiff_t(sh_off + sh_sz));
+    };
+
+    const fs::path obj_axpy = tmp / "pure_axpy.o";
+    const fs::path obj_dot = tmp / "pure_dot.o";
+    const fs::path obj_fnv = tmp / "pure_fnv.o";
+    {
+        auto [r1, o1] = quote_run(jotc_rv64_bin.string(), {(root / "examples/axpy_f32.jots").string(), "-o", obj_axpy.string(), "--json"});
+        check(r1 == 0 && o1.contains("\"schema\":\"JOT-RV64-CERT/1\"") && o1.contains("\"toolchain\":\"pure-jots\"") &&
+                  o1.contains("\"verdict\":\"VERIFIED\"") && o1.contains("\"rvv_insts\":5"),
+              "pure-.jots jotc_rv64 axpy_f32 failed: " + o1);
+        auto [r2, o2] = quote_run(jotc_rv64_bin.string(), {(root / "examples/dot_f64.jots").string(), "-o", obj_dot.string(), "--json"});
+        check(r2 == 0 && o2.contains("\"verdict\":\"VERIFIED\"") && o2.contains("\"rvv_insts\":8"),
+              "pure-.jots jotc_rv64 dot_f64 failed: " + o2);
+        auto [r3, o3] = quote_run(jotc_rv64_bin.string(), {(root / "examples/fnv1a_hash_u8.jots").string(), "-o", obj_fnv.string(), "--json"});
+        check(r3 == 0 && o3.contains("\"verdict\":\"VERIFIED\""),
+              "pure-.jots jotc_rv64 fnv1a_hash_u8 failed: " + o3);
+        ++passed;
+    }
+
+    const auto code_axpy = extract_elf_text(obj_axpy);
+    const auto code_dot = extract_elf_text(obj_dot);
+    const auto code_fnv = extract_elf_text(obj_fnv);
+    const auto c1 = rv64::verify_rv64_machine_code(code_axpy, Digest{});
+    const auto c2 = rv64::verify_rv64_machine_code(code_dot, Digest{});
+    const auto c3 = rv64::verify_rv64_machine_code(code_fnv, Digest{});
+    {
+        // Independent Stage 0 JOT-RV64-CERT/1 TCB cross-check on pure-.jots generated RV64+RVV machine code
+        check(c1.verified && c1.rvv_inst_count >= 5, "Stage 0 TCB rejected pure-.jots axpy_f32 RV64 code: " +
+                  (c1.diagnostics.empty() ? std::string{} : c1.diagnostics[0].message));
+        check(c2.verified && c2.rvv_inst_count >= 7, "Stage 0 TCB rejected pure-.jots dot_f64 RV64 code: " +
+                  (c2.diagnostics.empty() ? std::string{} : c2.diagnostics[0].message));
+        check(c3.verified && c3.inst_count == 31, "Stage 0 TCB rejected pure-.jots fnv1a_hash_u8 RV64 code: " +
+                  (c3.diagnostics.empty() ? std::string{} : c3.diagnostics[0].message));
+        ++passed;
+    }
+
+    bool live_qemu_rv64 = false;
+    int live_vlen_runs = 0;
+#ifndef _WIN32
+    const std::string qemu_rv = find_on_path("qemu-riscv64");
+    if (!qemu_rv.empty()) {
+        auto run_rv_live = [&](const char* name, const rv64::Rv64Certificate& cert, const std::vector<uint8_t>& rv_code,
+                               const cross_isa::HarnessSpec& spec, const char* cpu_flags) -> cross_isa::HarnessResult {
+            const auto himg = cross_isa::emit_rv64_qemu_harness(cert, rv_code, spec);
+            check(himg.has_value(), std::string("emit_rv64_qemu_harness failed for ") + name);
+            const fs::path exe = tmp / (std::string("live_pure_") + name);
+            write_bytes(exe, himg->elf_bytes);
+            make_exec(exe);
+            const fs::path out_bin = tmp / (std::string("live_pure_") + name + ".out");
+            const std::string cmd = std::format("\"{}\" -cpu {} \"{}\" > \"{}\" 2>&1",
+                                                qemu_rv, cpu_flags, exe.string(), out_bin.string());
+            const auto [rc, err_out] = run_cmd_capture(cmd);
+            check(rc == 0, std::format("qemu-riscv64({}) failed for pure-.jots {} (rc={}): {}", cpu_flags, name, rc, err_out));
+            const auto raw = read_bytes(out_bin);
+            const auto parsed = cross_isa::parse_harness_stdout(*himg, spec, raw);
+            check(parsed.has_value(), std::string("parse_harness_stdout failed for ") + name);
+            ++live_vlen_runs;
+            return *parsed;
+        };
+
+        // axpy_f32 across VLEN=128, 256, 512
+        {
+            constexpr size_t N = 29;
+            std::vector<float> X(N), Y(N), Yref(N);
+            const float alpha = 2.25f;
+            for (size_t i = 0; i < N; ++i) {
+                X[i] = float(int(i) - 10) * 0.5f;
+                Y[i] = float(i) * 0.25f + 1.0f;
+                Yref[i] = std::fmaf(alpha, X[i], Y[i]);
+            }
+            cross_isa::HarnessSpec sp;
+            sp.gargs[0] = N;
+            sp.fargs[0] = 0xFFFFFFFF00000000ULL | uint64_t(std::bit_cast<uint32_t>(alpha));
+            cross_isa::HarnessBuf bx, by;
+            bx.gpr_slot = 1; bx.byte_len = N * 4; bx.init_bytes.resize(N * 4);
+            by.gpr_slot = 2; by.byte_len = N * 4; by.init_bytes.resize(N * 4);
+            std::memcpy(bx.init_bytes.data(), X.data(), N * 4);
+            std::memcpy(by.init_bytes.data(), Y.data(), N * 4);
+            sp.bufs = {bx, by};
+            for (const char* cpu : {"rv64,v=true,vlen=128", "rv64,v=true,vlen=256", "rv64,v=true,vlen=512"}) {
+                const auto res = run_rv_live("axpy_f32", c1, code_axpy, sp, cpu);
+                for (size_t i = 0; i < N; ++i) {
+                    uint32_t got = 0;
+                    std::memcpy(&got, res.out_bufs[1].data() + i * 4, 4);
+                    check(got == std::bit_cast<uint32_t>(Yref[i]),
+                          std::format("pure-.jots jotc_rv64 axpy_f32 {} [{}] mismatch", cpu, i));
+                }
+            }
+        }
+        // dot_f64 across VLEN=128, 256, 512 (ordered vfredosum.vs -> 0-ULP bit-exact!)
+        {
+            constexpr size_t N = 19;
+            std::vector<double> A(N), B(N);
+            double ref = 0.0;
+            for (size_t i = 0; i < N; ++i) {
+                A[i] = double(int(i) - 7) * 0.125;
+                B[i] = double(i + 1) * 0.25;
+                ref += A[i] * B[i];
+            }
+            cross_isa::HarnessSpec sp;
+            sp.gargs[0] = N;
+            cross_isa::HarnessBuf ba, bb;
+            ba.gpr_slot = 1; ba.byte_len = N * 8; ba.init_bytes.resize(N * 8);
+            bb.gpr_slot = 2; bb.byte_len = N * 8; bb.init_bytes.resize(N * 8);
+            std::memcpy(ba.init_bytes.data(), A.data(), N * 8);
+            std::memcpy(bb.init_bytes.data(), B.data(), N * 8);
+            sp.bufs = {ba, bb};
+            for (const char* cpu : {"rv64,v=true,vlen=128", "rv64,v=true,vlen=256", "rv64,v=true,vlen=512"}) {
+                const auto res = run_rv_live("dot_f64", c2, code_dot, sp, cpu);
+                check(res.out_fpr == std::bit_cast<uint64_t>(ref),
+                      std::format("pure-.jots jotc_rv64 dot_f64 {} mismatch", cpu));
+            }
+        }
+        // fnv1a_hash_u8
+        {
+            const std::string msg = "jot-v0.2.7-pure-jots-riscv64-rvv1.0!";
+            uint64_t h = 14695981039346656037ULL;
+            for (unsigned char c : msg) {
+                h ^= uint64_t(c);
+                h *= 1099511628211ULL;
+            }
+            cross_isa::HarnessSpec sp;
+            sp.gargs[0] = msg.size();
+            cross_isa::HarnessBuf bm;
+            bm.gpr_slot = 1; bm.byte_len = msg.size();
+            bm.init_bytes.assign(msg.begin(), msg.end());
+            sp.bufs = {bm};
+            const auto res = run_rv_live("fnv1a_hash_u8", c3, code_fnv, sp, "rv64,v=true,vlen=128");
+            check(res.out_gpr == h, "pure-.jots jotc_rv64 fnv1a_hash_u8 hash mismatch");
+        }
+        live_qemu_rv64 = true;
+        ++passed;
+    }
+#endif
+
+    std::printf("[7.13/v0.2.7] %d passed, 0 failed (Zero-C++ jotc2 -> jotlink/jotopt/jotc_rv64 + Pure jotverify 0-refuted + Live qemu-riscv64=%s,%d runs)\n",
+                passed, live_qemu_rv64 ? "LIVE PASS" : "build-only", live_vlen_runs);
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -4330,6 +4649,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(84, "v0.2.6 Bare-Metal jot OS v6 on Live QEMU SLIRP: Real VirtIO-net Split-Virtqueue RX/TX DMA (ARP + ICMP Ping)", [] {
         test_phase_7_12_v026();
+    });
+    suite(85, "v0.2.7 Pure-.jots Self-Hosted Next-Gen Tools (jotlink, jotopt, jotc_rv64) + Live qemu-riscv64 RVV Parity", [] {
+        test_phase_7_13_v027();
     });
 }
 

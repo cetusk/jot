@@ -74,7 +74,7 @@ rm -f "${TMP}/jot_genesis" "${TMP}/jotc1" "${TMP}/jotc3" "${TMP}/jotc2.exe" "${T
 [[ ! -e "${TMP}/jot_genesis" && ! -e "${TMP}/jotc1" ]] || fail "jot_genesis or jotc1 still exists"
 echo "[pure] jot_genesis and jotc1 deleted: everything from here on is .jots"
 
-for t in jotfmt jotview jotverify jotbuild jothybrid jotc_ptx jotc_arm64 jotc_wasm; do
+for t in jotfmt jotview jotverify jotbuild jothybrid jotc_ptx jotc_arm64 jotc_wasm jotlink jotopt jotc_rv64; do
     step "BUILT " "${PURE}/jotc2" "tools/${t}.jots" "${PURE}/${t}" elf-exe
 done
 # A unit with proc takes no --net-loopback-only (aot.exe_policy): jottest itself connects to 127.0.0.1 only.
@@ -124,6 +124,6 @@ if [[ -n "${OUT}" ]]; then
         [[ "${name}" != jotc2 ]] || name=jotc
         cp -f "${f}" "${OUT}/${name}"
     done
-    echo "[pure] jotc and fourteen tools -> ${OUT}"
+    echo "[pure] jotc and seventeen tools -> ${OUT}"
 fi
-echo "[pure] OK: fixed point reached from jot_genesis, fifteen pure-.jots programs, ${verdict}"
+echo "[pure] OK: fixed point reached from jot_genesis, eighteen pure-.jots programs, ${verdict}"

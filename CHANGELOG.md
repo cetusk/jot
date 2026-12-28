@@ -6,6 +6,23 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.2.7] - 2026-12-28 — Pure-`.jots` Self-Hosted Next-Gen Toolchain (`jotlink`, `jotopt`, `jotc_rv64`) & Zero-C++ Live `qemu-riscv64` Parity
+
+`v0.2.7` advances `jot` toward 100% self-hosted independence by implementing three flagship next-generation tools directly in pure `.jots`—compiled and certified by the zero-C++ Stage 1 compiler `jotc2` (18 pure-`.jots` programs total, zero C++, zero LLVM, zero linker)—and proving that RISC-V 64 + RVV 1.0 (`LMUL=m2, tu, mu`) machine code emitted by pure-`.jots` `jotc_rv64` executes live and bit-exact on official `qemu-riscv64 10.1.2` across `VLEN=128/256/512`.
+
+### Highlights
+
+- **Pure-`.jots` Compositional Merkle DAG Proof Linker (`tools/jotlink.jots`)**:
+  Implements `JOT-COMP-CERT/1` in pure `.jots` (`@import "lib/crypto.jots"`, `"lib/strconv.jots"`): parses `@graph` / `@node` / `@edge` manifests, resolves relative (`../`) and absolute paths safely across Windows & Linux, verifies structural `@unit`/`@axiom`/`@wave`/`@silicon` contracts, runs Kahn's topological cycle detection (failing closed with `cycle_detected` / `unknown_edge_node`), and computes SHA-256 node digests + compositional Merkle root (`--json` supported). Certified by Stage 0 `JOT-CERT/6` + `JOT-HYBRID/8` AND pure-`.jots` CDCL SAT-SMT `jotverify` (`68 proved, 0 refuted`).
+- **Pure-`.jots` Proof-Carrying `@wave` Superoptimizer (`tools/jotopt.jots`)**:
+  Implements `JOT-SUPEROPT/1` in pure `.jots`: hashes `L0 @axiom` before and after transformation with constant-time `crypto_ct_eq`, runs iterative fixed-point dead SSA statement elimination inside `@wave` while preserving all side-effecting calls (`cap.*`, `call.*`, `store.*`), supports `--write <out.jots>` and `--json`, and reduces `examples/opt_redundant_dsp.jots` (`35 -> 30` lines, `eliminated=5`) with Stage 0 `JOT-HYBRID/8` independently confirming the rewritten unit `VERIFIED`. Certified by pure-`.jots` `jotverify` (`54 proved, 0 refuted`).
+- **Pure-`.jots` Zero-LLVM RISC-V 64 (`RV64GC` + `RVV 1.0`) Compiler & TCB (`tools/jotc_rv64.jots`)**:
+  Emits genuine VLA `RVV 1.0` (`LMUL=m2, tu, mu`) and scalar `RV64IM` machine code (`axpy_f32`, `dot_f64` with ordered `vfredosum.vs`, `fnv1a_hash_u8`), verifies every emitted word with an independent pure-`.jots` `JOT-RV64-CERT/1` Minimal TCB decoder (forbidding `ecall`/`ebreak`, indirect `jalr`, invalid `vset*vli`), and emits zero-linker `EM_RISCV` (`e_machine=243`, `EF_RISCV_FLOAT_ABI_DOUBLE=4`) ELF64 `ET_REL` (`.o`) objects with `.text`, `.note.jot.cert`, `.symtab`, `.strtab`, and `.shstrtab`. Certified by pure-`.jots` `jotverify` (`60 proved, 0 refuted`).
+- **Zero-C++ Pure Bootstrap Expansion (`scripts/bootstrap_pure.{ps1,sh}` & Suite 58 / 85)**:
+  Expanded the zero-C++ bootstrap and official release artifacts from 15 to **18 pure-`.jots` programs** while keeping `jotc2 == jotc3` cross-OS fixed points bit-identical (`pe-exe: a72036de...`, `elf-exe: 20c3272a...`). Added adversarial **Suite 85** (`kTotalSuites = 85`), passing Windows MSVC `/W4 /WX` (Suite 85 + Suite 58 `148/148 PASS`, 0 warnings) and Linux GCC 14.3.0 `-Wall -Wextra -Werror` (**Suite 85 `9/9 PASS` including 7 LIVE `qemu-riscv64 10.1.2` runs across `VLEN=128/256/512` bit-exact** + `bootstrap_pure.sh`, 0 warnings).
+
+---
+
 ## [v0.2.6] - 2026-12-28 — Bare-Metal `jot OS v6` on Live QEMU SLIRP: Real VirtIO-net Legacy PCI Split-Virtqueue RX/TX DMA (ARP + ICMP Ping)
 
 `v0.2.6` completes the core bare-metal hardware I/O triad for `jot`'s zero-linker microkernel (`--format elf-kernel`): **storage** (`v0.2.4` VirtIO-blk DMA), **graphics** (`v0.2.4` Bochs VBE LFB), and now **live Ethernet networking** via real **VirtIO-net legacy PCI split-virtqueue RX/TX DMA**—demonstrating pure-`.jots` ARP resolution and IPv4/ICMP Echo Request-Reply (PING) live against QEMU 10.1.2's SLIRP router (`10.0.2.15 ↔ 10.0.2.2`) with zero C, zero libc, zero linker, and full 3-tier `JOT-CERT/6` + `JOT-HYBRID/8` verification.
