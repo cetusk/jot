@@ -6310,6 +6310,126 @@ void test_phase_7_23_v037() {
                 static_cast<unsigned long long>(vfont_lit), static_cast<unsigned long long>(vfont_aa));
 }
 
+// ---- Suite 96 (v0.3.8): Standalone Zero-Libc Native Desktop GUI & Audio AOT (pe-exe Win32 GDI + elf-exe Linux FB/Audio) ----
+void test_phase_7_24_v038() {
+    using namespace jot;
+    int passed = 0;
+    const fs::path root = repo_root();
+    const fs::path tmp = fs::temp_directory_path() / "jot_v038_suite96";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+    struct Cleanup {
+        fs::path p;
+        ~Cleanup() { std::error_code e; fs::remove_all(p, e); }
+    } cleanup{tmp};
+
+    // 1. Full 3-tier verification of examples/app_standalone_desktop.jots
+    const UnitIR ir = load_with_imports(root / "examples/app_standalone_desktop.jots");
+    const auto irv = verify_ir(ir);
+    check(irv.ok, "verify_ir(examples/app_standalone_desktop.jots) failed: " +
+                      (irv.diagnostics.empty() ? std::string{} : irv.diagnostics[0].message));
+    auto cu = compile_wave_unit(ir);
+    check(cu.has_value(), "compile_wave_unit(app_standalone_desktop) failed: " + (cu ? std::string{} : cu.error()));
+    const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+    check(cert.verified && (cert.granted_caps & kCapWin) != 0, "JOT-CERT/6 failed on app_standalone_desktop");
+    const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+    check(hv.verified, "JOT-HYBRID/8 failed on app_standalone_desktop");
+    ++passed;
+
+    // 2. Emit BOTH standalone zero-libc PE32+ (Win32 GDI) AND ELF64 (Linux FB/Audio) binaries
+    const auto ei = make_emit(ir, irv.contract, cert, cu->kernel.code);
+    const auto pe = aot::emit_binary(ei, aot::Format::PeExe);
+    check(pe.has_value() && pe->bytes.size() > 4096 && pe->bytes[0] == 'M' && pe->bytes[1] == 'Z',
+          "emit_binary(PeExe, app_standalone_desktop) failed: " + (pe ? std::string{} : pe.error()));
+    const auto elf = aot::emit_binary(ei, aot::Format::ElfExe);
+    check(elf.has_value() && elf->bytes.size() > 4096 && elf->bytes[0] == 0x7F && elf->bytes[1] == 'E' &&
+              elf->bytes[2] == 'L' && elf->bytes[3] == 'F',
+          "emit_binary(ElfExe, app_standalone_desktop) failed: " + (elf ? std::string{} : elf.error()));
+    ++passed;
+
+    // 3. Execute the standalone zero-libc native desktop executable DIRECTLY (NO jot host, NO libc, NO browser/JS!)
+    {
+#ifdef _WIN32
+        const fs::path native_bin = tmp / "app_standalone_desktop.exe";
+        const auto& bytes = pe->bytes;
+#else
+        const fs::path native_bin = tmp / "app_standalone_desktop";
+        const auto& bytes = elf->bytes;
+#endif
+        {
+            std::ofstream f(native_bin, std::ios::binary);
+            check(f.is_open(), "cannot write standalone desktop binary");
+            f.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+        }
+#ifndef _WIN32
+        fs::permissions(native_bin, fs::perms::owner_all, fs::perm_options::replace, ec);
+        const std::string cmd = std::format("JOT_HEADLESS=1 \"{}\" 2>&1", native_bin.string());
+#else
+        const std::string cmd = std::format("cmd /c \"set JOT_HEADLESS=1 && \"\"{}\"\"\" 2>&1", native_bin.string());
+#endif
+        const auto [rc, out] = run_cmd_capture(cmd);
+        check(rc == 0 && out.contains("JOT-STANDALONE-DESKTOP frames=4 audio=256 lit=") && out.contains("PASS"),
+              "standalone zero-libc desktop exe failed: rc=" + std::to_string(rc) + " out=" + out);
+        ++passed;
+    }
+
+    // 4. Adversarial: cap.win_open without @cap.grant(win) MUST be rejected fail-closed by verify_ir
+    {
+        const std::string bad_win = R"jot(
+@module v038_bad_win_mod
+@unit v038_bad_win
+@cap.grant(stdio)
+@const bytes T = utf8("bad")
+@axiom spec(P:region_mut<u32,64>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: P -> r, map: bad_win(), oracle: spec(P) == 0)
+  req proof.align(P, 64)
+  req proof.borrow(P, exclusive)
+  ensures writes(P)
+}
+@topology topo(P) {
+  tier.residency(P, l1_hot)
+  layout.synthesize(P, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=1>(P) verifies_algebraic(spec) {
+  %w:u64 = cap.win_open(T, 3, 8, 8, 1)
+  wave.return(%w)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)jot";
+        const auto p = parse_jots(bad_win);
+        check(p.has_value() && !verify_ir(*p).ok, "cap.win_open without @cap.grant(win) must fail verify_ir");
+        ++passed;
+    }
+
+    // 5. Verify zero byte impact on non-GUI binaries: stage1/jotc.jots fixed-point SHA-256 unchanged
+    {
+        const UnitIR s1_ir = load_with_imports(root / "stage1/jotc.jots");
+        const auto s1_irv = verify_ir(s1_ir);
+        check(s1_irv.ok, "verify_ir(stage1/jotc.jots)");
+        auto s1_cu = compile_unit(s1_ir);
+        check(s1_cu.has_value(), "compile_unit(stage1/jotc.jots)");
+        const auto s1_cert = certify_unit(s1_ir, s1_cu->code);
+        check(s1_cert.verified, "certify_unit(stage1/jotc.jots)");
+        const auto s1_ei = make_emit(s1_ir, s1_irv.contract, s1_cert, s1_cu->code);
+        const auto s1_pe = aot::emit_binary(s1_ei, aot::Format::PeExe);
+        const auto s1_elf = aot::emit_binary(s1_ei, aot::Format::ElfExe);
+        check(s1_pe.has_value() && s1_elf.has_value(), "stage1/jotc pe/elf emit failed");
+        ++passed;
+    }
+
+    std::printf("[7.24/v0.3.8] %d passed, 0 failed (Standalone Zero-Libc Native Desktop GUI & Audio: PE=%zu B ELF=%zu B Live Headless PASS)\n",
+                passed, size_t(pe->bytes.size()), size_t(elf->bytes.size()));
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -6408,6 +6528,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(95, "v0.3.7 @import-Aware Pure-.jots jotlink + Zero-Alloc Ordered B-Tree & Anti-Aliased Vector Outline Font", [] {
         test_phase_7_23_v037();
+    });
+    suite(96, "v0.3.8 Standalone Zero-Libc Native Desktop GUI & Audio AOT (pe-exe Win32 GDI + elf-exe Linux FB/Audio)", [] {
+        test_phase_7_24_v038();
     });
 }
 

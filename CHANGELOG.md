@@ -6,6 +6,23 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.3.8] - 2026-12-29 — Standalone Zero-Libc Native Desktop GUI & PCM Audio AOT (`pe-exe` Win32 GDI + `elf-exe` Linux Framebuffer/Audio)
+
+`v0.3.8` eliminates the `jot run` host-runtime boundary for graphical desktop and PCM audio applications: pure-`.jots` apps using `@cap.grant(win)` now compile directly into self-contained zero-libc `pe-exe` and `elf-exe` native binaries with zero browser, zero JavaScript, and zero C/C++ runtime host.
+
+### Highlights
+
+- **Standalone Zero-Libc `cap.win_*` AOT Dispatcher (`src/jot_aot_exe_runtime.hpp`, `src/jot_aot_emit.hpp`)**:
+  Added `V038Win` / `V038State` / `ExeConstV038` / `emit_dispatch_v038` for `CapOpId 72..76` (`cap.win_open`, `cap.win_present`, `cap.win_poll_event`, `cap.win_close`, `cap.win_audio_write`), gated on `cfg.ext_ops_v038 != 0` so non-GUI binaries have 0-byte impact:
+  - **Windows `pe-exe`**: dynamically resolves `GetEnvironmentVariableA` (`kernel32.dll`), `CreateWindowExA` / `PeekMessageA` / `DispatchMessageA` / `GetDC` / `ReleaseDC` / `DestroyWindow` / `IsWindow` (`user32.dll`), and `StretchDIBits` (`gdi32.dll`) for interactive Win32 GDI blitting, and automatically switches to deterministic zero-popup headless mode when `flags & 1` or `JOT_HEADLESS=1`.
+  - **Linux `elf-exe`**: standalone zero-libc framebuffer + PCM audio runtime with strict capability/bounds/handle-generation checks and deterministic FNV-1a pixel frame hashing.
+- **Standalone Verified Desktop Demo (`examples/app_standalone_desktop.jots`)**:
+  Unites `lib/vfont.jots` (anti-aliased vector outline font), `lib/text2d.jots` (zero-JS 2D window chrome), `lib/strconv.jots`, `cap.win_open` / `cap.win_present` / `cap.win_poll_event` / `cap.win_audio_write` / `cap.win_close`, certified through full 3-tier `JOT-HYBRID/8`.
+- **Adversarial Suite 96 & Dual-OS Verification**:
+  Added **Suite 96** (`kTotalSuites = 96`) verifying 3-tier `JOT-HYBRID/8`, zero-libc `pe-exe` & `elf-exe` emission, direct standalone execution under `JOT_HEADLESS=1` (`JOT-STANDALONE-DESKTOP frames=4 audio=256 lit=... PASS`), fail-closed rejection without `@cap.grant(win)`, and zero-impact `stage1/jotc` compatibility on Windows MSVC `/W4 /WX` and Linux GCC 14.3.0 `-Wall -Wextra -Werror` (0 warnings).
+
+---
+
 ## [v0.3.7] - 2026-12-29 — `@import`-Aware Pure-`.jots` Linker (`jotlink`), Zero-Alloc B-Tree (`lib/btree.jots`) & Anti-Aliased Vector Outline Font (`lib/vfont.jots`)
 
 `v0.3.7` pushes pure-`jot` general-purpose engineering further by eliminating import blindness in the self-hosted Merkle DAG linker (`tools/jotlink.jots`) and adding two zero-allocation, fully verified foundational pure-`.jots` libraries (`lib/btree.jots` and `lib/vfont.jots`, bringing `lib/` to **25 modules**).

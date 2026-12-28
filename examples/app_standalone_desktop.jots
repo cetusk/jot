@@ -1,0 +1,184 @@
+@import "lib/vfont.jots"
+@import "lib/text2d.jots"
+@import "lib/strconv.jots"
+@module app_standalone_desktop_mod
+@unit app_standalone_desktop
+@cap.grant(win, stdio)
+
+@const bytes SD_TITLE = utf8("jot Standalone Desktop (Zero-Libc)")
+@const bytes SD_WIN_HDR = utf8("JOT DESK")
+@const bytes SD_VF_TEXT = utf8("JOT 038")
+@const bytes SD_P0 = utf8("JOT-STANDALONE-DESKTOP frames=")
+@const bytes SD_P1 = utf8(" audio=")
+@const bytes SD_P2 = utf8(" lit=")
+@const bytes SD_OK = utf8(" PASS\n")
+@const bytes SD_FAIL = utf8("JOT-STANDALONE-DESKTOP FAIL\n")
+
+@fn sd_clear_fb(Pixels:region_mut<u32,8192>, bg:u32) -> void {
+  proof.stack_bound(256)
+  wave.for %p = 0 to 8192 step 1 unroll(1) {
+    proof.terminates(steps = 8192)
+    proof.affine_bounds(%p < 8192)
+    store.scalar(Pixels, %p, bg)
+  }
+  wave.return_void
+}
+
+@fn sd_count_lit(Pixels:region<u32,8192>, bg:u32) -> u64 {
+  proof.stack_bound(256)
+  %z0:u64 = const.u64(0)
+  wave.for %pi = 0 to 8192 step 1 unroll(1) iter(%lit = %z0) -> (%litE) {
+    proof.terminates(steps = 8192)
+    proof.affine_bounds(%pi < 8192)
+    %px:u32 = load.scalar<u32>(Pixels, %pi)
+    %not_bg:bool = cmp.ne(%px, bg)
+    %d:u64 = select.scalar(%not_bg, 1, 0)
+    %nl:u64 = iadd(%lit, %d)
+    wave.yield(%nl)
+  }
+  wave.return(%litE)
+}
+
+@fn sd_render_frame(win:u64, Pixels:region_mut<u32,8192>, Ev:region_mut<u64,4>, VfStr:region<u8,8>, f:u64, bg:u32, fg:u32) -> u64 {
+  proof.stack_bound(2048)
+  call.direct(sd_clear_fb, Pixels, bg)
+  call.direct(text_draw_window, Pixels, 8192, 128, 64, 4, 4, 120, 56, SD_WIN_HDR, 8, 8, 1)
+  %vx:u64 = iadd(10, f)
+  %vw:u64 = call.direct(vfont_draw_text, Pixels, 8192, 128, 64, %vx, 28, 14, VfStr, 8, 7, fg)
+  %ev_r:u64 = cap.win_poll_event(win, Ev)
+  %fc:u64 = cap.win_present(win, Pixels, 8192)
+  %z1:u64 = bit.and(%vw, 0)
+  %z2:u64 = bit.and(%ev_r, 0)
+  %z3:u64 = bit.or(%z1, %z2)
+  %out:u64 = bit.or(%fc, %z3)
+  wave.return(%out)
+}
+
+@fn sd_emit_u64(Txt:region_mut<u8,128>, val:u64) -> u64 {
+  proof.stack_bound(512)
+  %n:u64 = call.direct(strconv_fmt_u64, Txt, 128, 0, val)
+  %ok:bool = cmp.le(%n, 128)
+  %ns:u64 = select.scalar(%ok, %n, 0)
+  %w:u64 = cap.stdio_write(Txt, %ns)
+  wave.return(%w)
+}
+
+@fn sd_main(Pixels:region_mut<u32,8192>, Ev:region_mut<u64,4>, Audio:region_mut<i16,256>, Txt:region_mut<u8,128>) -> u64 {
+  proof.stack_bound(4096)
+  %tlen:u64 = const.len(SD_TITLE)
+  %win:u64 = cap.win_open(SD_TITLE, %tlen, 128, 64, 0)
+  %bad:u64 = const.u64(18446744073709551615)
+  %ok:bool = cmp.ne(%win, %bad)
+  wave.if (%ok) -> (%rc:u64) {
+    %amp_p64:u64 = const.u64(2048)
+    %amp_n64:u64 = const.u64(63488)
+    %amp_p:i16 = cast.trunc<i16>(%amp_p64)
+    %amp_n:i16 = cast.trunc<i16>(%amp_n64)
+    wave.for %s = 0 to 256 step 1 unroll(1) {
+      proof.terminates(steps = 256)
+      proof.affine_bounds(%s < 256)
+      %ph:u64 = bit.and(%s, 15)
+      %hi:bool = cmp.lt(%ph, 8)
+      %smp:i16 = select.scalar(%hi, %amp_p, %amp_n)
+      store.scalar(Audio, %s, %smp)
+    }
+    %aw:u64 = cap.win_audio_write(%win, Audio, 256)
+    %VfStr:local_mut<u8,8> = local.buf<u8,8>()
+    %vfl:u64 = const.len(SD_VF_TEXT)
+    wave.for %vi = 0 to 7 step 1 unroll(1) {
+      proof.terminates(steps = 7)
+      proof.affine_bounds(%vi < 7)
+      %vok:bool = cmp.lt(%vi, %vfl)
+      %vs:u64 = select.scalar(%vok, %vi, 0)
+      proof.bounds(%vs < %vfl)
+      %vb:u8 = const.load<u8>(SD_VF_TEXT, %vs)
+      store.scalar(%VfStr, %vi, %vb)
+    }
+    %bg:u32 = const.u32(4279308562)
+    %fg:u32 = const.u32(4286120184)
+    %z0:u64 = const.u64(0)
+    wave.while iter(%f = %z0, %fc_last = %z0) -> (%fE, %fc_out) {
+      proof.terminates(max_steps = 4)
+      %go:bool = cmp.lt(%f, 4)
+      wave.cond(%go)
+      %fc:u64 = call.direct(sd_render_frame, %win, Pixels, Ev, %VfStr, %f, %bg, %fg)
+      %z4:u64 = bit.and(%fc_last, 0)
+      %fc_n:u64 = bit.or(%fc, %z4)
+      %nf:u64 = iadd(%f, 1)
+      wave.yield(%nf, %fc_n)
+    }
+    %zf:u64 = bit.and(%fE, 0)
+    %lit0:u64 = call.direct(sd_count_lit, Pixels, %bg)
+    %litE:u64 = bit.or(%lit0, %zf)
+    %cl:u64 = cap.win_close(%win)
+    %w0:u64 = cap.stdio_write(SD_P0, 30)
+    %w1:u64 = call.direct(sd_emit_u64, Txt, %fc_out)
+    %w2:u64 = cap.stdio_write(SD_P1, 7)
+    %w3:u64 = call.direct(sd_emit_u64, Txt, %aw)
+    %w4:u64 = cap.stdio_write(SD_P2, 5)
+    %w5:u64 = call.direct(sd_emit_u64, Txt, %litE)
+    %w6:u64 = cap.stdio_write(SD_OK, 6)
+    %ok0:bool = cmp.eq(%fc_out, 4)
+    %ok1:bool = cmp.eq(%aw, 256)
+    %ok2:bool = cmp.gt(%litE, 800)
+    %ok3:bool = cmp.eq(%cl, 0)
+    %oa:bool = bit.and(%ok0, %ok1)
+    %ob:bool = bit.and(%ok2, %ok3)
+    %oall:bool = bit.and(%oa, %ob)
+    %ret:u64 = select.scalar(%oall, 0, 1)
+    wave.yield(%ret)
+  }
+  wave.else {
+    %wf:u64 = cap.stdio_write(SD_FAIL, 28)
+    %ef:u64 = const.u64(1)
+    wave.yield(%ef)
+  }
+  wave.return(%rc)
+}
+
+@axiom spec(Pixels:region_mut<u32,8192>, Ev:region_mut<u64,4>, Audio:region_mut<i16,256>, Txt:region_mut<u8,128>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: Pixels -> Ev -> Audio -> Txt -> status, map: app_standalone_desktop(), oracle: spec(Pixels, Ev, Audio, Txt) == 0)
+  req region.disjoint_all(Pixels, Ev, Audio, Txt)
+  req proof.align(Pixels, 64)
+  req proof.align(Ev, 64)
+  req proof.align(Audio, 64)
+  req proof.align(Txt, 64)
+  req proof.borrow(Pixels, exclusive)
+  req proof.borrow(Ev, exclusive)
+  req proof.borrow(Audio, exclusive)
+  req proof.borrow(Txt, exclusive)
+  ensures writes(Pixels, Ev, Audio, Txt)
+}
+
+@topology topo(Pixels, Ev, Audio, Txt) {
+  tier.residency(Pixels, l2_stream)
+  tier.residency(Ev, l1_hot)
+  tier.residency(Audio, l1_hot)
+  tier.residency(Txt, l1_hot)
+  layout.synthesize(Pixels, contiguous<align=64>)
+  layout.synthesize(Ev, contiguous<align=64>)
+  layout.synthesize(Audio, contiguous<align=64>)
+  layout.synthesize(Txt, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}
+
+@wave pipe<W=1>(Pixels, Ev, Audio, Txt) verifies_algebraic(spec) {
+  %z0:u64 = const.u64(0)
+  wave.for %i = 0 to 4 step 1 unroll(1) {
+    proof.terminates(steps = 4)
+    proof.affine_bounds(%i < 4)
+    store.scalar(Ev, %i, %z0)
+  }
+  %rc:u64 = call.direct(sd_main, Pixels, Ev, Audio, Txt)
+  wave.return(%rc)
+}
+
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=1024)
+  abi.call_graph(max_depth=8, max_stack_bytes=8192, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

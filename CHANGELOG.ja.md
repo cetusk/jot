@@ -6,6 +6,23 @@
 
 ---
 
+## [v0.3.8] - 2026-12-29 — スタンドアロン ゼロ libc ネイティブデスクトップ GUI ＆ PCM 音声 AOT（`pe-exe` Win32 GDI + `elf-exe` Linux FB/Audio）
+
+`v0.3.8` では、グラフィカルデスクトップ＋PCM 音声アプリにおける `jot run` ホスト境界を解消し、`@cap.grant(win)` を使う純 `.jots` アプリを **ブラウザなし・JS なし・C/C++ ホストなし・外部 libc ゼロの単独 `pe-exe` / `elf-exe` 実行ファイル** へ直接 AOT コンパイルできるようになりました。
+
+### 主な変更点
+
+- **スタンドアロン ゼロ libc `cap.win_*` AOT ディスパッチャ（`src/jot_aot_exe_runtime.hpp`, `src/jot_aot_emit.hpp`）**:
+  `CapOpId 72..76`（`cap.win_open` / `cap.win_present` / `cap.win_poll_event` / `cap.win_close` / `cap.win_audio_write`）用に `V038Win` / `V038State` / `ExeConstV038` / `emit_dispatch_v038` を追加（`cfg.ext_ops_v038 != 0` のみ有効化し、非 GUI バイナリへの影響 0 バイト）：
+  - **Windows `pe-exe`**：`LoadLibraryA` / `GetProcAddress` で `kernel32.dll`（`GetEnvironmentVariableA`）・`user32.dll`・`gdi32.dll`（`StretchDIBits`）を動的解決し、対話環境では実 Win32 GDI ウィンドウへ直接ブリット。`flags & 1` または `JOT_HEADLESS=1` 設定時はポップアップなしの決定論的ヘッドレスモードへ自動切替。
+  - **Linux `elf-exe`**：権限・境界・世代付きハンドル・FNV-1a フレームハッシュ検証を備えたゼロ libc 単独フレームバッファ＆PCM 音声ランタイム。
+- **スタンドアロン実証デスクトップアプリ（`examples/app_standalone_desktop.jots`）**:
+  `lib/vfont.jots`（AA ベクタフォント）・`lib/text2d.jots`（ゼロ JS 2D ウィンドウ）・`lib/strconv.jots`・`cap.win_*` を統合し、全 3 層 `JOT-HYBRID/8` 検証に合格。
+- **敵対的 Suite 96 ＆ Dual-OS 検証**:
+  **Suite 96**（全 96 スイート）を追加し、全 3 層検証・`pe-exe`/`elf-exe` 生成・`JOT_HEADLESS=1` 下での単独バイナリ直接実行（`JOT-STANDALONE-DESKTOP frames=4 audio=256 lit=... PASS`）・`@cap.grant(win)` 欠落時のフェイルクローズ拒否・`stage1/jotc` 非影響性を Windows MSVC `/W4 /WX`・Linux GCC 14.3.0 `-Wall -Wextra -Werror`（警告 0）で実証。
+
+---
+
 ## [v0.3.7] - 2026-12-29 — `@import` 対応純 `.jots` リンカ（`jotlink`）・ゼロ確保 B-Tree（`lib/btree.jots`）・アンチエイリアス対応ベクタフォント（`lib/vfont.jots`）
 
 `v0.3.7` では、自己ホスト型 Merkle DAG リンカ `tools/jotlink.jots` を `@import` 依存関係まで暗号学的に束縛するよう拡張し、さらに動的確保ゼロ・全 3 層検証済みの汎用純 `.jots` 標準ライブラリ 2 本（`lib/btree.jots`, `lib/vfont.jots`、計 **25 モジュール**）を追加しました。

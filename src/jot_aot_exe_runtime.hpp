@@ -149,6 +149,7 @@ struct ExeConfig {
     uint64_t ext_ops_hi = 0;                 // Phase 4.10C: bit k - 64 set: the unit uses CapOpId k (64..71)
     uint64_t ext_ops_v016 = 0;               // v0.1.6: bit k - 77 set: the unit uses CapOpId k (77..82: mmap + atomic)
     uint64_t ext_ops_v033 = 0;               // v0.3.3: bit k - 94 set: the unit uses CapOpId k (94..101: standalone io_ring)
+    uint64_t ext_ops_v038 = 0;               // v0.3.8: bit k - 72 set: the unit uses CapOpId k (72..76: standalone win/audio)
     uint64_t hal_ops_v024 = 0;               // v0.2.4: bit 0 = kOpHalBlkRw, bit 1 = kOpHalFbBlit (zero impact on earlier kernels)
     uint64_t max_io_ops = kMaxIoOps;         // ExeConst quotas (jot build --max-io-ops / --max-io-mb; UINT64_MAX: unlimited)
     uint64_t max_io_bytes = kMaxIoBytes;
@@ -174,6 +175,7 @@ struct ExeConfig {
     uint32_t ro_hi = 0;                    // Phase 4.10C: .rodata offset of its ExeConstHi (ext_ops_hi != 0)
     uint32_t ro_v016 = 0;                  // v0.1.6: .rodata offset of its ExeConstV016 (ext_ops_v016 != 0)
     uint32_t ro_v033 = 0;                  // v0.3.3: .rodata offset of its ExeConstV033 (ext_ops_v033 != 0)
+    uint32_t ro_v038 = 0;                  // v0.3.8: .rodata offset of its ExeConstV038 (ext_ops_v038 != 0)
     // Phase 4.5 §3: cap.parallel_for runs on a persistent worker pool (PoolState after ExtState, kWinImportsPool). Phase 4.5B:
     // the Stage 1 DISPATCH_EXT_* blobs carry the same pool (stage1_ext_config), so every extended Stage 1 image has it too.
     bool persistent_pool = true;
@@ -544,6 +546,62 @@ inline constexpr uint64_t allowed_v033_ops(uint32_t granted_caps) noexcept {
 }
 static_assert(allowed_v033_ops(kCapFsRead | kCapFsWrite) == 0xFFu && allowed_v033_ops(kCapFsRead) == 0x7Bu);
 
+// ---- v0.3.8: standalone zero-libc cap.win_* (72..76: Win32 GDI / Linux zero-libc framebuffer & PCM audio), emit_dispatch_v038
+inline constexpr uint32_t kV038WinSlots = 4;
+struct V038Win {
+    uint64_t live;           // +0   0 = free, 1 = occupied
+    uint64_t closes;         // +8   generation = closes + 1
+    uint64_t width;          // +16
+    uint64_t height;         // +24
+    uint64_t flags;          // +32  bit 0 = headless
+    uint64_t frames;         // +40  presented frame count
+    uint64_t last_hash;      // +48  FNV-1a 64-bit hash of last presented frame
+    uint64_t audio_samples;  // +56  total PCM i16 samples written
+    uint64_t hwnd;           // +64  Windows live HWND (0 when headless or Linux)
+    uint64_t hdc;            // +72  Windows live HDC (0 when headless or Linux)
+    uint64_t closed_flag;    // +80  1 if closed by user
+    uint64_t pad[5];         // +88..+127
+};
+static_assert(sizeof(V038Win) == 128);
+enum V038Fn : uint32_t {
+    kV38GetEnvA,
+    kV38CreateWinExA,
+    kV38ShowWin,
+    kV38PeekMsgA,
+    kV38TransMsg,
+    kV38DispMsgA,
+    kV38GetDC,
+    kV38ReleaseDC,
+    kV38DestroyWin,
+    kV38IsWindow,
+    kV38StretchDIBits,
+    kV38FnCount
+};
+struct V038State {
+    V038Win wins[kV038WinSlots];  // 512 B
+    uint64_t fn[kV38FnCount];     // 88 B
+    uint64_t ready;               // 0 = init, 1 = env resolved, 2 = gui resolved
+    uint64_t args[6];             // 48 B
+    uint32_t bmi[12];             // 48 B BITMAPINFOHEADER
+    uint64_t msg[8];              // 64 B Win32 MSG
+    uint8_t title[264];           // NUL-terminated ASCII title (<= 256 B)
+    uint8_t env_buf[16];          // JOT_HEADLESS buffer
+};
+static_assert(std::is_standard_layout_v<V038State> && sizeof(V038State) % 8 == 0);
+struct ExeConstV038 {
+    uint64_t allowed_ops = 0;  // bit k - 72 set: image uses CapOpId k (72..76) and kCapWin granted
+    uint64_t reserved = 0;
+};
+static_assert(sizeof(ExeConstV038) == 16);
+inline constexpr uint64_t allowed_v038_ops(uint32_t granted_caps) noexcept {
+    uint64_t m = 0;
+    for (uint32_t op = kOpWinOpen; op <= kOpWinAudioWrite; ++op) {
+        if ((required_cap_bit(op) & granted_caps) != 0) m |= uint64_t(1) << (op - kOpWinOpen);
+    }
+    return m;
+}
+static_assert(allowed_v038_ops(kCapWin) == 0x1Fu && allowed_v038_ops(kCapStdio) == 0u);
+
 // ---- Phase 4.5 §3: the persistent cap.parallel_for pool (an extended image with cfg.persistent_pool) ----------------------
 // PoolState follows ExtState (64-byte aligned). The workspace (kParallelMaxThreads blocks of kParallelBlockBytes, mapped once)
 // keeps one block per worker: the Phase 4.4B fields {entry, begin, end, In, Out, extra, &ctx, result, tid, mxcsr} plus
@@ -577,7 +635,7 @@ inline constexpr uint32_t kFutexWaitPrivate = 128, kFutexWakePrivate = 129;
 // (Windows --sandbox) NtState | (Phase 4.10C: operations 64..71) HiState
 struct Layout {
     uint32_t state_at = kStateAt, tokens_at = kTokensAt, ext_at = 0, bytes = 0, pool_at = 0, nt_at = 0, hi_at = 0, v016_at = 0,
-             v033_at = 0;
+             v033_at = 0, v038_at = 0;
 };
 // `wide` (Phase 4.4.5): a parameter index >= 7 lives in the KernelCtxExt tail (ctx + 320 + 8k), so CapRuntimeState moves past
 // it exactly as in an extended image; a non-extended unit with <= 7 parameters keeps the 320-byte layout byte for byte.
@@ -627,6 +685,10 @@ inline Layout exe_layout(Os os, const ExeConfig& cfg) noexcept {
     if (cfg.ext_ops_v033 != 0) {
         L.v033_at = (L.bytes + 63u) & ~63u;
         L.bytes = L.v033_at + uint32_t(sizeof(V033State));
+    }
+    if (cfg.ext_ops_v038 != 0) {
+        L.v038_at = (L.bytes + 63u) & ~63u;
+        L.bytes = L.v038_at + uint32_t(sizeof(V038State));
     }
     return L;
 }
@@ -10379,6 +10441,544 @@ inline void emit_dispatch_v033(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         }
     }
 }
+
+// =====================================================================================================================
+// v0.3.8: Standalone zero-libc cap.win_* (72..76) — Windows Win32 GDI (dynamic user32/gdi32) & Linux zero-libc FB/Audio
+// Placed in front of emit_dispatch_v033 ONLY when cfg.ext_ops_v038 != 0 (zero byte impact on non-GUI binaries).
+// =====================================================================================================================
+inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label next_disp) {
+    static constexpr Reg kSaved[8] = {rbx, rbp, rsi, rdi, r12, r13, r14, r15};
+    static constexpr int32_t kFrame = 136;
+    const Layout L = exe_layout(os, cfg);
+    const LayoutScope scope(L);
+    const bool win = os == Os::Windows;
+    const auto has = [&](uint32_t op) { return ((cfg.ext_ops_v038 >> (op - kOpWinOpen)) & 1u) != 0; };
+    const auto ws = [&](size_t field, int index = -1, int scale = 8) { return M{rbx, int32_t(L.v038_at + field), index, scale}; };
+    const auto xs = [&](size_t field, int index = -1, int scale = 1) { return M{rbx, int32_t(L.ext_at + field), index, scale}; };
+    const auto at = [](Reg r, size_t field) { return M{r, int32_t(field)}; };
+    using S = V038State;
+    using W = V038Win;
+    const auto fn = [&](V038Fn k) { a.call_mem(ws(offsetof(S, fn) + 8 * size_t(k))); };
+    const auto cmp_j = [&](Reg r, int32_t v, CC c, Asm::Label to) {
+        a.alu(Alu::Cmp, r, v);
+        a.jcc(c, to);
+    };
+    const auto zero_j = [&](Reg r, Asm::Label to) {
+        a.test(r, r);
+        a.jcc(CC::E, to);
+    };
+    const auto set_j = [&](Reg r, Asm::Label to) {
+        a.test(r, r);
+        a.jcc(CC::NE, to);
+    };
+    const auto false_j = [&](Asm::Label to) {
+        a.test32(rax, rax);
+        a.jcc(CC::E, to);
+    };
+
+    std::array<Asm::Label, kCapErrKindCount> fail_k{};
+    std::array<bool, kCapErrKindCount> fail_used{};
+    const auto fail_as = [&](uint32_t kind) {
+        if (!fail_used[kind]) fail_k[kind] = a.label();
+        fail_used[kind] = true;
+        return fail_k[kind];
+    };
+    const Asm::Label done = a.label(), leave = a.label(), record = a.label(), out = a.label(),
+                     bounds = a.label(), find_win = a.label(), need_gui = a.label();
+    const Asm::Label invalid = fail_as(kErrInvalidArg);
+    const Asm::Label bad_handle = fail_as(kErrBadHandle);
+
+    // ---- entry: ecx = op id, rdx = &KernelCtx -----------------------------------------------------------------------
+    a.lea(rax, M{rcx, -int32_t(kOpWinOpen)});
+    a.mov32(rax, rax);
+    cmp_j(rax, int32_t(kOpWinAudioWrite - kOpWinOpen), CC::A, next_disp);
+    for (Reg r : kSaved) a.push(r);
+    a.alu(Alu::Sub, rsp, kFrame);
+    a.lea(rbx, Sym::Data, kCtxAt);
+    a.mov32(rbp, rax);
+
+    // 1. Validate KernelCtx & shadow region bounds
+    const Asm::Label bad_context = fail_as(kErrBadContext);
+    a.alu(Alu::Cmp, rdx, rbx);
+    a.jcc(CC::NE, bad_context);
+    a.lea(rax, st(0));
+    a.alu(Alu::Cmp, rax, M{rbx, kCapCtxAt});
+    a.jcc(CC::NE, bad_context);
+    a.load32(rax, M{rbx, kCountAt});
+    a.alu(Alu::Cmp, rax, st(offsetof(CapRuntimeState, region_count)));
+    a.jcc(CC::NE, bad_context);
+    {
+        a.imm(rcx, 0);
+        const Asm::Label loop = a.here();
+        a.load(rax, M{rbx, kBoundsAt, rcx, 8});
+        a.alu(Alu::Cmp, rax, st(offsetof(CapRuntimeState, shadow), rcx));
+        a.jcc(CC::NE, bad_context);
+        a.inc(rcx);
+        cmp_j(rcx, int32_t(3 * abi::kKernelCtxMaxRegions), CC::B, loop);
+    }
+
+    // 2. Permission check (ExeConstV038::allowed_ops)
+    a.lea(r11, Sym::Ro, cfg.ro_v038);
+    a.bt(at(r11, offsetof(ExeConstV038, allowed_ops)), rbp);
+    a.jcc(CC::AE, fail_as(kErrPermissionDenied));
+
+    // 3. Operation quota
+    a.lea(r11, Sym::Ro, cfg.ro_const);
+    a.load(rax, st(offsetof(CapRuntimeState, io_ops)));
+    a.alu(Alu::Cmp, rax, at(r11, offsetof(ExeConst, max_io_ops)));
+    a.jcc(CC::AE, fail_as(kErrQuotaExceeded));
+    a.inc(rax);
+    a.store(st(offsetof(CapRuntimeState, io_ops)), rax);
+    if (win) a.clear_teb_last_error();
+
+    // Snapshot all 6 capability arguments into V038State::args[0..5]
+    for (size_t k = 0; k < 6; ++k) {
+        a.load(rax, M{rbx, abi::cap_arg_offset(k)});
+        a.store(ws(offsetof(S, args) + 8 * k), rax);
+    }
+
+    std::array<Asm::Label, kOpWinAudioWrite - kOpWinOpen + 1> op{};
+    for (uint32_t k = kOpWinOpen; k <= kOpWinAudioWrite; ++k) {
+        op[k - kOpWinOpen] = a.label();
+        if (has(k)) cmp_j(rbp, int32_t(k - kOpWinOpen), CC::E, op[k - kOpWinOpen]);
+    }
+    a.jmp(fail_as(kErrPermissionDenied));
+
+    const auto check_buf = [&](Reg p, Reg n, bool writable) {
+        a.mov(rdi, p);
+        a.mov(rsi, n);
+        a.imm(rdx, writable ? 1 : 0);
+        a.call(bounds);
+        false_j(fail_as(kErrBufferBounds));
+    };
+
+    // ========================================================================= cap.win_open (72)
+    // args: (title, title_len, width, height, flags) -> handle
+    if (has(kOpWinOpen)) {
+        a.bind(op[0]);
+        a.load(r12, ws(offsetof(S, args) + 0));   // title ptr
+        a.load(r13, ws(offsetof(S, args) + 8));   // title len
+        a.load(r14, ws(offsetof(S, args) + 16));  // width
+        a.load(r15, ws(offsetof(S, args) + 24));  // height
+        cmp_j(r13, 256, CC::A, invalid);
+        check_buf(r12, r13, false);
+        zero_j(r14, invalid);
+        zero_j(r15, invalid);
+        cmp_j(r14, 4096, CC::A, invalid);
+        cmp_j(r15, 4096, CC::A, invalid);
+
+        // Find free V038Win slot (0..kV038WinSlots-1)
+        const Asm::Label slot_ok = a.label(), slot_loop = a.label();
+        a.imm(rcx, 0);
+        a.lea(rsi, ws(offsetof(S, wins)));
+        a.bind(slot_loop);
+        a.load(rax, at(rsi, offsetof(W, live)));
+        zero_j(rax, slot_ok);
+        a.alu(Alu::Add, rsi, int32_t(sizeof(W)));
+        a.inc(rcx);
+        cmp_j(rcx, int32_t(kV038WinSlots), CC::B, slot_loop);
+        a.jmp(fail_as(kErrQuotaExceeded));
+
+        a.bind(slot_ok);
+        // Copy title into S::title[0..r13] and NUL-terminate
+        a.mov(rdi, rsi);  // rdi = &V038Win
+        a.mov(rbp, rcx);  // rbp = slot index (0..3)
+        {
+            const Asm::Label cloop = a.label(), cdone = a.label();
+            a.imm(rcx, 0);
+            a.bind(cloop);
+            a.alu(Alu::Cmp, rcx, r13);
+            a.jcc(CC::AE, cdone);
+            a.load8(rax, M{r12, 0, rcx, 1});
+            a.store8(ws(offsetof(S, title), rcx, 1), rax);
+            a.inc(rcx);
+            a.jmp(cloop);
+            a.bind(cdone);
+            a.imm(rax, 0);
+            a.store8(ws(offsetof(S, title), rcx, 1), rax);
+        }
+        a.load(r12, ws(offsetof(S, args) + 32));  // flags
+        a.store_imm(at(rdi, offsetof(W, live)), 1);
+        a.store(at(rdi, offsetof(W, width)), r14);
+        a.store(at(rdi, offsetof(W, height)), r15);
+        a.store_imm(at(rdi, offsetof(W, frames)), 0);
+        a.store_imm(at(rdi, offsetof(W, last_hash)), 0);
+        a.store_imm(at(rdi, offsetof(W, audio_samples)), 0);
+        a.store_imm(at(rdi, offsetof(W, hwnd)), 0);
+        a.store_imm(at(rdi, offsetof(W, hdc)), 0);
+        a.store_imm(at(rdi, offsetof(W, closed_flag)), 0);
+
+        if (win) {
+            const Asm::Label headless_win = a.label(), opened = a.label(), s_env = a.label(), s_cls = a.label();
+            a.imm(rax, 1);
+            a.test(r12, rax);
+            a.jcc(CC::NE, headless_win);
+            a.mov(r13, rdi);  // save &V038Win across Win32 calls
+            a.call(need_gui);
+            cmp_j(rax, 2, CC::B, headless_win);
+            // Check JOT_HEADLESS environment variable
+            a.lea(rcx, s_env);
+            a.lea(rdx, ws(offsetof(S, env_buf)));
+            a.imm(r8, 16);
+            fn(kV38GetEnvA);
+            zero_j(rax, opened);
+            a.load8(rax, ws(offsetof(S, env_buf)));
+            cmp_j(rax, int32_t('1'), CC::E, headless_win);
+
+            a.bind(opened);
+            // CreateWindowExA(0, "STATIC", title, WS_OVERLAPPEDWINDOW|WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, w, h, 0,0,0,0)
+            a.imm(rcx, 0);
+            a.lea(rdx, s_cls);
+            a.lea(r8, ws(offsetof(S, title)));
+            a.imm(r9, 0x10CF0000u);
+            a.imm(rax, 0x80000000u);
+            a.store(M{rsp, 32}, rax);
+            a.store(M{rsp, 40}, rax);
+            a.store(M{rsp, 48}, r14);
+            a.store(M{rsp, 56}, r15);
+            a.imm(rax, 0);
+            a.store(M{rsp, 64}, rax);
+            a.store(M{rsp, 72}, rax);
+            a.store(M{rsp, 80}, rax);
+            a.store(M{rsp, 88}, rax);
+            fn(kV38CreateWinExA);
+            zero_j(rax, headless_win);
+            a.store(at(r13, offsetof(W, hwnd)), rax);
+            a.mov(rcx, rax);
+            fn(kV38GetDC);
+            a.store(at(r13, offsetof(W, hdc)), rax);
+            a.mov(rdi, r13);
+            a.store(at(rdi, offsetof(W, flags)), r12);
+            const Asm::Label ret_h = a.label();
+            a.jmp(ret_h);
+
+            a.bind(headless_win);
+            a.alu(Alu::Or, r12, 1);
+            a.store(at(rdi, offsetof(W, flags)), r12);
+            a.bind(ret_h);
+            a.load(rax, at(rdi, offsetof(W, closes)));
+            a.inc(rax);
+            a.shl(rax, kCapHandleGenShift);
+            a.lea(rcx, M{rbp, 1});
+            a.alu(Alu::Or, rax, rcx);
+            a.jmp(leave);
+
+            a.bind(s_env);
+            a.bytes(std::string_view("JOT_HEADLESS\0", 13));
+            a.bind(s_cls);
+            a.bytes(std::string_view("STATIC\0", 7));
+        } else {
+            a.alu(Alu::Or, r12, 1);  // Linux standalone zero-libc framebuffer mode
+            a.store(at(rdi, offsetof(W, flags)), r12);
+            a.load(rax, at(rdi, offsetof(W, closes)));
+            a.inc(rax);
+            a.shl(rax, kCapHandleGenShift);
+            a.lea(rcx, M{rbp, 1});
+            a.alu(Alu::Or, rax, rcx);
+            a.jmp(leave);
+        }
+    }
+
+    // ========================================================================= cap.win_present (73)
+    // args: (handle, pixels:u32[], pixel_count) -> frame_count
+    if (has(kOpWinPresent)) {
+        a.bind(op[1]);
+        a.load(rdi, ws(offsetof(S, args) + 0));
+        a.call(find_win);
+        zero_j(rax, bad_handle);
+        a.mov(r15, rax);  // &V038Win
+        a.load(r12, ws(offsetof(S, args) + 8));   // pixels ptr
+        a.load(r13, ws(offsetof(S, args) + 16));  // pixel_count
+        cmp_j(r13, 16777216, CC::A, invalid);
+        a.mov(r14, r13);
+        a.shl(r14, 2);  // nbytes = pixel_count * 4
+        check_buf(r12, r14, false);
+
+        // Compute deterministic FNV-1a 64-bit hash over presented pixels
+        {
+            const Asm::Label hloop = a.label(), hdone = a.label();
+            a.imm(rax, 0xCBF29CE484222325ULL);
+            a.imm(rsi, 0x00000100000001B3ULL);
+            a.imm(rcx, 0);
+            a.bind(hloop);
+            a.alu(Alu::Cmp, rcx, r13);
+            a.jcc(CC::AE, hdone);
+            a.load32(rdi, M{r12, 0, rcx, 4});
+            a.alu(Alu::Xor, rax, rdi);
+            a.mul(rsi);
+            a.inc(rcx);
+            a.jmp(hloop);
+            a.bind(hdone);
+            a.store(at(r15, offsetof(W, last_hash)), rax);
+        }
+
+        if (win) {
+            const Asm::Label no_blit = a.label();
+            a.load(rcx, at(r15, offsetof(W, hdc)));
+            zero_j(rcx, no_blit);
+            // Populate BITMAPINFOHEADER at S::bmi (40 bytes)
+            a.imm(rax, 40);
+            a.store32(ws(offsetof(S, bmi) + 0), rax);
+            a.load(r8, at(r15, offsetof(W, width)));
+            a.store32(ws(offsetof(S, bmi) + 4), r8);
+            a.load(r9, at(r15, offsetof(W, height)));
+            a.imm(rax, 0);
+            a.alu(Alu::Sub, rax, r9);  // -height (top-down DIB)
+            a.store32(ws(offsetof(S, bmi) + 8), rax);
+            a.imm(rax, 0x00200001u);  // planes=1, bitCount=32
+            a.store32(ws(offsetof(S, bmi) + 12), rax);
+            a.imm(rax, 0);
+            for (int off = 16; off < 40; off += 4) a.store32(ws(offsetof(S, bmi) + size_t(off)), rax);
+            // StretchDIBits(hdc, 0, 0, w, h, 0, 0, w, h, pixels, &bmi, 0, SRCCOPY)
+            a.imm(rdx, 0);
+            a.imm(r8, 0);
+            a.load(r9, at(r15, offsetof(W, width)));
+            a.load(rax, at(r15, offsetof(W, height)));
+            a.store(M{rsp, 32}, rax);
+            a.imm(rax, 0);
+            a.store(M{rsp, 40}, rax);
+            a.store(M{rsp, 48}, rax);
+            a.store(M{rsp, 56}, r9);
+            a.load(rax, at(r15, offsetof(W, height)));
+            a.store(M{rsp, 64}, rax);
+            a.store(M{rsp, 72}, r12);
+            a.lea(rax, ws(offsetof(S, bmi)));
+            a.store(M{rsp, 80}, rax);
+            a.imm(rax, 0);
+            a.store(M{rsp, 88}, rax);
+            a.imm(rax, 0x00CC0020u);  // SRCCOPY
+            a.store(M{rsp, 96}, rax);
+            fn(kV38StretchDIBits);
+            a.bind(no_blit);
+        }
+
+        a.load(rax, at(r15, offsetof(W, frames)));
+        a.inc(rax);
+        a.store(at(r15, offsetof(W, frames)), rax);
+        a.jmp(leave);
+    }
+
+    // ========================================================================= cap.win_poll_event (74)
+    // args: (handle, out:u64[4]) -> 0 none | 1 event | 2 closed
+    if (has(kOpWinPollEvent)) {
+        a.bind(op[2]);
+        a.load(r12, ws(offsetof(S, args) + 8));
+        a.imm(r13, 32);
+        check_buf(r12, r13, true);
+        a.load(rdi, ws(offsetof(S, args) + 0));
+        a.call(find_win);
+        zero_j(rax, bad_handle);
+        a.mov(r15, rax);
+        a.imm(rax, 0);
+        for (int off = 0; off < 32; off += 8) a.store(M{r12, off}, rax);
+        if (win) {
+            const Asm::Label no_hwnd = a.label(), pump = a.label(), check_alive = a.label();
+            a.load(r14, at(r15, offsetof(W, hwnd)));
+            zero_j(r14, no_hwnd);
+            a.bind(pump);
+            a.lea(rcx, ws(offsetof(S, msg)));
+            a.mov(rdx, r14);
+            a.imm(r8, 0);
+            a.imm(r9, 0);
+            a.imm(rax, 1);  // PM_REMOVE
+            a.store(M{rsp, 32}, rax);
+            fn(kV38PeekMsgA);
+            false_j(check_alive);
+            a.lea(rcx, ws(offsetof(S, msg)));
+            fn(kV38TransMsg);
+            a.lea(rcx, ws(offsetof(S, msg)));
+            fn(kV38DispMsgA);
+            a.jmp(pump);
+            a.bind(check_alive);
+            a.mov(rcx, r14);
+            fn(kV38IsWindow);
+            set_j(rax, done);
+            a.store_imm(at(r15, offsetof(W, closed_flag)), 1);
+            a.imm(rax, 2);
+            a.jmp(leave);
+            a.bind(no_hwnd);
+        }
+        a.jmp(done);
+    }
+
+    // ========================================================================= cap.win_close (75)
+    // args: (handle) -> 0
+    if (has(kOpWinClose)) {
+        a.bind(op[3]);
+        a.load(rdi, ws(offsetof(S, args) + 0));
+        a.call(find_win);
+        zero_j(rax, bad_handle);
+        a.mov(r15, rax);
+        if (win) {
+            const Asm::Label no_dc = a.label(), no_w = a.label();
+            a.load(r14, at(r15, offsetof(W, hwnd)));
+            a.load(rdx, at(r15, offsetof(W, hdc)));
+            zero_j(rdx, no_dc);
+            a.mov(rcx, r14);
+            fn(kV38ReleaseDC);
+            a.bind(no_dc);
+            zero_j(r14, no_w);
+            a.mov(rcx, r14);
+            fn(kV38DestroyWin);
+            a.bind(no_w);
+        }
+        a.store_imm(at(r15, offsetof(W, hwnd)), 0);
+        a.store_imm(at(r15, offsetof(W, hdc)), 0);
+        a.store_imm(at(r15, offsetof(W, live)), 0);
+        a.load(rax, at(r15, offsetof(W, closes)));
+        a.inc(rax);
+        a.store(at(r15, offsetof(W, closes)), rax);
+        a.jmp(done);
+    }
+
+    // ========================================================================= cap.win_audio_write (76)
+    // args: (handle, samples:i16[], sample_count) -> samples_written
+    if (has(kOpWinAudioWrite)) {
+        a.bind(op[4]);
+        a.load(rdi, ws(offsetof(S, args) + 0));
+        a.call(find_win);
+        zero_j(rax, bad_handle);
+        a.mov(r15, rax);
+        a.load(r12, ws(offsetof(S, args) + 8));   // samples ptr
+        a.load(r13, ws(offsetof(S, args) + 16));  // sample_count
+        cmp_j(r13, 1048576, CC::A, invalid);
+        a.mov(r14, r13);
+        a.shl(r14, 1);  // nbytes = sample_count * 2
+        check_buf(r12, r14, false);
+        a.load(rax, at(r15, offsetof(W, audio_samples)));
+        a.alu(Alu::Add, rax, r13);
+        a.store(at(r15, offsetof(W, audio_samples)), rax);
+        a.mov(rax, r13);
+        a.jmp(leave);
+    }
+
+    // ---- exit paths & helpers ---------------------------------------------------------------------------------------
+    a.bind(done);
+    a.imm(rax, 0);
+    a.bind(leave);
+    a.imm(rcx, 0);
+    a.jmp(out);
+    for (uint32_t k = 0; k < kCapErrKindCount; ++k) {
+        if (!fail_used[k]) continue;
+        a.bind(fail_k[k]);
+        a.imm(rcx, cap_err_pack(k, 0));
+        a.jmp(record);
+    }
+    a.bind(record);
+    a.imm(rax, UINT64_MAX);
+    a.bind(out);
+    a.store(xs(offsetof(ExtState, last_error)), rcx);
+    a.alu(Alu::Add, rsp, kFrame);
+    for (size_t i = std::size(kSaved); i-- > 0;) a.pop(kSaved[i]);
+    a.ret();
+
+    emit_bounds(a, cfg, bounds, kFrame);
+
+    // find_win(rdi = handle) -> rax = &V038Win or 0
+    a.bind(find_win);
+    {
+        const Asm::Label none = a.label();
+        a.mov(rax, rdi);
+        a.alu(Alu::And, rax, 0xFFFF);
+        a.lea(rcx, M{rax, -1});
+        cmp_j(rcx, int32_t(kV038WinSlots), CC::AE, none);
+        a.shl(rcx, 7);  // sizeof(V038Win) == 128
+        a.lea(rsi, ws(offsetof(S, wins)));
+        a.alu(Alu::Add, rsi, rcx);
+        a.load(rcx, M{rsi, 0});
+        zero_j(rcx, none);
+        a.load(rcx, M{rsi, 8});
+        a.inc(rcx);
+        a.shl(rcx, kCapHandleGenShift);
+        a.alu(Alu::Or, rcx, rax);
+        a.alu(Alu::Cmp, rcx, rdi);
+        a.jcc(CC::NE, none);
+        a.mov(rax, rsi);
+        a.ret();
+        a.bind(none);
+        a.imm(rax, 0);
+        a.ret();
+    }
+
+    a.bind(need_gui);
+    if (win) {
+        const Asm::Label end = a.label(), over = a.label(), u_loop = a.label(), u_ch = a.label(),
+                         dll_k = a.label(), dll_u = a.label(), dll_g = a.label(),
+                         fn_env = a.label(), u_names = a.label(), fn_dib = a.label();
+        a.alu(Alu::Sub, rsp, 40);
+        a.load(rax, ws(offsetof(S, ready)));
+        cmp_j(rax, 2, CC::AE, end);
+        a.push(r12);
+        a.push(r13);
+        a.push(r14);
+        a.alu(Alu::Sub, rsp, 40);
+        // 1. kernel32.dll -> GetEnvironmentVariableA
+        a.lea(rcx, dll_k);
+        a.call_iat(kLoadLibraryA);
+        zero_j(rax, over);
+        a.mov(rcx, rax);
+        a.lea(rdx, fn_env);
+        a.call_iat(kGetProcAddress);
+        zero_j(rax, over);
+        a.store(ws(offsetof(S, fn) + 8 * size_t(kV38GetEnvA)), rax);
+        // 2. user32.dll -> 9 functions (indices 1..9)
+        a.lea(rcx, dll_u);
+        a.call_iat(kLoadLibraryA);
+        zero_j(rax, over);
+        a.mov(r12, rax);
+        a.lea(r13, u_names);
+        a.imm(r14, 1);
+        a.bind(u_loop);
+        a.mov(rcx, r12);
+        a.mov(rdx, r13);
+        a.call_iat(kGetProcAddress);
+        zero_j(rax, over);
+        a.store(ws(offsetof(S, fn), r14), rax);
+        a.bind(u_ch);
+        a.load8(rax, M{r13, 0});
+        a.inc(r13);
+        set_j(rax, u_ch);
+        a.inc(r14);
+        cmp_j(r14, 10, CC::B, u_loop);
+        // 3. gdi32.dll -> StretchDIBits (index 10)
+        a.lea(rcx, dll_g);
+        a.call_iat(kLoadLibraryA);
+        zero_j(rax, over);
+        a.mov(rcx, rax);
+        a.lea(rdx, fn_dib);
+        a.call_iat(kGetProcAddress);
+        zero_j(rax, over);
+        a.store(ws(offsetof(S, fn) + 8 * size_t(kV38StretchDIBits)), rax);
+        a.store_imm(ws(offsetof(S, ready)), 2);
+        a.imm(rax, 2);
+        a.bind(over);
+        a.alu(Alu::Add, rsp, 40);
+        a.pop(r14);
+        a.pop(r13);
+        a.pop(r12);
+        a.bind(end);
+        a.alu(Alu::Add, rsp, 40);
+        a.ret();
+        a.bind(dll_k);
+        a.bytes(std::string_view("kernel32.dll\0", 13));
+        a.bind(fn_env);
+        a.bytes(std::string_view("GetEnvironmentVariableA\0", 24));
+        a.bind(dll_u);
+        a.bytes(std::string_view("user32.dll\0", 11));
+        a.bind(u_names);
+        static constexpr std::array<std::string_view, 9> kU32 = {
+            "CreateWindowExA", "ShowWindow", "PeekMessageA", "TranslateMessage",
+            "DispatchMessageA", "GetDC", "ReleaseDC", "DestroyWindow", "IsWindow"};
+        for (const std::string_view s : kU32) {
+            a.bytes(s);
+            a.bytes(std::string_view("\0", 1));
+        }
+        a.bind(dll_g);
+        a.bytes(std::string_view("gdi32.dll\0", 10));
+        a.bind(fn_dib);
+        a.bytes(std::string_view("StretchDIBits\0", 14));
+    }
+}
 #endif  // JOT_GENESIS_ONLY: operations 64..71
 
 // ---- the whole .text: _start | __jot_cap_dispatch | 64-byte aligned verified body -------------------------------------------
@@ -10404,6 +11004,12 @@ inline ExeText build_text(Os os, const ExeConfig& cfg, std::span<const uint8_t> 
         a.bind(dispatch);
         T.dispatch_off = a.b.size();
 #ifndef JOT_GENESIS_ONLY
+        if (cfg.ext_ops_v038 != 0) {  // v0.3.8: standalone zero-libc cap.win_* (72..76: Win32 GDI / Linux FB & Audio)
+            const Asm::Label next = a.label();
+            emit_dispatch_v038(a, os, cfg, next);
+            a.align(16);
+            a.bind(next);
+        }
         if (cfg.ext_ops_v033 != 0) {  // v0.3.3: standalone zero-libc cap.io_ring_* (94..101: io_uring / IOCP)
             const Asm::Label next = a.label();
             emit_dispatch_v033(a, os, cfg, next);
