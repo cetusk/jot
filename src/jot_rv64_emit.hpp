@@ -210,13 +210,13 @@ public:
     void fmv_s(uint32_t fd, uint32_t fs1) { if (fd != fs1) opfp(0x04u, 0, fd, fs1, fs1, 0); }
     void fmv_d(uint32_t fd, uint32_t fs1) { if (fd != fs1) opfp(0x04u, 1, fd, fs1, fs1, 0); }
 
-    // RVV 1.0 (VLEN=256)
+    // RVV 1.0 (e32/e64, m2, tu, mu — VLA across VLEN=128/256/512+ with tail-undisturbed masked ops)
     void vsetivli(uint32_t rd, uint32_t uimm5, bool is_e64) {
-        const uint32_t vtypei = (1u << 7) | (1u << 6) | ((is_e64 ? 3u : 2u) << 3) | 0u;  // ta, ma, e32/e64, m1
+        const uint32_t vtypei = ((is_e64 ? 3u : 2u) << 3) | 1u;  // tu, mu, e32/e64, m2
         emit32((3u << 30) | (vtypei << 20) | ((uimm5 & 0x1Fu) << 15) | (7u << 12) | (rd << 7) | 0x57u);
     }
     void vsetvli(uint32_t rd, uint32_t rs1, bool is_e64) {
-        const uint32_t vtypei = (1u << 7) | (1u << 6) | ((is_e64 ? 3u : 2u) << 3) | 0u;
+        const uint32_t vtypei = ((is_e64 ? 3u : 2u) << 3) | 1u;  // tu, mu, e32/e64, m2
         emit32((0u << 31) | (vtypei << 20) | (rs1 << 15) | (7u << 12) | (rd << 7) | 0x57u);
     }
     void vle(uint32_t vd, uint32_t rs1, bool is_e64) {
@@ -485,7 +485,8 @@ private:
     std::map<std::string, uint32_t, std::less<>> use_count_;
     std::vector<uint32_t> used_saved_gprs_;
     std::vector<uint32_t> used_saved_fprs_;
-    uint32_t free_vreg_mask_ = 0x1FFFFFFEu;  // bits 1..28 free (v0 = mask, v29..v31 = scratch)
+    uint32_t free_vreg_mask_ = 0x05555554u;  // 13 even m2 groups v2..v26 free (v0 = mask, v28/v30 = m2 scratch)
+    bool vreg_exhausted_ = false;
     uint32_t spill_bytes_ = 0;
     std::vector<SpillPatch> spill_patches_;
     std::vector<size_t> ret_jumps_;
@@ -495,10 +496,10 @@ private:
     // Fixed scratch registers (never allocated to SSA values):
     //   GPR scratch: t3(28), t4(29), t5(30), t6(31)
     //   FPR scratch: ft8(28), ft9(29), ft10(30), ft11(31)
-    //   VREG scratch: v0(mask), v29, v30, v31
+    //   VREG scratch: v0(mask), even m2 pairs v28, v30
     static constexpr uint32_t kT0 = 5, kT1 = 6, kT2 = 7, kT3 = 28, kT4 = 29, kT5 = 30, kT6 = 31;
     static constexpr uint32_t kFT8 = 28, kFT9 = 29, kFT10 = 30, kFT11 = 31;
-    static constexpr uint32_t kVScr0 = 29, kVScr1 = 30, kVScr2 = 31;
+    static constexpr uint32_t kVScr0 = 28, kVScr1 = 30;
 
     uint32_t alloc_saved_gpr() {
         static constexpr uint32_t kPool[12] = {8, 9, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27};
@@ -530,14 +531,15 @@ private:
         l.type = ty;
         l.scope_depth = cur_depth_;
         if (is_vec_type(ty) || is_mask_type(ty)) {
-            for (uint32_t v = 1; v <= 28; ++v) {
+            for (uint32_t v = 2; v <= 26; v += 2) {
                 if ((free_vreg_mask_ & (1u << v)) != 0u) {
                     free_vreg_mask_ &= ~(1u << v);
                     l.reg = v;
                     return l;
                 }
             }
-            l.reg = 28;  // fallback (should not trigger with liveness reclamation)
+            vreg_exhausted_ = true;
+            l.reg = 26;
             return l;
         }
         if (is_fp_scalar(ty)) {
@@ -560,7 +562,7 @@ private:
             auto vit = vals_.find(name);
             if (vit != vals_.end() && vit->second.scope_depth == cur_depth_ &&
                 (is_vec_type(vit->second.type) || is_mask_type(vit->second.type)) &&
-                vit->second.reg >= 1 && vit->second.reg <= 28) {
+                vit->second.reg >= 2 && vit->second.reg <= 26 && (vit->second.reg & 1u) == 0u) {
                 free_vreg_mask_ |= (1u << vit->second.reg);
             }
         }
@@ -1262,15 +1264,17 @@ private:
         if (is_vec_type(ty)) {
             const bool e64 = (ty == RvValType::V4F64 || ty == RvValType::V4U64);
             ensure_vconfig(e64 ? 4u : 8u, e64);
-            ValLoc dst = alloc_loc(ty);
             if (op == "select") {
                 auto im = vals_.find(a[0]), it = vals_.find(a[1]), ie = vals_.find(a[2]);
                 if (im == vals_.end() || it == vals_.end() || ie == vals_.end()) return std::unexpected("rv64: bad select");
-                // Copy mask into v0 (vmv.v.v v0, mask_reg), then vmerge.vvm dst, else_v, then_v, v0
-                a_->opv(0x17u, true, 0, im->second.reg, 0u, 0u);  // vmv.v.v v0, im
-                a_->opv(0x17u, false, ie->second.reg, it->second.reg, 0u, dst.reg);  // vmerge.vvm dst, else, then, v0
-                vals_[name] = dst;
+                const uint32_t rm = im->second.reg, rt = it->second.reg, re = ie->second.reg;
+                // Copy mask into v0 (vmv.v.v v0, mask_reg) and immediately reclaim dead mask reg before allocating dst
+                a_->opv(0x17u, true, 0, rm, 0u, 0u);  // vmv.v.v v0, im
                 release_if_dead(a[0]);
+                ValLoc dst = alloc_loc(ty);
+                if (vreg_exhausted_) return std::unexpected("rv64: vector register pressure exceeded 13 m2 groups");
+                a_->opv(0x17u, false, re, rt, 0u, dst.reg);  // vmerge.vvm dst, else, then, v0
+                vals_[name] = dst;
                 release_if_dead(a[1]);
                 release_if_dead(a[2]);
                 return {};
@@ -1278,40 +1282,48 @@ private:
             if (op == "ffma") {
                 auto ia = vals_.find(a[0]), ib = vals_.find(a[1]), ic = vals_.find(a[2]);
                 if (ia == vals_.end() || ib == vals_.end() || ic == vals_.end()) return std::unexpected("rv64: bad vec ffma");
-                // dst = c; vfmacc.vv dst, a, b => dst += a * b
-                a_->opv(0x17u, true, 0, ic->second.reg, 0u, dst.reg);
-                a_->opv(0x2Cu, true, ib->second.reg, ia->second.reg, 1u, dst.reg);
+                const uint32_t ra = ia->second.reg, rb = ib->second.reg, rc = ic->second.reg;
+                release_if_dead(a[2]);  // dst may reuse dead accumulator c directly (in-place vfmacc.vv)
+                ValLoc dst = alloc_loc(ty);
+                if (vreg_exhausted_) return std::unexpected("rv64: vector register pressure exceeded 13 m2 groups");
+                if (dst.reg != rc) a_->opv(0x17u, true, 0, rc, 0u, dst.reg);
+                a_->opv(0x2Cu, true, rb, ra, 1u, dst.reg);
                 vals_[name] = dst;
                 release_if_dead(a[0]);
                 release_if_dead(a[1]);
-                release_if_dead(a[2]);
                 return {};
             }
             if (op == "fsqrt") {
                 auto ia = vals_.find(a[0]);
                 if (ia == vals_.end()) return std::unexpected("rv64: bad vec fsqrt");
-                a_->opv(0x13u, true, ia->second.reg, 0u, 1u, dst.reg);
-                vals_[name] = dst;
+                const uint32_t ra = ia->second.reg;
                 release_if_dead(a[0]);
+                ValLoc dst = alloc_loc(ty);
+                if (vreg_exhausted_) return std::unexpected("rv64: vector register pressure exceeded 13 m2 groups");
+                a_->opv(0x13u, true, ra, 0u, 1u, dst.reg);
+                vals_[name] = dst;
                 return {};
             }
             auto ia = vals_.find(a[0]), ib = vals_.find(a[1]);
             if (ia == vals_.end() || ib == vals_.end()) return std::unexpected("rv64: unknown vec op operand in " + op);
-            if (op == "fadd") a_->opv(0x00u, true, ia->second.reg, ib->second.reg, 1u, dst.reg);
-            else if (op == "fsub") a_->opv(0x02u, true, ia->second.reg, ib->second.reg, 1u, dst.reg);
-            else if (op == "fmul") a_->opv(0x24u, true, ia->second.reg, ib->second.reg, 1u, dst.reg);
-            else if (op == "fdiv") a_->opv(0x20u, true, ia->second.reg, ib->second.reg, 1u, dst.reg);
-            else if (op == "fmin") a_->opv(0x04u, true, ia->second.reg, ib->second.reg, 1u, dst.reg);
-            else if (op == "fmax") a_->opv(0x06u, true, ia->second.reg, ib->second.reg, 1u, dst.reg);
-            else if (op == "iadd") a_->opv(0x00u, true, ia->second.reg, ib->second.reg, 0u, dst.reg);
-            else if (op == "isub") a_->opv(0x02u, true, ia->second.reg, ib->second.reg, 0u, dst.reg);
-            else if (op == "bit.and") a_->opv(0x09u, true, ia->second.reg, ib->second.reg, 0u, dst.reg);
-            else if (op == "bit.or") a_->opv(0x0Au, true, ia->second.reg, ib->second.reg, 0u, dst.reg);
-            else if (op == "bit.xor") a_->opv(0x0Bu, true, ia->second.reg, ib->second.reg, 0u, dst.reg);
-            else return std::unexpected("rv64: unsupported vec op " + op);
-            vals_[name] = dst;
+            const uint32_t ra = ia->second.reg, rb = ib->second.reg;
             release_if_dead(a[0]);
             release_if_dead(a[1]);
+            ValLoc dst = alloc_loc(ty);
+            if (vreg_exhausted_) return std::unexpected("rv64: vector register pressure exceeded 13 m2 groups");
+            if (op == "fadd") a_->opv(0x00u, true, ra, rb, 1u, dst.reg);
+            else if (op == "fsub") a_->opv(0x02u, true, ra, rb, 1u, dst.reg);
+            else if (op == "fmul") a_->opv(0x24u, true, ra, rb, 1u, dst.reg);
+            else if (op == "fdiv") a_->opv(0x20u, true, ra, rb, 1u, dst.reg);
+            else if (op == "fmin") a_->opv(0x04u, true, ra, rb, 1u, dst.reg);
+            else if (op == "fmax") a_->opv(0x06u, true, ra, rb, 1u, dst.reg);
+            else if (op == "iadd") a_->opv(0x00u, true, ra, rb, 0u, dst.reg);
+            else if (op == "isub") a_->opv(0x02u, true, ra, rb, 0u, dst.reg);
+            else if (op == "bit.and") a_->opv(0x09u, true, ra, rb, 0u, dst.reg);
+            else if (op == "bit.or") a_->opv(0x0Au, true, ra, rb, 0u, dst.reg);
+            else if (op == "bit.xor") a_->opv(0x0Bu, true, ra, rb, 0u, dst.reg);
+            else return std::unexpected("rv64: unsupported vec op " + op);
+            vals_[name] = dst;
             return {};
         }
 

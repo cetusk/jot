@@ -518,12 +518,13 @@ inline Rv64Certificate verify_rv64_machine_code(std::span<const uint8_t> code, c
                 const uint32_t vtypei = is_ivli ? ((w >> 20) & 0x3FFu) : ((w >> 20) & 0x7FFu);
                 const uint32_t vsew = (vtypei >> 3) & 0x7u;
                 const uint32_t vlmul = vtypei & 0x7u;
-                if ((vsew != 2u && vsew != 3u) || vlmul != 0u) {
-                    err("isa.unsupported", off, std::format("RVV vset*vli requires e32/e64 and m1 (vsew={}, lmul={})", vsew, vlmul));
+                if ((vsew != 2u && vsew != 3u) || (vlmul != 0u && vlmul != 1u)) {
+                    err("isa.unsupported", off, std::format("RVV vset*vli requires e32/e64 and m1/m2 (vsew={}, lmul={})", vsew, vlmul));
                     return cert;
                 }
-                d.mnemonic = is_ivli ? std::format("vsetivli {}, {}, e{}, m1", detail::gpr_name(rd), rs1, vsew == 2u ? 32 : 64)
-                                     : std::format("vsetvli {}, {}, e{}, m1", detail::gpr_name(rd), detail::gpr_name(rs1), vsew == 2u ? 32 : 64);
+                const uint32_t lmul_val = vlmul == 1u ? 2u : 1u;
+                d.mnemonic = is_ivli ? std::format("vsetivli {}, {}, e{}, m{}", detail::gpr_name(rd), rs1, vsew == 2u ? 32 : 64, lmul_val)
+                                     : std::format("vsetvli {}, {}, e{}, m{}", detail::gpr_name(rd), detail::gpr_name(rs1), vsew == 2u ? 32 : 64, lmul_val);
                 d.cycle_cost = 2;
             } else if (f3 == 0u || f3 == 1u || f3 == 3u || f3 == 4u || f3 == 5u) {
                 const uint32_t f6 = (w >> 26) & 0x3Fu;

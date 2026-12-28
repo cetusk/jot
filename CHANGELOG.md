@@ -6,6 +6,23 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.2.5] - 2026-12-28 — Live 3-ISA Bit-Exact Parity via Official `qemu-aarch64` & `qemu-riscv64` (`RVV 1.0` VLA `VLEN=128/256/512`)
+
+`v0.2.5` closes the ARM64 & RISC-V 64 "accomplice bug" gap between our zero-LLVM compilers and internal emulators by executing all 7 certified compute, scalar, and hard real-time kernels live under official **`qemu-aarch64 10.1.2`** and **`qemu-riscv64 10.1.2`** across **three independent hardware vector widths (`VLEN=128`, `256`, `512`)**—proving **0-ULP bit-exact parity** (`x86-64 AVX2 == ARM64 NEON == RISC-V 64 RVV 1.0`) and catching two real RVV 1.0 silicon bugs on the first run.
+
+### Highlights
+
+- **Zero-Linker Cross-ISA QEMU Execution Harness** (`src/jot_cross_isa_harness.hpp`):
+  Added W^X 64 KiB-page-safe static ELF64 harness emitters (`emit_arm64_qemu_harness` for `EM_AARCH64`, `emit_rv64_qemu_harness` for `EM_RISCV`) that wrap byte-identical `JOT-ARM64-CERT/2` and `JOT-RV64-CERT/1` certified machine code, refuse unverified certificates fail-closed, provision exact AAPCS64 / LP64D GPR+FPR arguments and 64-byte-aligned buffers, verify callee-saved register canaries (`x20` / `s1`, exiting `77` on clobber), and stream return registers plus post-call memory directly over raw Linux `write`/`exit_group` syscalls.
+- **Two Real RVV 1.0 Hardware Bugs Caught & Fixed via Live `qemu-riscv64`** (`src/jot_rv64_emit.hpp`, `src/jot_rv64_tcb.hpp`):
+  Running live `qemu-riscv64 -cpu rv64,v=true,vlen=128` immediately exposed two subtle hardware spec discrepancies invisible to a fixed-`VLEN=256` emulator:
+  1. **`LMUL=m1` clamping on 128-bit RVV silicon** (`vl` clamped to `4` for `e32`): upgraded the RVV 1.0 emitter and `JOT-RV64-CERT/1` to **`LMUL=m2` with even-aligned vector register groups (`v2..v26`, scratch `v28/v30`)**, so a single binary executes full 256-bit `vec<f32,8>` / `vec<f64,4>` waves identically on `VLEN=128`, `256`, `512`, and wider RVV 1.0 hardware.
+  2. **Tail-agnostic (`vta=1`) masked tail clobber**: switched `vset*vli` to **`tu, mu` (Tail/Mask Undisturbed)** so hardware `load.masked` / `mask.lt_u32` preserve zero-filled inactive tail lanes bit-for-bit.
+  Also added dead-operand vector register reuse (in-place `vfmacc.vv`, immediate mask reclamation in `select`) and fail-closed exhaustion checks so complex multi-buffer kernels like `rt_rigid_step_f32` fit cleanly inside 13 `m2` vector groups with zero stack spills.
+- **Verification**: Added adversarial **Suite 83** (`kTotalSuites = 83`), verifying **7/7** certified kernels (`axpy_f32`, `clamp_sum_f32`, `dot_f64`, `fnv1a_hash_u8`, `binary_search_u64`, `rt_pid_control_f32`, `rt_rigid_step_f32`) bit-exact across **x86-64 AVX2 native == `qemu-aarch64 10.1.2` (7/7) == `qemu-riscv64 10.1.2` (7/7, 15 `VLEN=128/256/512` runs)** alongside Suite 79 on both Windows MSVC `/W4 /WX` and Linux GCC 14.3.0 `-Wall -Wextra -Werror` (0 warnings).
+
+---
+
 ## [v0.2.4] - 2026-12-28 — Bare-Metal `jot OS v5` on Live QEMU: Real VirtIO-blk Legacy PCI Split-Virtqueue DMA & Bochs VBE Linear Framebuffer
 
 `v0.2.4` advances `jot`'s zero-linker bare-metal microkernel (`--format elf-kernel`) from PCI device discovery to **live hardware DMA storage and linear framebuffer graphics** on real `qemu-system-x86_64` hardware—while preserving byte-exact zero regression on earlier kernels (`jot_os_kernel` through `v4`) and keeping every Ring-0 privileged instruction strictly confined to the kernel emitter's capability dispatcher.

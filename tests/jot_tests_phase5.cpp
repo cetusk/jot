@@ -1,8 +1,10 @@
 // tests/jot_tests_phase5.cpp -- Phase 5.x modular adversarial suites (compiled in parallel with jot_adversarial_tests.cpp)
 #include "jot_test_api.hpp"
 #include "jot_aot_emit.hpp"
+#include "jot_arm64_wave_compiler.hpp"
 #include "jot_autodiff.hpp"
 #include "jot_compositional.hpp"
+#include "jot_cross_isa_harness.hpp"
 #include "jot_wave_superopt.hpp"
 #include "jot_cuda_runtime.hpp"
 #include "jot_hybrid_verify.hpp"
@@ -3784,6 +3786,354 @@ void test_phase_7_10_v024() {
                 passed, size_t(elf->bytes.size()), qemu_ran ? "LIVE BOOT & DMA PERSISTENCE PASS" : "build-only (no qemu)");
 }
 
+// ---- Suite 83 (v0.2.5): Live Cross-ISA Hardware Parity via Official qemu-aarch64 & qemu-riscv64 (RVV VLEN=128/256/512) ----
+void test_phase_7_11_v025() {
+    using namespace jot;
+    int passed = 0;
+    const fs::path root = repo_root();
+
+    auto load_ir = [&](const char* rel) -> UnitIR {
+        return load_with_imports(root / rel);
+    };
+    auto nanbox_f32 = [](float v) -> uint64_t {
+        return 0xFFFFFFFF00000000ULL | uint64_t(std::bit_cast<uint32_t>(v));
+    };
+    auto bytes_of = [](const auto& vec) -> std::vector<uint8_t> {
+        std::vector<uint8_t> b(vec.size() * sizeof(vec[0]));
+        if (!b.empty()) std::memcpy(b.data(), vec.data(), b.size());
+        return b;
+    };
+    auto exec_x64 = [&](const UnitIR& ir, const IrCheckResult& irv, std::span<const GenericArg> xargs, const char* name) -> GenericResult {
+        auto comp = compile_wave_unit(ir);
+        check(comp.has_value(), std::string("x86-64 compile_wave_unit failed: ") + name + ": " + (comp ? "" : comp.error()));
+        const auto cert = certify_unit(ir, comp->kernel.code, comp->fn_spans);
+        check(cert.verified, std::string("x86-64 certify_unit failed: ") + name);
+        auto unit = ExecutableUnit::load(comp->kernel.code, cert, abi::KernelAbi::WaveGeneric, 64);
+        check(unit.has_value(), std::string("x86-64 ExecutableUnit::load failed: ") + name + ": " + (unit ? "" : unit.error()));
+        auto r = ffi_call_wave_generic(*unit, irv.contract, xargs);
+        check(r.has_value(), std::string("x86-64 ffi_call_wave_generic failed: ") + name + ": " + (r ? "" : r.error()));
+        return *r;
+    };
+
+#ifndef _WIN32
+    std::string qemu_a64 = get_env_str("JOT_QEMU_AARCH64");
+    if (qemu_a64.empty()) qemu_a64 = find_on_path("qemu-aarch64");
+    std::string qemu_rv64 = get_env_str("JOT_QEMU_RISCV64");
+    if (qemu_rv64.empty()) qemu_rv64 = find_on_path("qemu-riscv64");
+
+    auto run_qemu_bin = [](const std::string& cmd, const std::vector<uint8_t>& elf_bytes,
+                           const std::string& tag) -> std::pair<int, std::vector<uint8_t>> {
+        const fs::path p = fs::temp_directory_path() / ("jot_v025_" + tag + ".elf");
+        {
+            std::ofstream f(p, std::ios::binary);
+            check(f.is_open(), "cannot write temp harness elf: " + p.string());
+            f.write(reinterpret_cast<const char*>(elf_bytes.data()), std::streamsize(elf_bytes.size()));
+        }
+        std::error_code ec;
+        fs::permissions(p, fs::perms::owner_all, fs::perm_options::replace, ec);
+        const std::string full = std::format("timeout 10 {} \"{}\"", cmd, p.string());
+        FILE* fp = popen(full.c_str(), "r");
+        check(fp != nullptr, "popen failed for " + full);
+        std::vector<uint8_t> out;
+        uint8_t chunk[4096];
+        size_t n = 0;
+        while ((n = std::fread(chunk, 1, sizeof(chunk), fp)) > 0) {
+            out.insert(out.end(), chunk, chunk + n);
+        }
+        const int st = pclose(fp);
+        fs::remove(p, ec);
+        const int rc = WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+        return {rc, std::move(out)};
+    };
+#endif
+
+    bool live_a64_ran = false;
+    bool live_rv64_ran = false;
+    int live_kernels_a64 = 0;
+    int live_kernels_rv64 = 0;
+    int live_vlen_checks = 0;
+
+    // Helper: compile one unit to x86-64 AVX2, ARM64 NEON (JOT-ARM64-CERT/2), and RISC-V 64 RVV (JOT-RV64-CERT/1),
+    // verify zero-linker W^X harness ELF64 emission on every host, and on Linux execute LIVE under qemu-aarch64 & qemu-riscv64!
+    auto check_kernel_3isa = [&](const char* rel, const char* tag, const cross_isa::HarnessSpec& spec,
+                                 const std::function<void(const std::vector<std::vector<uint8_t>>&, uint64_t, uint64_t, const char*)>& verify_out,
+                                 bool test_multi_vlen = false) {
+        const UnitIR ir = load_ir(rel);
+        const auto irv = verify_ir(ir);
+        check(irv.ok, std::string("verify_ir failed: ") + rel);
+        auto a64 = compile_arm64_unit(ir);
+        check(a64.has_value(), std::string("compile_arm64_unit failed: ") + rel);
+        const Arm64Certificate a64_cert = verify_arm64_unit(*a64, merkle_root(ir));
+        check(a64_cert.verified, std::string("verify_arm64_unit failed: ") + rel);
+        auto rv = rv64::compile_rv64_unit(ir);
+        check(rv.has_value() && rv->cert.verified, std::string("compile_rv64_unit failed: ") + rel);
+
+        auto ha64 = cross_isa::emit_arm64_qemu_harness(a64_cert, a64->code, spec);
+        check(ha64.has_value() && ha64->elf_bytes.size() > 0x1000 && ha64->elf_bytes[0] == 0x7F &&
+                  ha64->elf_bytes[18] == 183u && ha64->elf_bytes[19] == 0u,
+              std::string("emit_arm64_qemu_harness failed: ") + rel);
+        auto hrv = cross_isa::emit_rv64_qemu_harness(rv->cert, rv->code, spec);
+        check(hrv.has_value() && hrv->elf_bytes.size() > 0x1000 && hrv->elf_bytes[0] == 0x7F &&
+                  hrv->elf_bytes[18] == 243u && hrv->elf_bytes[19] == 0u,
+              std::string("emit_rv64_qemu_harness failed: ") + rel);
+
+        // Verify fail-closed refusal when certificate is unverified
+        Arm64Certificate bad_a64 = a64_cert;
+        bad_a64.verified = false;
+        check(!cross_isa::emit_arm64_qemu_harness(bad_a64, a64->code, spec).has_value(),
+              "emit_arm64_qemu_harness must refuse unverified certificate");
+        rv64::Rv64Certificate bad_rv = rv->cert;
+        bad_rv.verified = false;
+        check(!cross_isa::emit_rv64_qemu_harness(bad_rv, rv->code, spec).has_value(),
+              "emit_rv64_qemu_harness must refuse unverified certificate");
+
+#ifndef _WIN32
+        if (!qemu_a64.empty()) {
+            const auto [rc, raw] = run_qemu_bin("\"" + qemu_a64 + "\"", ha64->elf_bytes, std::string("a64_") + tag);
+            check(rc == 0, std::format("qemu-aarch64 {} exited rc={} (77=callee-saved canary clobbered!)", tag, rc));
+            const auto parsed = cross_isa::parse_harness_stdout(*ha64, spec, raw);
+            check(parsed.has_value(), std::format("qemu-aarch64 {} parse stdout failed: {}", tag, parsed ? "" : parsed.error()));
+            verify_out(parsed->out_bufs, parsed->out_gpr, parsed->out_fpr, "qemu-aarch64");
+            live_a64_ran = true;
+            ++live_kernels_a64;
+        }
+        if (!qemu_rv64.empty()) {
+            const std::vector<int> vlens = test_multi_vlen ? std::vector<int>{128, 256, 512} : std::vector<int>{256};
+            for (int vlen : vlens) {
+                const std::string qcmd = std::format("\"{}\" -cpu rv64,v=true,vlen={}", qemu_rv64, vlen);
+                const auto [rc, raw] = run_qemu_bin(qcmd, hrv->elf_bytes, std::format("rv64_{}_v{}", tag, vlen));
+                check(rc == 0, std::format("qemu-riscv64 (vlen={}) {} exited rc={} (77=callee-saved canary clobbered!)", vlen, tag, rc));
+                const auto parsed = cross_isa::parse_harness_stdout(*hrv, spec, raw);
+                check(parsed.has_value(), std::format("qemu-riscv64 (vlen={}) {} parse stdout failed: {}", vlen, tag, parsed ? "" : parsed.error()));
+                const std::string lbl = std::format("qemu-riscv64(vlen={})", vlen);
+                verify_out(parsed->out_bufs, parsed->out_gpr, parsed->out_fpr, lbl.c_str());
+                live_rv64_ran = true;
+                ++live_vlen_checks;
+            }
+            ++live_kernels_rv64;
+        }
+#else
+        (void)tag;
+        (void)verify_out;
+        (void)test_multi_vlen;
+#endif
+    };
+
+    // 1. axpy_f32 (N=63): AVX2 FMA == qemu-aarch64 NEON == qemu-riscv64 RVV (VLEN=128, 256, 512) bit-exact!
+    {
+        const UnitIR ir = load_ir("examples/axpy_f32.jots");
+        const auto irv = verify_ir(ir);
+        constexpr size_t N = 63;
+        alignas(64) std::array<float, 64> X{}, Y_x64{}, Y_init{};
+        const float alpha = 2.25f;
+        for (size_t i = 0; i < N; ++i) {
+            X[i] = float(i) * 0.5f - 3.0f;
+            Y_init[i] = Y_x64[i] = float(i % 7) * 0.25f + 1.0f;
+        }
+        const GenericArg xargs[] = {GenericArg::u64(N), GenericArg::region(X.data(), N, 64),
+                                    GenericArg::region_mut(Y_x64.data(), N, 64), GenericArg::f32(alpha)};
+        (void)exec_x64(ir, irv, xargs, "axpy_f32");
+
+        cross_isa::HarnessSpec spec;
+        spec.gargs[0] = N;
+        spec.fargs[0] = nanbox_f32(alpha);
+        spec.bufs = {{1, bytes_of(X), N * 4}, {2, bytes_of(Y_init), N * 4}};
+        check_kernel_3isa("examples/axpy_f32.jots", "axpy63", spec,
+                          [&](const auto& bufs, uint64_t, uint64_t, const char* isa) {
+                              for (size_t i = 0; i < N; ++i) {
+                                  uint32_t got = 0;
+                                  std::memcpy(&got, bufs[1].data() + i * 4, 4);
+                                  check(got == std::bit_cast<uint32_t>(Y_x64[i]),
+                                        std::format("{} axpy_f32[{}] bit-exact mismatch vs x86-64 AVX2", isa, i));
+                              }
+                          },
+                          true);
+        ++passed;
+    }
+
+    // 2. clamp_sum_f32 (N=31): binary-exact inputs -> 3-ISA bit-exact f32 reduction
+    {
+        const UnitIR ir = load_ir("examples/clamp_sum_f32.jots");
+        const auto irv = verify_ir(ir);
+        constexpr size_t N = 31;
+        alignas(64) std::array<float, 32> A{};
+        for (size_t i = 0; i < N; ++i) A[i] = float(int(i % 9) - 4) * 0.5f;
+        const float lo = -1.0f, hi = 1.5f;
+        const GenericArg xargs[] = {GenericArg::u64(N), GenericArg::region(A.data(), N, 64),
+                                    GenericArg::f32(lo), GenericArg::f32(hi)};
+        const auto xr = exec_x64(ir, irv, xargs, "clamp_sum_f32");
+        const uint32_t want_bits = uint32_t(xr.xmm0_bits & 0xFFFFFFFFu);
+
+        cross_isa::HarnessSpec spec;
+        spec.gargs[0] = N;
+        spec.fargs[0] = nanbox_f32(lo);
+        spec.fargs[1] = nanbox_f32(hi);
+        spec.bufs = {{1, bytes_of(A), N * 4}};
+        check_kernel_3isa("examples/clamp_sum_f32.jots", "clampsum31", spec,
+                          [&](const auto&, uint64_t, uint64_t fpr, const char* isa) {
+                              const uint32_t got = uint32_t(fpr & 0xFFFFFFFFu);
+                              check(got == want_bits,
+                                    std::format("{} clamp_sum_f32 mismatch: got 0x{:08x}, x86-64=0x{:08x}", isa, got, want_bits));
+                          },
+                          true);
+        ++passed;
+    }
+
+    // 3. dot_f64 (N=19): 3-ISA bit-exact f64 dot product (AVX2 vs NEON vs RVV e64)
+    {
+        const UnitIR ir = load_ir("examples/dot_f64.jots");
+        const auto irv = verify_ir(ir);
+        constexpr size_t N = 19;
+        alignas(64) std::array<double, 24> A{}, B{};
+        for (size_t i = 0; i < N; ++i) {
+            A[i] = double(int(i) - 9) * 0.5;
+            B[i] = double((i % 5) + 1) * 0.25;
+        }
+        const GenericArg xargs[] = {GenericArg::u64(N), GenericArg::region(A.data(), N, 64),
+                                    GenericArg::region(B.data(), N, 64)};
+        const auto xr = exec_x64(ir, irv, xargs, "dot_f64");
+        const uint64_t want_bits = xr.xmm0_bits;
+
+        cross_isa::HarnessSpec spec;
+        spec.gargs[0] = N;
+        spec.bufs = {{1, bytes_of(A), N * 8}, {2, bytes_of(B), N * 8}};
+        check_kernel_3isa("examples/dot_f64.jots", "dotf64_19", spec,
+                          [&](const auto&, uint64_t, uint64_t fpr, const char* isa) {
+                              check(fpr == want_bits,
+                                    std::format("{} dot_f64 mismatch: got 0x{:016x}, x86-64=0x{:016x}", isa, fpr, want_bits));
+                          },
+                          true);
+        ++passed;
+    }
+
+    // 4. fnv1a_hash_u8: 3-ISA bit-exact 64-bit integer hash
+    {
+        const UnitIR ir = load_ir("examples/fnv1a_hash_u8.jots");
+        const auto irv = verify_ir(ir);
+        const std::string msg = "jot-v025-cross-isa-x64-arm64-rv64-bit-exact-parity!";
+        alignas(64) std::array<uint8_t, 64> B{};
+        std::memcpy(B.data(), msg.data(), msg.size());
+        const GenericArg xargs[] = {GenericArg::u64(msg.size()), GenericArg::region(B.data(), msg.size(), 64)};
+        const auto xr = exec_x64(ir, irv, xargs, "fnv1a_hash_u8");
+        const uint64_t want = xr.gpr_bits;
+
+        cross_isa::HarnessSpec spec;
+        spec.gargs[0] = msg.size();
+        spec.bufs = {{1, std::vector<uint8_t>(B.begin(), B.begin() + std::ptrdiff_t(msg.size())), msg.size()}};
+        check_kernel_3isa("examples/fnv1a_hash_u8.jots", "fnv1a", spec,
+                          [&](const auto&, uint64_t gpr, uint64_t, const char* isa) {
+                              check(gpr == want,
+                                    std::format("{} fnv1a_hash_u8 mismatch: got 0x{:016x}, x86-64=0x{:016x}", isa, gpr, want));
+                          });
+        ++passed;
+    }
+
+    // 5. binary_search_u64: 3-ISA bit-exact scalar control flow
+    {
+        const UnitIR ir = load_ir("examples/binary_search_u64.jots");
+        const auto irv = verify_ir(ir);
+        alignas(64) std::array<uint64_t, 10> A = {3, 7, 11, 19, 42, 99, 123, 500, 1024, 4096};
+        const uint64_t key = 123;
+        const GenericArg xargs[] = {GenericArg::u64(A.size()), GenericArg::region(A.data(), A.size(), 64), GenericArg::u64(key)};
+        const auto xr = exec_x64(ir, irv, xargs, "binary_search_u64");
+        check(xr.gpr_bits == 6, "x64 exec binary_search_u64");
+
+        cross_isa::HarnessSpec spec;
+        spec.gargs[0] = A.size();
+        spec.gargs[2] = key;
+        spec.bufs = {{1, bytes_of(A), A.size() * 8}};
+        check_kernel_3isa("examples/binary_search_u64.jots", "bsearch", spec,
+                          [&](const auto&, uint64_t gpr, uint64_t, const char* isa) {
+                              check(gpr == 6, std::format("{} binary_search_u64 got {}, want 6", isa, gpr));
+                          });
+        ++passed;
+    }
+
+    // 6. rt_pid_control_f32 (N=16): hard real-time zero_alloc + WCET across all 3 ISAs
+    {
+        const UnitIR ir = load_ir("kernels/rt_pid_control_f32.jots");
+        const auto irv = verify_ir(ir);
+        constexpr size_t N = 16;
+        alignas(64) std::array<float, N> Sp{}, Meas{}, Out_x64{};
+        alignas(64) std::array<float, 8> Gains{};
+        alignas(64) std::array<float, 2 * N> St_x64{}, St_init{};
+        Gains[0] = 1.5f; Gains[1] = 0.25f; Gains[2] = 0.125f; Gains[3] = 0.0625f; Gains[4] = 16.0f; Gains[5] = -10.0f; Gains[6] = 10.0f;
+        for (size_t i = 0; i < N; ++i) {
+            Sp[i] = float(i) * 0.5f + 1.0f;
+            Meas[i] = float(i) * 0.25f;
+            St_x64[i] = St_init[i] = 0.5f;
+            St_x64[N + i] = St_init[N + i] = 0.25f;
+        }
+        const GenericArg xargs[] = {GenericArg::u64(N), GenericArg::region(Sp.data(), N, 64),
+                                    GenericArg::region(Meas.data(), N, 64), GenericArg::region(Gains.data(), 8, 64),
+                                    GenericArg::region_mut(St_x64.data(), 2 * N, 64), GenericArg::region_mut(Out_x64.data(), N, 64)};
+        (void)exec_x64(ir, irv, xargs, "rt_pid_control_f32");
+
+        cross_isa::HarnessSpec spec;
+        spec.gargs[0] = N;
+        spec.bufs = {{1, bytes_of(Sp), N * 4}, {2, bytes_of(Meas), N * 4}, {3, bytes_of(Gains), 32},
+                     {4, bytes_of(St_init), 2 * N * 4}, {5, {}, N * 4}};
+        check_kernel_3isa("kernels/rt_pid_control_f32.jots", "rt_pid", spec,
+                          [&](const auto& bufs, uint64_t, uint64_t, const char* isa) {
+                              for (size_t i = 0; i < N; ++i) {
+                                  uint32_t got = 0;
+                                  std::memcpy(&got, bufs[4].data() + i * 4, 4);
+                                  check(got == std::bit_cast<uint32_t>(Out_x64[i]),
+                                        std::format("{} rt_pid_control_f32 Out[{}] mismatch vs x86-64", isa, i));
+                              }
+                          });
+        ++passed;
+    }
+
+    // 7. rt_rigid_step_f32 (N=33): multi-buffer hard real-time SIMD across AVX2, NEON & RVV (VLEN=128, 256, 512)
+    {
+        const UnitIR ir = load_ir("kernels/rt_rigid_step_f32.jots");
+        const auto irv = verify_ir(ir);
+        constexpr size_t N = 33;
+        alignas(64) std::array<float, 40> Px0{}, Py0{}, Vx0{}, Vy0{};
+        alignas(64) std::array<float, 8> Params{};
+        Params[0] = 0.0625f; Params[1] = -9.5f; Params[2] = 0.9375f; Params[3] = 64.0f; Params[4] = -0.5f;
+        for (size_t i = 0; i < N; ++i) {
+            Px0[i] = float(i) * 0.5f;
+            Py0[i] = float(i % 7) * 0.5f + 2.0f;
+            Vx0[i] = 1.0f;
+            Vy0[i] = -0.5f;
+        }
+        alignas(64) auto Px = Px0;
+        alignas(64) auto Py = Py0;
+        alignas(64) auto Vx = Vx0;
+        alignas(64) auto Vy = Vy0;
+        const GenericArg xargs[] = {GenericArg::u64(N), GenericArg::region_mut(Px.data(), N, 64),
+                                    GenericArg::region_mut(Py.data(), N, 64), GenericArg::region_mut(Vx.data(), N, 64),
+                                    GenericArg::region_mut(Vy.data(), N, 64), GenericArg::region(Params.data(), 8, 64)};
+        (void)exec_x64(ir, irv, xargs, "rt_rigid_step_f32");
+
+        cross_isa::HarnessSpec spec;
+        spec.gargs[0] = N;
+        spec.bufs = {{1, bytes_of(Px0), N * 4}, {2, bytes_of(Py0), N * 4}, {3, bytes_of(Vx0), N * 4},
+                     {4, bytes_of(Vy0), N * 4}, {5, bytes_of(Params), 32}};
+        check_kernel_3isa("kernels/rt_rigid_step_f32.jots", "rt_rigid33", spec,
+                          [&](const auto& bufs, uint64_t, uint64_t, const char* isa) {
+                              for (size_t i = 0; i < N; ++i) {
+                                  uint32_t gpx = 0, gpy = 0, gvx = 0, gvy = 0;
+                                  std::memcpy(&gpx, bufs[0].data() + i * 4, 4);
+                                  std::memcpy(&gpy, bufs[1].data() + i * 4, 4);
+                                  std::memcpy(&gvx, bufs[2].data() + i * 4, 4);
+                                  std::memcpy(&gvy, bufs[3].data() + i * 4, 4);
+                                  check(gpx == std::bit_cast<uint32_t>(Px[i]) && gpy == std::bit_cast<uint32_t>(Py[i]) &&
+                                            gvx == std::bit_cast<uint32_t>(Vx[i]) && gvy == std::bit_cast<uint32_t>(Vy[i]),
+                                        std::format("{} rt_rigid_step_f32[{}] mismatch vs x86-64 AVX2", isa, i));
+                              }
+                          },
+                          true);
+        ++passed;
+    }
+
+    std::printf("[7.11/v0.2.5] %d passed, 0 failed (3-ISA Bit-Exact Parity: x86-64 AVX2 == qemu-aarch64(%s,%d/7) == qemu-riscv64 RVV(%s,%d/7,%d VLEN runs))\n",
+                passed, live_a64_ran ? "LIVE PASS" : "build-only", live_kernels_a64,
+                live_rv64_ran ? "LIVE PASS" : "build-only", live_kernels_rv64, live_vlen_checks);
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -3843,6 +4193,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(82, "v0.2.4 Bare-Metal jot OS v5 on Live QEMU: Real VirtIO-blk Split-Virtqueue DMA & Bochs VBE LFB", [] {
         test_phase_7_10_v024();
+    });
+    suite(83, "v0.2.5 Live Cross-ISA Parity: x86-64 AVX2 == qemu-aarch64 NEON == qemu-riscv64 RVV 1.0 (VLEN=128/256/512)", [] {
+        test_phase_7_11_v025();
     });
 }
 

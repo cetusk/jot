@@ -6,6 +6,23 @@
 
 ---
 
+## [v0.2.5] - 2026-12-28 — 公式 `qemu-aarch64` / `qemu-riscv64` 実実行による 3-ISA ビット一致実証（`RVV 1.0` VLA `VLEN=128/256/512`）
+
+`v0.2.5` では、自作エミュレータとゼロ LLVM コンパイラの間に潜む「共犯バグ」を ARM64・RISC-V 64 でも根絶するため、既存の認証済み計算・スカラ・ハードリアルタイム全 7 カーネルを公式 **`qemu-aarch64 10.1.2`** および **`qemu-riscv64 10.1.2`**（3 種のハードウェアベクトル長 **`VLEN=128 / 256 / 512`**）上で実実行し、**3 アーキテクチャ完全ビット一致（0 ULP：x86-64 AVX2 ⇔ ARM64 NEON ⇔ RISC-V 64 RVV 1.0）** を実証しました。初回実行で実ハードウェア RVV 1.0 のバグ 2 件を捕捉・修正しています。
+
+### 主な変更点
+
+- **ゼロリンカ Cross-ISA QEMU 実行ハーネス**（`src/jot_cross_isa_harness.hpp`）:
+  `JOT-ARM64-CERT/2`・`JOT-RV64-CERT/1` 認証済み機械語を無改変で包む 64 KiB ページ対応 W^X 静的 ELF64 ハーネスエミッタ（`emit_arm64_qemu_harness` / `emit_rv64_qemu_harness`）を新設しました。未認証証明書のフェイルクローズ拒否、AAPCS64 / LP64D 引数配置、callee-saved レジスタカナリア監視（`x20` / `s1` 破壊時は終了コード `77`）、raw Linux `write`/`exit_group` による戻り値＋全出力バッファのダンプを備えます。
+- **実機 `qemu-riscv64` で捕捉・修正した実ハードウェア RVV 1.0 バグ 2 件**（`src/jot_rv64_emit.hpp`, `src/jot_rv64_tcb.hpp`）:
+  `qemu-riscv64 -cpu rv64,v=true,vlen=128` での実実行により、固定 `VLEN=256` 自作エミュレータでは検出不能だった実シリコン向け仕様バグ 2 件を即座に発見・修正しました：
+  1. **128-bit RVV シリコンでの `LMUL=m1` レーンクランプ**：`LMUL=m2`＋偶数ベクトルレジスタ群（`v2..v26`, スクラッチ `v28/v30`）へ昇格し、単一バイナリで `VLEN=128/256/512+` すべての RVV 1.0 ハードウェア上で `vec<f32,8>` / `vec<f64,4>` を完全 VLA 実行可能にしました（`JOT-RV64-CERT/1` も `m1`/`m2` 対応へ更新）。
+  2. **Tail-Agnostic（`vta=1`）によるマスク外テール破壊**：`vset*vli` を **`tu, mu`（Tail/Mask Undisturbed）** へ変更し、`load.masked` / `mask.lt_u32` の非活性テール要素ゼロ初期化をハードウェア保証しました。
+  あわせて死滅オペランドの即時再利用（in-place `vfmacc.vv`、`select` でのマスクレジスタ即時回収）と枯渇時フェイルクローズ化を導入し、`rt_rigid_step_f32` をスタックスピルゼロで 13 本の `m2` グループ内に収めました。
+- **検証**: 敵対的テスト **Suite 83**（全 83 スイート）を追加し、全 7 カーネル（`axpy_f32`, `clamp_sum_f32`, `dot_f64`, `fnv1a_hash_u8`, `binary_search_u64`, `rt_pid_control_f32`, `rt_rigid_step_f32`）の **x86-64 AVX2 ネイティブ == `qemu-aarch64 10.1.2`（7/7） == `qemu-riscv64 10.1.2`（7/7・15 回 `VLEN=128/256/512` 実行）** ビット完全一致および Suite 79 の無回帰を Windows MSVC `/W4 /WX`・Linux GCC 14.3.0 `-Wall -Wextra -Werror` 双方（警告 0）で確認しました。
+
+---
+
 ## [v0.2.4] - 2026-12-28 — 実機 QEMU ベアメタル `jot OS v5`：実 VirtIO-blk レガシー PCI Split-Virtqueue DMA ＆ Bochs VBE リニアフレームバッファ
 
 `v0.2.4` では、ゼロリンカ・ベアメタルマイクロカーネル（`--format elf-kernel`）を PCI デバイス検出段階から **実機 `qemu-system-x86_64` 上での実ハードウェア DMA ストレージ読み書きおよび実リニアフレームバッファ描画** へ引き上げました。既存の `jot_os_kernel`〜`v4` への回帰をゼロに保ちつつ、すべての Ring-0 特権命令をカーネルエミッタのケイパビリティディスパッチャ内に厳格に閉じ込めています。
