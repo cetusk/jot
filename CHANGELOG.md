@@ -6,6 +6,21 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.3.3] - 2026-12-29 — Standalone Zero-Libc AOT Kernel Async I/O Ring (`pe-exe` Win32 IOCP & `elf-exe` Linux `io_uring`)
+
+`v0.3.3` removes the C++ host runtime bottleneck for high-throughput asynchronous I/O: units using `cap.io_ring_*` (`CapOpId 94..101`, including `IORING_REGISTER_BUFFERS` fixed-buffer zero-copy ops) now compile directly via `jot build --format pe-exe|elf-exe` into **zero-libc, zero-`liburing`, zero-C++ standalone native executables** that speak directly to the OS kernel async ring.
+
+### Highlights
+
+- **Zero-Libc Standalone Async I/O Ring Dispatcher (`emit_dispatch_v033` in `src/jot_aot_exe_runtime.hpp`, wired in `src/jot_aot_emit.hpp`)**:
+  - **Linux (`elf-exe`)**: Hand-assembled x86-64 dispatcher invokes raw kernel syscalls **`SYS_io_uring_setup (425)`**, **`SYS_io_uring_enter (426)`**, **`SYS_io_uring_register (427)`** (`IORING_REGISTER_BUFFERS` / `IORING_UNREGISTER_BUFFERS`), `SYS_mmap (9)` (`IORING_OFF_SQ_RING` / `IORING_OFF_SQES`), and submits true **`IORING_OP_READ_FIXED (4)` / `IORING_OP_WRITE_FIXED (5)` / `IORING_OP_READ (22)` / `IORING_OP_WRITE (23)`** SQEs directly (with automatic raw `SYS_pread64`/`SYS_pwrite64` fallback only if seccomp blocks `io_uring`).
+  - **Windows (`pe-exe`)**: Dynamically resolves native `kernel32.dll` **`CreateIoCompletionPort`**, **`PostQueuedCompletionStatus`**, and **`GetQueuedCompletionStatus`** alongside `OVERLAPPED` offset-addressed `ReadFile`/`WriteFile` with zero CRT or C++ dependency.
+  - Emitted strictly on demand (`cfg.ext_ops_v033 != 0`), preserving **zero byte impact** on all existing Stage 0 / Stage 1 images and the `SHA-256(jotc2) == SHA-256(jotc3)` cross-OS fixed point.
+- **Standalone Execution Verification (Adversarial Suite 91)**:
+  Added **Suite 91** (`kTotalSuites = 91`): compiles both `examples/cli_async_io_ring_fixed.jots` and `examples/cli_async_io_ring.jots` to standalone `pe-exe` and `elf-exe` binaries after full 3-tier verification (`verify_ir` + `JOT-CERT/6` + `JOT-HYBRID/8`), executes both standalone native binaries directly as OS processes (zero `jot` host), and confirms bit-exact output (`JOT-IO-RING-FIXED/1 PASS` / `JOT-IO-RING/1 PASS`) and persisted disk bytes. Verified on Windows MSVC `/W4 /WX` and Linux GCC 14.3.0 `-Wall -Wextra -Werror` (Suites 91/89/86, 0 warnings).
+
+---
+
 ## [v0.3.2] - 2026-12-29 — Pure-`.jots` Vulkan SPIR-V 1.3 Compiler (`jotc_spirv`), Independent `JOT-SPIRV-CERT/1` TCB & Unified `jot --arch spirv`
 
 `v0.3.2` completes **100% pure-`.jots` self-hosted coverage across all 6 target backends** (x86-64 AVX2, ARM64 NEON, RISC-V 64 RVV 1.0, NVIDIA PTX, WebAssembly 1.0, and **Vulkan SPIR-V 1.3**), adding `tools/jotc_spirv.jots` (binary SPIR-V 1.3 emitter + independent zero-trust `JOT-SPIRV-CERT/1` Minimal TCB verifier) and wiring `--arch spirv` directly into the unified pure-`.jots` `jot` CLI driver.

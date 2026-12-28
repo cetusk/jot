@@ -633,6 +633,10 @@ inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in, bo
                         cfg.ext_ops_v016 |= uint64_t(1) << (o->id - kOpMmapOpenRo);
                         continue;
                     }
+                    if (o->id >= kOpIoRingOpen && o->id <= kOpIoRingSubmitFixedWrite) {
+                        cfg.ext_ops_v033 |= uint64_t(1) << (o->id - kOpIoRingOpen);
+                        continue;
+                    }
                     if (o->id > kCapOpAotHiLast) {
                         if (host_only_op.empty()) host_only_op = std::string(o->name);
                         continue;
@@ -647,7 +651,7 @@ inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in, bo
             return err("aot.host_only_cap", "'{}' uses cap.{} (hosted-only capability; run via 'jot run')", in.unit_name, host_only_op);
         }
         // the dispatchers of 64..71 and 77..82 work on the state of an extended image and record failures for cap.last_error
-        if (cfg.ext_ops_hi != 0 || cfg.ext_ops_v016 != 0) cfg.ext_ops |= uint64_t(1) << kOpLastError;
+        if (cfg.ext_ops_hi != 0 || cfg.ext_ops_v016 != 0 || cfg.ext_ops_v033 != 0) cfg.ext_ops |= uint64_t(1) << kOpLastError;
     }
     // Phase 4.4B: kParallelTable rows must name verified helper spans inside the body
     if (in.parallel.size() > kParallelMaxWorkers) return err("aot.parallel_table", "{} cap.parallel_for workers (max {})", in.parallel.size(), kParallelMaxWorkers);
@@ -1724,6 +1728,12 @@ inline std::vector<uint8_t> exe_ro_bytes(const EmitInput& in, const RoLayout& L,
         ro.u64(cfg.ext_ops_v016 & exe::allowed_v016_ops(cfg.granted_caps));
         ro.u64(0);
     }
+    if (cfg.ext_ops_v033 != 0) {  // v0.3.3: exe::ExeConstV033 (standalone cap.io_ring_*)
+        ro.align(8);
+        cfg.ro_v033 = uint32_t(ro.size());
+        ro.u64(cfg.ext_ops_v033 & exe::allowed_v033_ops(cfg.granted_caps));
+        ro.u64(0);
+    }
     return std::move(ro.v);
 }
 
@@ -2469,7 +2479,8 @@ inline std::expected<EmitResult, std::string> emit_binary(const EmitInput& in, F
         if (in.arch == Arch::Arm64) return detail::write_elf_exe_a64(in, *X);
 #else
         // Phase 4.10D: only the handlers of the basic operations 1..8 are compiled in
-        if (in.arch != Arch::X86_64 || X->cfg.ext_ops != 0 || X->cfg.ext_ops_hi != 0 || X->cfg.ext_ops_v016 != 0) {
+        if (in.arch != Arch::X86_64 || X->cfg.ext_ops != 0 || X->cfg.ext_ops_hi != 0 || X->cfg.ext_ops_v016 != 0 ||
+            X->cfg.ext_ops_v033 != 0) {
             return detail::err("aot.genesis_basic_ops", "'{}' uses a capability operation outside 1..8: jot_genesis builds basic x86-64 programs only", in.unit_name);
         }
 #endif

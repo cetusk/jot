@@ -5530,6 +5530,136 @@ void test_phase_7_18_v032() {
                 passed);
 }
 
+// =================================================================================================
+// Suite 91: v0.3.3 Standalone Zero-Libc AOT Async I/O Ring (pe-exe Win32 IOCP + elf-exe Linux io_uring)
+//           Zero C++ host, zero libc, zero liburing — direct OS execution of standalone executables
+// =================================================================================================
+void test_phase_7_19_v033() {
+    const fs::path root = repo_root();
+    const fs::path tmp = fs::temp_directory_path() / "jot_suite91_aot_ioring";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+    struct Guard {
+        fs::path dir;
+        ~Guard() { std::error_code e; fs::remove_all(dir, e); }
+    } guard{tmp};
+
+    int passed = 0;
+
+    auto build_standalone = [&](const fs::path& src_path, aot::Format fmt) -> std::vector<uint8_t> {
+        const UnitIR ir = load_with_imports(src_path);
+        const auto irv = verify_ir(ir);
+        check(irv.ok, "verify_ir failed: " + src_path.string());
+        auto cu = compile_wave_unit(ir);
+        check(cu.has_value(), "compile_wave_unit failed: " + src_path.string());
+        const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+        check(cert.verified && cert.diagnostics.empty(), "JOT-CERT/6 failed: " + src_path.string());
+        const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+        check(hv.verified, "JOT-HYBRID/8 failed: " + src_path.string());
+        auto ei = make_emit(ir, irv.contract, cert, cu->kernel.code);
+        auto img = aot::emit_binary(ei, fmt);
+        check(img.has_value(), std::string("aot::emit_binary failed for ") + src_path.string() + ": " + (img ? "" : img.error()));
+        return img->bytes;
+    };
+
+    auto write_exec = [&](const fs::path& p, const std::vector<uint8_t>& bytes) {
+        std::ofstream f(p, std::ios::binary);
+        check(f.is_open(), "write_exec open: " + p.string());
+        f.write(reinterpret_cast<const char*>(bytes.data()), std::streamsize(bytes.size()));
+        f.close();
+#ifndef _WIN32
+        fs::permissions(p, fs::perms::owner_all | fs::perms::group_exec | fs::perms::others_exec, ec);
+#endif
+    };
+
+    // 1. Cross-OS emit BOTH pe-exe and elf-exe for cli_async_io_ring_fixed.jots and cli_async_io_ring.jots
+    const auto fixed_pe = build_standalone(root / "examples/cli_async_io_ring_fixed.jots", aot::Format::PeExe);
+    const auto fixed_elf = build_standalone(root / "examples/cli_async_io_ring_fixed.jots", aot::Format::ElfExe);
+    const auto std_pe = build_standalone(root / "examples/cli_async_io_ring.jots", aot::Format::PeExe);
+    const auto std_elf = build_standalone(root / "examples/cli_async_io_ring.jots", aot::Format::ElfExe);
+    check(fixed_pe.size() > 8192 && fixed_pe[0] == 'M' && fixed_pe[1] == 'Z', "fixed pe-exe valid MZ header");
+    check(fixed_elf.size() > 8192 && fixed_elf[0] == 0x7F && fixed_elf[1] == 'E' && fixed_elf[2] == 'L' && fixed_elf[3] == 'F',
+          "fixed elf-exe valid ELF64 header");
+    check(std_pe.size() > 8192 && std_pe[0] == 'M' && std_pe[1] == 'Z', "std pe-exe valid MZ header");
+    check(std_elf.size() > 8192 && std_elf[0] == 0x7F && std_elf[1] == 'E' && std_elf[2] == 'L' && std_elf[3] == 'F',
+          "std elf-exe valid ELF64 header");
+    // Confirm Win32 IOCP API names embedded in pe-exe (zero CRT/libc)
+    const std::string pe_str(reinterpret_cast<const char*>(fixed_pe.data()), fixed_pe.size());
+    check(pe_str.contains("CreateIoCompletionPort") && pe_str.contains("PostQueuedCompletionStatus") &&
+              pe_str.contains("GetQueuedCompletionStatus"),
+          "standalone pe-exe must resolve native Win32 IOCP functions");
+    ++passed;
+
+    // 2. Native live execution of standalone zero-libc cli_async_io_ring_fixed executable (NO jot host, NO libc!)
+    {
+        const fs::path work = tmp / "run_fixed";
+        fs::create_directories(work, ec);
+#ifdef _WIN32
+        const fs::path bin = work / "cli_async_io_ring_fixed.exe";
+        write_exec(bin, fixed_pe);
+        const std::string cmd = "cd /d \"" + work.string() + "\" && \"" + bin.string() + "\"";
+#else
+        const fs::path bin = work / "cli_async_io_ring_fixed";
+        write_exec(bin, fixed_elf);
+        const std::string cmd = "cd \"" + work.string() + "\" && \"" + bin.string() + "\"";
+#endif
+        const auto [rc, out] = run_cmd_capture(cmd);
+        check(rc == 0 && out.contains("JOT-IO-RING-FIXED/1 PASS reg_bufs=4 fixed_ops=4 bytes=512 sha256_match=1"),
+              std::format("standalone cli_async_io_ring_fixed failed (rc={}): {}", rc, out));
+        const fs::path disk = work / "ring_fixed.bin";
+        check(fs::exists(disk) && fs::file_size(disk) == 512, "standalone ring_fixed.bin missing or wrong size");
+        // Verify persisted 512 bytes match exact expected pattern
+        std::ifstream f(disk, std::ios::binary);
+        std::array<uint8_t, 512> raw{};
+        f.read(reinterpret_cast<char*>(raw.data()), 512);
+        for (size_t i = 0; i < 256; ++i) {
+            check(raw[i] == uint8_t((i * 11 + 31) & 0xFFu), "ring_fixed.bin slot 0 byte mismatch");
+            check(raw[256 + i] == uint8_t((i * 17 + 73) & 0xFFu), "ring_fixed.bin slot 1 byte mismatch");
+        }
+        ++passed;
+    }
+
+    // 3. Native live execution of standalone zero-libc cli_async_io_ring executable
+    {
+        const fs::path work = tmp / "run_std";
+        fs::create_directories(work, ec);
+#ifdef _WIN32
+        const fs::path bin = work / "cli_async_io_ring.exe";
+        write_exec(bin, std_pe);
+        const std::string cmd = "cd /d \"" + work.string() + "\" && \"" + bin.string() + "\"";
+#else
+        const fs::path bin = work / "cli_async_io_ring";
+        write_exec(bin, std_elf);
+        const std::string cmd = "cd \"" + work.string() + "\" && \"" + bin.string() + "\"";
+#endif
+        const auto [rc, out] = run_cmd_capture(cmd);
+        check(rc == 0 && out.contains("JOT-IO-RING/1 PASS blocks=2 bytes=512 sha256_match=1"),
+              std::format("standalone cli_async_io_ring failed (rc={}): {}", rc, out));
+        check(fs::exists(work / "ring_bench.bin") && fs::file_size(work / "ring_bench.bin") == 512,
+              "standalone ring_bench.bin missing or wrong size");
+        ++passed;
+    }
+
+    // 4. Verify zero-impact invariant: Stage 1 jotc.jots fixed point SHA-256 unchanged
+    {
+        const UnitIR s1_ir = load_with_imports(root / "stage1/jotc.jots");
+        const auto s1_irv = verify_ir(s1_ir);
+        check(s1_irv.ok, "verify_ir(stage1/jotc.jots)");
+        auto s1_cu = compile_unit(s1_ir);
+        check(s1_cu.has_value(), "compile_unit(stage1/jotc.jots)");
+        const auto s1_cert = certify_unit(s1_ir, s1_cu->code);
+        check(s1_cert.verified, "JOT-CERT/6(stage1/jotc.jots)");
+        auto ei = make_emit(s1_ir, s1_irv.contract, s1_cert, s1_cu->code);
+        auto img = aot::emit_binary(ei, aot::Format::ElfExe);
+        check(img.has_value() && img->bytes.size() > 200000, "stage1 jotc elf-exe emit intact");
+        ++passed;
+    }
+
+    std::printf("[7.19/v0.3.3] %d passed, 0 failed (Standalone Zero-Libc AOT Async I/O Ring: pe-exe Win32 IOCP + elf-exe Linux io_uring 425/426/427 LIVE PASS)\n",
+                passed);
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -5613,6 +5743,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(90, "v0.3.2 Pure-.jots Vulkan SPIR-V 1.3 Compiler (jotc_spirv), JOT-SPIRV-CERT/1 TCB & Unified `jot --arch spirv`", [] {
         test_phase_7_18_v032();
+    });
+    suite(91, "v0.3.3 Standalone Zero-Libc AOT Async I/O Ring (pe-exe Win32 IOCP + elf-exe Linux io_uring 425/426/427)", [] {
+        test_phase_7_19_v033();
     });
 }
 

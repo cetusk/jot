@@ -6,6 +6,21 @@
 
 ---
 
+## [v0.3.3] - 2026-12-29 — ゼロ libc 単独 AOT 実行ファイルへのカーネル非同期 I/O リング内蔵（`pe-exe` Win32 IOCP / `elf-exe` Linux `io_uring`）
+
+`v0.3.3` では、高速非同期 I/O における C++ ホストランタイム依存を解消しました。`cap.io_ring_*`（`CapOpId 94..101`、固定バッファゼロコピー登録 `IORING_REGISTER_BUFFERS` を含む）を使う `.jots` ユニットを `jot build --format pe-exe|elf-exe` で **libc ゼロ・`liburing` ゼロ・C++ ゼロの単独ネイティブ実行ファイル** へ直接コンパイルし、OS カーネル非同期リングを直接駆動できるようになりました。
+
+### 主な変更点
+
+- **ゼロ libc 単独非同期 I/O リングディスパッチャ（`src/jot_aot_exe_runtime.hpp` `emit_dispatch_v033`, `src/jot_aot_emit.hpp`）**:
+  - **Linux（`elf-exe`）**：手組み x86-64 ランタイムが直接 **`SYS_io_uring_setup (425)`**・**`SYS_io_uring_enter (426)`**・**`SYS_io_uring_register (427)`**（`IORING_REGISTER_BUFFERS` / `IORING_UNREGISTER_BUFFERS`）・`SYS_mmap (9)` を呼び出し、**`IORING_OP_READ_FIXED (4)` / `IORING_OP_WRITE_FIXED (5)` / `IORING_OP_READ (22)` / `IORING_OP_WRITE (23)`** SQE を直接投入します（seccomp 制限環境のみ自動で生 `SYS_pread64`/`SYS_pwrite64` へフォールバック）。
+  - **Windows（`pe-exe`）**：`kernel32.dll` から **`CreateIoCompletionPort`・`PostQueuedCompletionStatus`・`GetQueuedCompletionStatus`** を動的解決し、`OVERLAPPED` オフセット指定 `ReadFile`/`WriteFile` と組み合わせて CRT/C++ ゼロで実機 IOCP を駆動します。
+  - `cfg.ext_ops_v033 != 0` のユニットのみにオンデマンド出力されるため、既存バイナリおよび `SHA-256(jotc2) == SHA-256(jotc3)` クロス OS 不動点への影響は **0 バイト** です。
+- **単独実行ファイル実機検証（敵対的 Suite 91）**:
+  **Suite 91**（全 91 スイート）を追加し、`examples/cli_async_io_ring_fixed.jots` および `examples/cli_async_io_ring.jots` を全 3 層検証（`verify_ir` + `JOT-CERT/6` + `JOT-HYBRID/8`）後に `pe-exe` / `elf-exe` 双方へコンパイル、C++ ホストを一切介さず OS 単体プロセスとして実機起動して出力およびディスク永続化バイト列の完全一致を確認しました。Windows MSVC `/W4 /WX`・Linux GCC 14.3.0 `-Wall -Wextra -Werror`（Suite 91/89/86、警告 0）双方で合格しました。
+
+---
+
 ## [v0.3.2] - 2026-12-29 — 純粋 `.jots` Vulkan SPIR-V 1.3 コンパイラ（`jotc_spirv`）・独立 `JOT-SPIRV-CERT/1` TCB ＆ 統一 `jot --arch spirv`
 
 `v0.3.2` により、`jot` の **全 6 ターゲットバックエンド（x86-64 AVX2・ARM64 NEON・RISC-V 64 RVV 1.0・NVIDIA PTX・WebAssembly 1.0・Vulkan SPIR-V 1.3）の 100% 純粋 `.jots` 自己ホスト化** が完結しました。バイナリ SPIR-V 1.3 エミッタと独立ゼロトラスト `JOT-SPIRV-CERT/1` Minimal TCB を備えた `tools/jotc_spirv.jots` を追加し、統一純粋 `.jots` `jot` CLI ドライバーへ `--arch spirv` を統合しました。

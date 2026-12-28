@@ -148,6 +148,7 @@ struct ExeConfig {
     uint64_t ext_ops = 0;                    // Phase 4.4: bit k set: the unit uses CapOpId k (9..53); 0: the Phase S1 image
     uint64_t ext_ops_hi = 0;                 // Phase 4.10C: bit k - 64 set: the unit uses CapOpId k (64..71)
     uint64_t ext_ops_v016 = 0;               // v0.1.6: bit k - 77 set: the unit uses CapOpId k (77..82: mmap + atomic)
+    uint64_t ext_ops_v033 = 0;               // v0.3.3: bit k - 94 set: the unit uses CapOpId k (94..101: standalone io_ring)
     uint64_t hal_ops_v024 = 0;               // v0.2.4: bit 0 = kOpHalBlkRw, bit 1 = kOpHalFbBlit (zero impact on earlier kernels)
     uint64_t max_io_ops = kMaxIoOps;         // ExeConst quotas (jot build --max-io-ops / --max-io-mb; UINT64_MAX: unlimited)
     uint64_t max_io_bytes = kMaxIoBytes;
@@ -172,6 +173,7 @@ struct ExeConfig {
     uint32_t ro_alloc = 0;                 // Phase 4.4.5B: .rodata offset of the max_alloc_bytes qword (extended images)
     uint32_t ro_hi = 0;                    // Phase 4.10C: .rodata offset of its ExeConstHi (ext_ops_hi != 0)
     uint32_t ro_v016 = 0;                  // v0.1.6: .rodata offset of its ExeConstV016 (ext_ops_v016 != 0)
+    uint32_t ro_v033 = 0;                  // v0.3.3: .rodata offset of its ExeConstV033 (ext_ops_v033 != 0)
     // Phase 4.5 §3: cap.parallel_for runs on a persistent worker pool (PoolState after ExtState, kWinImportsPool). Phase 4.5B:
     // the Stage 1 DISPATCH_EXT_* blobs carry the same pool (stage1_ext_config), so every extended Stage 1 image has it too.
     bool persistent_pool = true;
@@ -487,6 +489,61 @@ inline constexpr uint64_t allowed_v016_ops(uint32_t granted_caps) noexcept {
 }
 static_assert(allowed_v016_ops(kCapMmap) == 0x0Fu && allowed_v016_ops(kCapParallel) == 0x30u);
 
+// ---- v0.3.3: standalone zero-libc cap.io_ring_* (94..101: Linux io_uring 425/426/427 + Windows IOCP), emit_dispatch_v033 ---
+inline constexpr uint32_t kV033RingSlots = 4;
+inline constexpr uint32_t kV033RegBufs = 8;
+inline constexpr uint32_t kV033PendCap = 16;
+struct V033Ring {
+    uint64_t live;              // +0   0 = free, 1 = occupied
+    uint64_t closes;            // +8   generation = closes + 1
+    uint64_t backend;           // +16  1 = Linux io_uring, 2 = Win32 IOCP, 3 = Linux pread/pwrite fallback
+    uint64_t ring_fd;           // +24  Linux: io_uring fd | Windows: IOCP HANDLE
+    uint64_t sq_ring;           // +32  Linux: mmap SQ/CQ ring base
+    uint64_t sq_ring_len;       // +40
+    uint64_t sqes;              // +48  Linux: mmap SQEs base
+    uint64_t sqes_len;          // +56
+    uint32_t sq_head_off;       // +64
+    uint32_t sq_tail_off;       // +68
+    uint32_t sq_mask_off;       // +72
+    uint32_t sq_array_off;      // +76
+    uint32_t cq_head_off;       // +80
+    uint32_t cq_tail_off;       // +84
+    uint32_t cq_mask_off;       // +88
+    uint32_t cq_cqes_off;       // +92
+    uint64_t fixed_count;       // +96  number of registered fixed buffers (0..8)
+    uint64_t fixed_registered;  // +104 1 if kernel IORING_REGISTER_BUFFERS succeeded (or Win32 pinned)
+    uint64_t pend_head;         // +112 fallback completion queue head
+    uint64_t pend_tail;         // +120 fallback completion queue tail
+    uint64_t fixed_iov[kV033RegBufs][2];  // +128..+255 ({base, len}: exact Linux struct iovec)
+    uint64_t pend_ev[kV033PendCap][2];    // +256..+511 ({tag, bytes_or_err})
+};
+static_assert(sizeof(V033Ring) == 512 && offsetof(V033Ring, fixed_iov) == 128 && offsetof(V033Ring, pend_ev) == 256);
+enum V033Fn : uint32_t { kV33CreateIocp, kV33PostIocp, kV33GetIocp, kV33FnCount };
+inline constexpr std::array<std::string_view, kV33FnCount> kV033FnNames = {
+    "CreateIoCompletionPort", "PostQueuedCompletionStatus", "GetQueuedCompletionStatus"};
+struct V033State {
+    V033Ring rings[kV033RingSlots];
+    uint64_t fn[kV33FnCount];
+    uint64_t ready;
+    uint64_t slot;
+    uint64_t params[16];  // 128 B scratch: Linux IoUringParams (120 B) or Win32 OVERLAPPED (32 B) + out words
+    uint64_t args[6];     // saved cap args 0..5
+};
+static_assert(std::is_standard_layout_v<V033State> && sizeof(V033State) % 8 == 0);
+struct ExeConstV033 {
+    uint64_t allowed_ops = 0;  // bit k - 94 set: image uses CapOpId k (94..101) and capability granted
+    uint64_t reserved = 0;
+};
+static_assert(sizeof(ExeConstV033) == 16);
+inline constexpr uint64_t allowed_v033_ops(uint32_t granted_caps) noexcept {
+    uint64_t m = 0;
+    for (uint32_t op = kOpIoRingOpen; op <= kOpIoRingSubmitFixedWrite; ++op) {
+        if ((required_cap_bit(op) & granted_caps) != 0) m |= uint64_t(1) << (op - kOpIoRingOpen);
+    }
+    return m;
+}
+static_assert(allowed_v033_ops(kCapFsRead | kCapFsWrite) == 0xFFu && allowed_v033_ops(kCapFsRead) == 0x7Bu);
+
 // ---- Phase 4.5 §3: the persistent cap.parallel_for pool (an extended image with cfg.persistent_pool) ----------------------
 // PoolState follows ExtState (64-byte aligned). The workspace (kParallelMaxThreads blocks of kParallelBlockBytes, mapped once)
 // keeps one block per worker: the Phase 4.4B fields {entry, begin, end, In, Out, extra, &ctx, result, tid, mxcsr} plus
@@ -519,7 +576,8 @@ inline constexpr uint32_t kFutexWaitPrivate = 128, kFutexWakePrivate = 129;
 // Data block layout: KernelCtx | CapRuntimeState | (Windows) argument bytes | (extended) ExtState | (pool) PoolState |
 // (Windows --sandbox) NtState | (Phase 4.10C: operations 64..71) HiState
 struct Layout {
-    uint32_t state_at = kStateAt, tokens_at = kTokensAt, ext_at = 0, bytes = 0, pool_at = 0, nt_at = 0, hi_at = 0, v016_at = 0;
+    uint32_t state_at = kStateAt, tokens_at = kTokensAt, ext_at = 0, bytes = 0, pool_at = 0, nt_at = 0, hi_at = 0, v016_at = 0,
+             v033_at = 0;
 };
 // `wide` (Phase 4.4.5): a parameter index >= 7 lives in the KernelCtxExt tail (ctx + 320 + 8k), so CapRuntimeState moves past
 // it exactly as in an extended image; a non-extended unit with <= 7 parameters keeps the 320-byte layout byte for byte.
@@ -565,6 +623,10 @@ inline Layout exe_layout(Os os, const ExeConfig& cfg) noexcept {
     if (cfg.ext_ops_v016 != 0) {
         L.v016_at = (L.bytes + 63u) & ~63u;
         L.bytes = L.v016_at + uint32_t(sizeof(V016State));
+    }
+    if (cfg.ext_ops_v033 != 0) {
+        L.v033_at = (L.bytes + 63u) & ~63u;
+        L.bytes = L.v033_at + uint32_t(sizeof(V033State));
     }
     return L;
 }
@@ -9519,6 +9581,804 @@ inline void emit_dispatch_v016(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         }
     }
 }
+
+// =====================================================================================================================
+// v0.3.3: Standalone zero-libc cap.io_ring_* (94..101) — Linux io_uring (syscalls 425/426/427) / Windows IOCP
+// Placed in front of emit_dispatch_v016 / emit_dispatch_hi / emit_dispatch ONLY when cfg.ext_ops_v033 != 0.
+// =====================================================================================================================
+inline void emit_dispatch_v033(Asm& a, Os os, const ExeConfig& cfg, Asm::Label next_disp) {
+    static constexpr Reg kSaved[8] = {rbx, rbp, rsi, rdi, r12, r13, r14, r15};
+    static constexpr int32_t kFrame = 136;
+    const Layout L = exe_layout(os, cfg);
+    const LayoutScope scope(L);
+    const bool win = os == Os::Windows;
+    const auto has = [&](uint32_t op) { return ((cfg.ext_ops_v033 >> (op - kOpIoRingOpen)) & 1u) != 0; };
+    const auto rs = [&](size_t field, int index = -1, int scale = 8) { return M{rbx, int32_t(L.v033_at + field), index, scale}; };
+    const auto xs = [&](size_t field, int index = -1, int scale = 1) { return M{rbx, int32_t(L.ext_at + field), index, scale}; };
+    const auto at = [](Reg r, size_t field) { return M{r, int32_t(field)}; };
+    using S = V033State;
+    using R = V033Ring;
+    const auto sys = [&](uint32_t nr) {
+        a.imm(rax, nr);
+        a.syscall();
+    };
+    const auto fn = [&](V033Fn k) { a.call_mem(rs(offsetof(S, fn) + 8 * size_t(k))); };
+    const auto cmp_j = [&](Reg r, int32_t v, CC c, Asm::Label to) {
+        a.alu(Alu::Cmp, r, v);
+        a.jcc(c, to);
+    };
+    const auto zero_j = [&](Reg r, Asm::Label to) {
+        a.test(r, r);
+        a.jcc(CC::E, to);
+    };
+    const auto set_j = [&](Reg r, Asm::Label to) {
+        a.test(r, r);
+        a.jcc(CC::NE, to);
+    };
+    const auto false_j = [&](Asm::Label to) {
+        a.test32(rax, rax);
+        a.jcc(CC::E, to);
+    };
+    const auto mfence = [&]() { a.bytes(std::string_view("\x0F\xAE\xF0", 3)); };
+
+    std::array<Asm::Label, kCapErrKindCount> fail_k{};
+    std::array<bool, kCapErrKindCount> fail_used{};
+    const auto fail_as = [&](uint32_t kind) {
+        if (!fail_used[kind]) fail_k[kind] = a.label();
+        fail_used[kind] = true;
+        return fail_k[kind];
+    };
+    const Asm::Label fail_os = a.label(), done = a.label(), leave = a.label(), record = a.label(), out = a.label(),
+                     bounds = a.label(), find_ring = a.label(), find_fd = a.label(), need_fn = a.label();
+    const Asm::Label invalid = fail_as(kErrInvalidArg);
+    const Asm::Label bad_handle = fail_as(kErrBadHandle);
+
+    // ---- entry: ecx = op id, rdx = &KernelCtx -----------------------------------------------------------------------
+    a.lea(rax, M{rcx, -int32_t(kOpIoRingOpen)});
+    a.mov32(rax, rax);
+    cmp_j(rax, int32_t(kOpIoRingSubmitFixedWrite - kOpIoRingOpen), CC::A, next_disp);
+    for (Reg r : kSaved) a.push(r);
+    a.alu(Alu::Sub, rsp, kFrame);
+    a.lea(rbx, Sym::Data, kCtxAt);
+    a.mov32(rbp, rax);
+
+    // 1. Validate KernelCtx & shadow region bounds
+    const Asm::Label bad_context = fail_as(kErrBadContext);
+    a.alu(Alu::Cmp, rdx, rbx);
+    a.jcc(CC::NE, bad_context);
+    a.lea(rax, st(0));
+    a.alu(Alu::Cmp, rax, M{rbx, kCapCtxAt});
+    a.jcc(CC::NE, bad_context);
+    a.load32(rax, M{rbx, kCountAt});
+    a.alu(Alu::Cmp, rax, st(offsetof(CapRuntimeState, region_count)));
+    a.jcc(CC::NE, bad_context);
+    {
+        a.imm(rcx, 0);
+        const Asm::Label loop = a.here();
+        a.load(rax, M{rbx, kBoundsAt, rcx, 8});
+        a.alu(Alu::Cmp, rax, st(offsetof(CapRuntimeState, shadow), rcx));
+        a.jcc(CC::NE, bad_context);
+        a.inc(rcx);
+        cmp_j(rcx, int32_t(3 * abi::kKernelCtxMaxRegions), CC::B, loop);
+    }
+
+    // 2. Permission check (ExeConstV033::allowed_ops)
+    a.lea(r11, Sym::Ro, cfg.ro_v033);
+    a.bt(at(r11, offsetof(ExeConstV033, allowed_ops)), rbp);
+    a.jcc(CC::AE, fail_as(kErrPermissionDenied));
+
+    // 3. Operation quota
+    a.lea(r11, Sym::Ro, cfg.ro_const);
+    a.load(rax, st(offsetof(CapRuntimeState, io_ops)));
+    a.alu(Alu::Cmp, rax, at(r11, offsetof(ExeConst, max_io_ops)));
+    a.jcc(CC::AE, fail_as(kErrQuotaExceeded));
+    a.inc(rax);
+    a.store(st(offsetof(CapRuntimeState, io_ops)), rax);
+    if (win) a.clear_teb_last_error();
+
+    // Snapshot all 6 capability arguments into V033State::args[0..5]
+    for (size_t k = 0; k < 6; ++k) {
+        a.load(rax, M{rbx, abi::cap_arg_offset(k)});
+        a.store(rs(offsetof(S, args) + 8 * k), rax);
+    }
+
+    std::array<Asm::Label, kOpIoRingSubmitFixedWrite - kOpIoRingOpen + 1> op{};
+    for (uint32_t k = kOpIoRingOpen; k <= kOpIoRingSubmitFixedWrite; ++k) {
+        op[k - kOpIoRingOpen] = a.label();
+        if (has(k)) cmp_j(rbp, int32_t(k - kOpIoRingOpen), CC::E, op[k - kOpIoRingOpen]);
+    }
+    a.jmp(fail_as(kErrPermissionDenied));
+
+    const auto check_buf = [&](Reg p, Reg n, bool writable) {
+        a.mov(rdi, p);
+        a.mov(rsi, n);
+        a.imm(rdx, writable ? 1 : 0);
+        a.call(bounds);
+        false_j(fail_as(kErrBufferBounds));
+    };
+
+    // ========================================================================= cap.io_ring_open (94)
+    if (has(kOpIoRingOpen)) {
+        a.bind(op[0]);
+        a.load(r12, rs(offsetof(S, args)));  // entries
+        zero_j(r12, invalid);
+        cmp_j(r12, 64, CC::A, invalid);
+        // Find free V033Ring slot (0..kV033RingSlots-1)
+        const Asm::Label slot_ok = a.label(), slot_loop = a.label();
+        a.imm(rcx, 0);
+        a.lea(r15, rs(offsetof(S, rings)));
+        a.bind(slot_loop);
+        a.load(rax, at(r15, offsetof(R, live)));
+        zero_j(rax, slot_ok);
+        a.alu(Alu::Add, r15, int32_t(sizeof(R)));
+        a.inc(rcx);
+        cmp_j(rcx, int32_t(kV033RingSlots), CC::B, slot_loop);
+        a.jmp(fail_as(kErrQuotaExceeded));
+
+        a.bind(slot_ok);
+        a.inc(rcx);  // 1-based slot
+        a.store(rs(offsetof(S, slot)), rcx);
+        // Zero ring fields from +16 to +255
+        a.imm(rcx, 16);
+        const Asm::Label zloop = a.here();
+        a.store_imm(M{r15, 0, rcx, 1}, 0);
+        a.alu(Alu::Add, rcx, 8);
+        cmp_j(rcx, 256, CC::B, zloop);
+
+        if (win) {
+            a.call(need_fn);
+            false_j(fail_os);
+            a.imm(rcx, UINT64_MAX);  // INVALID_HANDLE_VALUE
+            a.imm(rdx, 0);
+            a.imm(r8, 0);
+            a.imm(r9, 0);
+            fn(kV33CreateIocp);
+            zero_j(rax, fail_os);
+            a.store(at(r15, offsetof(R, ring_fd)), rax);
+            a.store_imm(at(r15, offsetof(R, backend)), 2);  // Win32Iocp
+            a.store_imm(at(r15, offsetof(R, live)), 1);
+        } else {
+            const Asm::Label lin_fb = a.label(), lin_done = a.label(), lin_fail_unmap_sq = a.label(), lin_fail_close = a.label();
+            // Zero 128-byte params scratch
+            a.imm(rcx, 0);
+            const Asm::Label pz = a.here();
+            a.store_imm(rs(offsetof(S, params), rcx, 8), 0);
+            a.inc(rcx);
+            cmp_j(rcx, 16, CC::B, pz);
+            // SYS_io_uring_setup(425, entries, &params)
+            a.mov(rdi, r12);
+            a.lea(rsi, rs(offsetof(S, params)));
+            sys(425);
+            a.test(rax, rax);
+            a.jcc(CC::S, lin_fb);
+            a.mov(r13, rax);  // ring_fd
+            // Check IORING_FEAT_SINGLE_MMAP (bit 0 at params + 20)
+            a.load32(rax, rs(offsetof(S, params) + 20));
+            a.test_imm(rax, 1);
+            a.jcc(CC::E, lin_fail_close);
+            // sq_ring_sz = sq_off.array(+64) + sq_entries(+0)*4; cq_ring_sz = cq_off.cqes(+100) + cq_entries(+4)*16
+            a.load32(rax, rs(offsetof(S, params) + 0));
+            a.shl(rax, 2);
+            a.load32(rcx, rs(offsetof(S, params) + 64));
+            a.alu(Alu::Add, rax, rcx);
+            a.load32(rdx, rs(offsetof(S, params) + 4));
+            a.shl(rdx, 4);
+            a.load32(rcx, rs(offsetof(S, params) + 100));
+            a.alu(Alu::Add, rdx, rcx);
+            a.alu(Alu::Cmp, rax, rdx);
+            a.cmov(CC::B, rax, rdx);
+            a.mov(r14, rax);  // ring_sz
+            // mmap(0, ring_sz, PROT_READ|PROT_WRITE=3, MAP_SHARED|MAP_POPULATE=0x8001, ring_fd, 0)
+            a.imm(rdi, 0);
+            a.mov(rsi, r14);
+            a.imm(rdx, 3);
+            a.imm(r10, 0x8001);
+            a.mov(r8, r13);
+            a.imm(r9, 0);
+            sys(9);
+            a.imm(rcx, UINT64_MAX - 4095);
+            a.alu(Alu::Cmp, rax, rcx);
+            a.jcc(CC::A, lin_fail_close);
+            a.store(at(r15, offsetof(R, sq_ring)), rax);
+            a.store(at(r15, offsetof(R, sq_ring_len)), r14);
+            // mmap sqes: sqes_sz = sq_entries * 64, offset = 0x10000000
+            a.load32(rsi, rs(offsetof(S, params) + 0));
+            a.shl(rsi, 6);
+            a.mov(r14, rsi);
+            a.imm(rdi, 0);
+            a.imm(rdx, 3);
+            a.imm(r10, 0x8001);
+            a.mov(r8, r13);
+            a.imm(r9, 0x10000000);
+            sys(9);
+            a.imm(rcx, UINT64_MAX - 4095);
+            a.alu(Alu::Cmp, rax, rcx);
+            a.jcc(CC::A, lin_fail_unmap_sq);
+            a.store(at(r15, offsetof(R, sqes)), rax);
+            a.store(at(r15, offsetof(R, sqes_len)), r14);
+            a.store(at(r15, offsetof(R, ring_fd)), r13);
+            // Copy 8 u32 ring offsets
+            const auto cp_off = [&](size_t p_off, size_t r_off) {
+                a.load32(rax, rs(offsetof(S, params) + p_off));
+                a.store32(at(r15, r_off), rax);
+            };
+            cp_off(40, offsetof(R, sq_head_off));
+            cp_off(44, offsetof(R, sq_tail_off));
+            cp_off(48, offsetof(R, sq_mask_off));
+            cp_off(64, offsetof(R, sq_array_off));
+            cp_off(80, offsetof(R, cq_head_off));
+            cp_off(84, offsetof(R, cq_tail_off));
+            cp_off(88, offsetof(R, cq_mask_off));
+            cp_off(100, offsetof(R, cq_cqes_off));
+            a.store_imm(at(r15, offsetof(R, backend)), 1);  // LinuxIoUring
+            a.store_imm(at(r15, offsetof(R, live)), 1);
+            a.jmp(lin_done);
+
+            a.bind(lin_fail_unmap_sq);
+            a.load(rdi, at(r15, offsetof(R, sq_ring)));
+            a.load(rsi, at(r15, offsetof(R, sq_ring_len)));
+            sys(11);  // munmap
+            a.bind(lin_fail_close);
+            a.mov(rdi, r13);
+            sys(3);   // close
+            a.bind(lin_fb);
+            a.store_imm(at(r15, offsetof(R, ring_fd)), -1);
+            a.store_imm(at(r15, offsetof(R, backend)), 3);  // pread/pwrite fallback
+            a.store_imm(at(r15, offsetof(R, live)), 1);
+            a.bind(lin_done);
+        }
+        a.load(rax, at(r15, offsetof(R, closes)));
+        a.inc(rax);
+        a.shl(rax, kCapHandleGenShift);
+        a.alu(Alu::Or, rax, rs(offsetof(S, slot)));
+        a.jmp(leave);
+    }
+
+    // ========================================================================= cap.io_ring_register_buf (99)
+    if (has(kOpIoRingRegisterBuf)) {
+        a.bind(op[kOpIoRingRegisterBuf - kOpIoRingOpen]);
+        a.load(rdi, rs(offsetof(S, args) + 0));
+        a.call(find_ring);
+        zero_j(rax, bad_handle);
+        a.mov(r15, rax);
+        a.load(r12, rs(offsetof(S, args) + 8));   // buf
+        a.load(r13, rs(offsetof(S, args) + 16));  // len
+        zero_j(r13, invalid);
+        cmp_j(r13, 16777216, CC::A, invalid);
+        check_buf(r12, r13, true);
+        a.load(r14, at(r15, offsetof(R, fixed_count)));
+        cmp_j(r14, int32_t(kV033RegBufs), CC::AE, fail_as(kErrQuotaExceeded));
+        // Store fixed_iov[idx] = {buf, len}
+        a.mov(rax, r14);
+        a.shl(rax, 4);
+        a.lea(rdi, at(r15, offsetof(R, fixed_iov)));
+        a.alu(Alu::Add, rdi, rax);
+        a.store(M{rdi, 0}, r12);
+        a.store(M{rdi, 8}, r13);
+        a.lea(rax, M{r14, 1});
+        a.store(at(r15, offsetof(R, fixed_count)), rax);
+        if (win) {
+            a.store_imm(at(r15, offsetof(R, fixed_registered)), 1);
+        } else {
+            const Asm::Label skip_reg = a.label(), do_reg = a.label(), reg_fail = a.label();
+            a.load(rax, at(r15, offsetof(R, backend)));
+            cmp_j(rax, 1, CC::NE, skip_reg);
+            a.load(rax, at(r15, offsetof(R, fixed_registered)));
+            zero_j(rax, do_reg);
+            a.load(rdi, at(r15, offsetof(R, ring_fd)));
+            a.imm(rsi, 1);  // IORING_UNREGISTER_BUFFERS
+            a.imm(rdx, 0);
+            a.imm(r10, 0);
+            sys(427);
+            a.bind(do_reg);
+            a.load(rdi, at(r15, offsetof(R, ring_fd)));
+            a.imm(rsi, 0);  // IORING_REGISTER_BUFFERS
+            a.lea(rdx, at(r15, offsetof(R, fixed_iov)));
+            a.load(r10, at(r15, offsetof(R, fixed_count)));
+            sys(427);
+            a.test(rax, rax);
+            a.jcc(CC::NE, reg_fail);
+            a.store_imm(at(r15, offsetof(R, fixed_registered)), 1);
+            a.jmp(skip_reg);
+            a.bind(reg_fail);
+            a.store_imm(at(r15, offsetof(R, fixed_registered)), 0);
+            a.bind(skip_reg);
+        }
+        a.mov(rax, r14);
+        a.jmp(leave);
+    }
+
+    // ========================================================================= submit_{read,write,fixed_read,fixed_write}
+    const auto emit_submit = [&](uint32_t op_id, bool is_write, bool is_fixed) {
+        a.bind(op[op_id - kOpIoRingOpen]);
+        // args: 0=ring, 1=fd, 2=buf_or_idx, 3=len, 4=offset, 5=tag
+        a.load(rdi, rs(offsetof(S, args) + 0));
+        a.call(find_ring);
+        zero_j(rax, bad_handle);
+        a.mov(r15, rax);  // &ring
+        a.load(rdi, rs(offsetof(S, args) + 8));
+        a.imm(rsi, is_write ? 2 : 1);
+        a.call(find_fd);
+        a.mov(r14, rax);  // os_fd / HANDLE
+        a.load(r13, rs(offsetof(S, args) + 24));  // len
+        if (is_fixed) {
+            a.load(rcx, rs(offsetof(S, args) + 16));  // buf_idx
+            a.alu(Alu::Cmp, rcx, at(r15, offsetof(R, fixed_count)));
+            a.jcc(CC::AE, invalid);
+            a.store(rs(offsetof(S, params) + 112), rcx);  // save buf_idx
+            a.shl(rcx, 4);
+            a.lea(rdi, at(r15, offsetof(R, fixed_iov)));
+            a.alu(Alu::Add, rdi, rcx);
+            a.load(r12, M{rdi, 0});  // buf_ptr
+            a.load(rax, M{rdi, 8});  // reg_len
+            a.alu(Alu::Cmp, r13, rax);
+            a.jcc(CC::A, fail_as(kErrBufferBounds));
+        } else {
+            a.load(r12, rs(offsetof(S, args) + 16));  // buf_ptr
+            check_buf(r12, r13, !is_write);
+        }
+        // Check & update io_bytes quota
+        a.lea(r11, Sym::Ro, cfg.ro_const);
+        a.load(rax, st(offsetof(CapRuntimeState, io_bytes)));
+        a.mov(rcx, rax);
+        a.alu(Alu::Add, rcx, r13);
+        a.jcc(CC::B, fail_as(kErrQuotaExceeded));
+        a.alu(Alu::Cmp, rcx, at(r11, offsetof(ExeConst, max_io_bytes)));
+        a.jcc(CC::A, fail_as(kErrQuotaExceeded));
+        a.store(st(offsetof(CapRuntimeState, io_bytes)), rcx);
+
+        if (win) {
+            const Asm::Label rw_ok = a.label(), rw_post = a.label();
+            // Zero 32-byte OVERLAPPED at params[0..3] and set Offset/OffsetHigh at params+16
+            a.store_imm(rs(offsetof(S, params) + 0), 0);
+            a.store_imm(rs(offsetof(S, params) + 8), 0);
+            a.load(rax, rs(offsetof(S, args) + 32));  // offset
+            a.store(rs(offsetof(S, params) + 16), rax);
+            a.store_imm(rs(offsetof(S, params) + 24), 0);
+            a.store_imm(rs(offsetof(S, params) + 32), 0);  // lpNumberOfBytes
+            a.mov(rcx, r14);
+            a.mov(rdx, r12);
+            a.mov32(r8, r13);
+            a.lea(r9, rs(offsetof(S, params) + 32));
+            a.lea(rax, rs(offsetof(S, params) + 0));
+            a.store(M{rsp, 32}, rax);
+            a.call_iat(is_write ? kWriteFile : kReadFile);
+            a.test32(rax, rax);
+            a.jcc(CC::NE, rw_ok);
+            // Error: post err_flag = 1 in lpOverlapped
+            a.imm(rdx, 0);
+            a.imm(r9, 1);
+            a.jmp(rw_post);
+            a.bind(rw_ok);
+            a.load32(rdx, rs(offsetof(S, params) + 32));
+            a.imm(r9, 0);
+            a.bind(rw_post);
+            a.load(rcx, at(r15, offsetof(R, ring_fd)));
+            a.load(r8, rs(offsetof(S, args) + 40));  // tag
+            fn(kV33PostIocp);
+            false_j(fail_os);
+            a.imm(rax, 1);
+            a.jmp(leave);
+        } else {
+            const Asm::Label lin_fb = a.label(), sq_ok = a.label();
+            a.load(rax, at(r15, offsetof(R, backend)));
+            cmp_j(rax, 1, CC::NE, lin_fb);
+            // Linux io_uring SQE submission
+            a.load(rsi, at(r15, offsetof(R, sq_ring)));
+            a.load32(rcx, at(r15, offsetof(R, sq_tail_off)));
+            a.load32(r8, M{rsi, 0, rcx, 1});  // tail
+            a.load32(rcx, at(r15, offsetof(R, sq_mask_off)));
+            a.load32(r9, M{rsi, 0, rcx, 1});  // mask
+            a.mov32(r10, r8);
+            a.alu(Alu::And, r10, r9);         // slot = tail & mask
+            a.mov(rdi, r10);
+            a.shl(rdi, 6);
+            a.alu(Alu::Add, rdi, at(r15, offsetof(R, sqes)));  // sqe = sqes + slot*64
+            for (int32_t z = 0; z < 64; z += 8) a.store_imm(M{rdi, z}, 0);
+            if (is_fixed) {
+                const Asm::Label use_unreg = a.label(), op_set = a.label();
+                a.load(rax, at(r15, offsetof(R, fixed_registered)));
+                zero_j(rax, use_unreg);
+                a.imm(rax, is_write ? 5 : 4);  // IORING_OP_WRITE_FIXED / READ_FIXED
+                a.store8(M{rdi, 0}, rax);
+                a.load(rax, rs(offsetof(S, params) + 112));
+                a.store16(M{rdi, 40}, rax);    // sqe.buf_index
+                a.jmp(op_set);
+                a.bind(use_unreg);
+                a.imm(rax, is_write ? 23 : 22);
+                a.store8(M{rdi, 0}, rax);
+                a.bind(op_set);
+            } else {
+                a.imm(rax, is_write ? 23 : 22);  // IORING_OP_WRITE / READ
+                a.store8(M{rdi, 0}, rax);
+            }
+            a.store32(M{rdi, 4}, r14);                     // sqe.fd
+            a.load(rax, rs(offsetof(S, args) + 32));
+            a.store(M{rdi, 8}, rax);                       // sqe.off
+            a.store(M{rdi, 16}, r12);                      // sqe.addr
+            a.store32(M{rdi, 24}, r13);                    // sqe.len
+            a.load(rax, rs(offsetof(S, args) + 40));
+            a.store(M{rdi, 32}, rax);                      // sqe.user_data
+            // sq_array[slot] = slot
+            a.load32(rcx, at(r15, offsetof(R, sq_array_off)));
+            a.alu(Alu::Add, rcx, rsi);
+            a.store32(M{rcx, 0, r10, 4}, r10);
+            mfence();
+            a.inc(r8);
+            a.load32(rcx, at(r15, offsetof(R, sq_tail_off)));
+            a.store32(M{rsi, 0, rcx, 1}, r8);
+            mfence();
+            // SYS_io_uring_enter(426, ring_fd, 1, 0, 0, 0, 0)
+            a.load(rdi, at(r15, offsetof(R, ring_fd)));
+            a.imm(rsi, 1);
+            a.imm(rdx, 0);
+            a.imm(r10, 0);
+            a.imm(r8, 0);
+            a.imm(r9, 0);
+            sys(426);
+            a.test(rax, rax);
+            a.jcc(CC::S, fail_os);
+            a.imm(rax, 1);
+            a.jmp(leave);
+
+            a.bind(lin_fb);
+            a.load(rcx, at(r15, offsetof(R, pend_tail)));
+            a.mov(rax, rcx);
+            a.alu(Alu::Sub, rax, at(r15, offsetof(R, pend_head)));
+            cmp_j(rax, int32_t(kV033PendCap), CC::AE, fail_as(kErrQuotaExceeded));
+            a.mov(rdi, r14);
+            a.mov(rsi, r12);
+            a.mov(rdx, r13);
+            a.load(r10, rs(offsetof(S, args) + 32));
+            sys(is_write ? 18 : 17);  // SYS_pwrite64 / SYS_pread64
+            a.test(rax, rax);
+            a.jcc(CC::NS, sq_ok);
+            a.imm(rax, UINT64_MAX);
+            a.bind(sq_ok);
+            a.load(rcx, at(r15, offsetof(R, pend_tail)));
+            a.mov(rdx, rcx);
+            a.alu(Alu::And, rdx, kV033PendCap - 1);
+            a.shl(rdx, 4);
+            a.lea(rdi, at(r15, offsetof(R, pend_ev)));
+            a.alu(Alu::Add, rdi, rdx);
+            a.load(rsi, rs(offsetof(S, args) + 40));  // tag
+            a.store(M{rdi, 0}, rsi);
+            a.store(M{rdi, 8}, rax);
+            a.inc(rcx);
+            a.store(at(r15, offsetof(R, pend_tail)), rcx);
+            a.imm(rax, 1);
+            a.jmp(leave);
+        }
+    };
+    if (has(kOpIoRingSubmitRead)) emit_submit(kOpIoRingSubmitRead, false, false);
+    if (has(kOpIoRingSubmitWrite)) emit_submit(kOpIoRingSubmitWrite, true, false);
+    if (has(kOpIoRingSubmitFixedRead)) emit_submit(kOpIoRingSubmitFixedRead, false, true);
+    if (has(kOpIoRingSubmitFixedWrite)) emit_submit(kOpIoRingSubmitFixedWrite, true, true);
+
+    // ========================================================================= cap.io_ring_wait (97)
+    if (has(kOpIoRingWait)) {
+        a.bind(op[kOpIoRingWait - kOpIoRingOpen]);
+        // args: 0=ring, 1=Out, 2=max_events, 3=min_complete, 4=timeout_ms
+        a.load(rdi, rs(offsetof(S, args) + 0));
+        a.call(find_ring);
+        zero_j(rax, bad_handle);
+        a.mov(r15, rax);
+        a.load(r12, rs(offsetof(S, args) + 8));   // Out
+        a.load(r13, rs(offsetof(S, args) + 16));  // max_events
+        zero_j(r13, invalid);
+        cmp_j(r13, 64, CC::A, invalid);
+        a.mov(rax, r13);
+        a.shl(rax, 4);
+        check_buf(r12, rax, true);
+        a.load(r14, rs(offsetof(S, args) + 24));  // min_complete
+        a.alu(Alu::Cmp, r14, r13);
+        a.cmov(CC::A, r14, r13);
+
+        if (win) {
+            const Asm::Label wloop = a.label(), wdone = a.label(), wok = a.label();
+            a.store_imm(rs(offsetof(S, params) + 64), 0);  // count = 0
+            a.bind(wloop);
+            a.load(rax, rs(offsetof(S, params) + 64));
+            a.alu(Alu::Cmp, rax, r13);
+            a.jcc(CC::AE, wdone);
+            // wait_ms = (count < min_complete) ? timeout_ms : 0
+            a.imm(rcx, 0);
+            a.load(rdx, rs(offsetof(S, args) + 32));
+            a.alu(Alu::Cmp, rax, r14);
+            a.cmov(CC::B, rcx, rdx);
+            a.store(M{rsp, 32}, rcx);  // 5th arg dwMilliseconds
+            a.load(rcx, at(r15, offsetof(R, ring_fd)));
+            a.lea(rdx, rs(offsetof(S, params) + 32));  // lpNumberOfBytesTransferred
+            a.lea(r8, rs(offsetof(S, params) + 40));   // lpCompletionKey (tag)
+            a.lea(r9, rs(offsetof(S, params) + 48));   // lpOverlapped (err flag)
+            fn(kV33GetIocp);
+            a.test32(rax, rax);
+            a.jcc(CC::E, wdone);
+            a.load(rcx, rs(offsetof(S, params) + 64));
+            a.mov(rdi, rcx);
+            a.shl(rdi, 4);
+            a.alu(Alu::Add, rdi, r12);
+            a.load(rax, rs(offsetof(S, params) + 40));  // tag
+            a.store(M{rdi, 0}, rax);
+            a.load32(rax, rs(offsetof(S, params) + 32));  // bytes
+            a.load(rdx, rs(offsetof(S, params) + 48));    // err flag
+            zero_j(rdx, wok);
+            a.imm(rax, UINT64_MAX);
+            a.bind(wok);
+            a.store(M{rdi, 8}, rax);
+            a.inc(rcx);
+            a.store(rs(offsetof(S, params) + 64), rcx);
+            a.jmp(wloop);
+            a.bind(wdone);
+            a.load(rax, rs(offsetof(S, params) + 64));
+            a.jmp(leave);
+        } else {
+            const Asm::Label lin_fb = a.label(), skip_enter = a.label(), cq_loop = a.label(), cq_done = a.label(),
+                             cq_pos = a.label(), fb_loop = a.label(), fb_done = a.label();
+            a.load(rax, at(r15, offsetof(R, backend)));
+            cmp_j(rax, 1, CC::NE, lin_fb);
+            zero_j(r14, skip_enter);
+            // SYS_io_uring_enter(426, ring_fd, 0, min_complete, IORING_ENTER_GETEVENTS=1, 0, 0)
+            a.load(rdi, at(r15, offsetof(R, ring_fd)));
+            a.imm(rsi, 0);
+            a.mov(rdx, r14);
+            a.imm(r10, 1);
+            a.imm(r8, 0);
+            a.imm(r9, 0);
+            sys(426);
+            a.bind(skip_enter);
+            mfence();
+            a.load(rsi, at(r15, offsetof(R, sq_ring)));
+            a.load32(rcx, at(r15, offsetof(R, cq_head_off)));
+            a.load32(r8, M{rsi, 0, rcx, 1});   // head
+            a.load32(rcx, at(r15, offsetof(R, cq_tail_off)));
+            a.load32(r9, M{rsi, 0, rcx, 1});   // tail
+            a.load32(rcx, at(r15, offsetof(R, cq_mask_off)));
+            a.load32(r10, M{rsi, 0, rcx, 1});  // mask
+            a.load32(r11, at(r15, offsetof(R, cq_cqes_off)));
+            a.alu(Alu::Add, r11, rsi);         // cqes ptr
+            a.imm(rdx, 0);                     // count = 0
+            a.bind(cq_loop);
+            a.alu(Alu::Cmp, rdx, r13);
+            a.jcc(CC::AE, cq_done);
+            a.alu(Alu::Cmp, r8, r9);
+            a.jcc(CC::E, cq_done);
+            a.mov32(rcx, r8);
+            a.alu(Alu::And, rcx, r10);
+            a.shl(rcx, 4);
+            a.load(rax, M{r11, 0, rcx, 1});    // cqe.user_data
+            a.mov(rdi, rdx);
+            a.shl(rdi, 4);
+            a.store(M{r12, 0, rdi, 1}, rax);
+            a.load32s(rax, M{r11, 8, rcx, 1}); // cqe.res (signed i32 -> i64)
+            a.test(rax, rax);
+            a.jcc(CC::NS, cq_pos);
+            a.imm(rax, UINT64_MAX);
+            a.bind(cq_pos);
+            a.store(M{r12, 8, rdi, 1}, rax);
+            a.inc(r8);
+            a.inc(rdx);
+            a.jmp(cq_loop);
+            a.bind(cq_done);
+            mfence();
+            a.load32(rcx, at(r15, offsetof(R, cq_head_off)));
+            a.store32(M{rsi, 0, rcx, 1}, r8);
+            a.mov(rax, rdx);
+            a.jmp(leave);
+
+            a.bind(lin_fb);
+            a.imm(rdx, 0);
+            a.load(r8, at(r15, offsetof(R, pend_head)));
+            a.load(r9, at(r15, offsetof(R, pend_tail)));
+            a.bind(fb_loop);
+            a.alu(Alu::Cmp, rdx, r13);
+            a.jcc(CC::AE, fb_done);
+            a.alu(Alu::Cmp, r8, r9);
+            a.jcc(CC::E, fb_done);
+            a.mov(rcx, r8);
+            a.alu(Alu::And, rcx, kV033PendCap - 1);
+            a.shl(rcx, 4);
+            a.lea(rsi, at(r15, offsetof(R, pend_ev)));
+            a.alu(Alu::Add, rsi, rcx);
+            a.mov(rdi, rdx);
+            a.shl(rdi, 4);
+            a.load(rax, M{rsi, 0});
+            a.store(M{r12, 0, rdi, 1}, rax);
+            a.load(rax, M{rsi, 8});
+            a.store(M{r12, 8, rdi, 1}, rax);
+            a.inc(r8);
+            a.inc(rdx);
+            a.jmp(fb_loop);
+            a.bind(fb_done);
+            a.store(at(r15, offsetof(R, pend_head)), r8);
+            a.mov(rax, rdx);
+            a.jmp(leave);
+        }
+    }
+
+    // ========================================================================= cap.io_ring_close (98)
+    if (has(kOpIoRingClose)) {
+        a.bind(op[kOpIoRingClose - kOpIoRingOpen]);
+        a.load(rdi, rs(offsetof(S, args) + 0));
+        a.call(find_ring);
+        zero_j(rax, bad_handle);
+        a.mov(r15, rax);
+        if (win) {
+            a.load(rcx, at(r15, offsetof(R, ring_fd)));
+            a.call_iat(kCloseHandle);
+        } else {
+            const Asm::Label cl_skip = a.label(), cl_unreg_done = a.label();
+            a.load(rax, at(r15, offsetof(R, backend)));
+            cmp_j(rax, 1, CC::NE, cl_skip);
+            a.load(rax, at(r15, offsetof(R, fixed_registered)));
+            zero_j(rax, cl_unreg_done);
+            a.load(rdi, at(r15, offsetof(R, ring_fd)));
+            a.imm(rsi, 1);  // IORING_UNREGISTER_BUFFERS
+            a.imm(rdx, 0);
+            a.imm(r10, 0);
+            sys(427);
+            a.bind(cl_unreg_done);
+            a.load(rdi, at(r15, offsetof(R, sqes)));
+            a.load(rsi, at(r15, offsetof(R, sqes_len)));
+            sys(11);  // munmap
+            a.load(rdi, at(r15, offsetof(R, sq_ring)));
+            a.load(rsi, at(r15, offsetof(R, sq_ring_len)));
+            sys(11);  // munmap
+            a.load(rdi, at(r15, offsetof(R, ring_fd)));
+            sys(3);   // close
+            a.bind(cl_skip);
+        }
+        a.store_imm(at(r15, offsetof(R, live)), 0);
+        a.store_imm(at(r15, offsetof(R, backend)), 0);
+        a.store_imm(at(r15, offsetof(R, fixed_count)), 0);
+        a.store_imm(at(r15, offsetof(R, fixed_registered)), 0);
+        a.load(rax, at(r15, offsetof(R, closes)));
+        a.inc(rax);
+        a.store(at(r15, offsetof(R, closes)), rax);
+        a.jmp(done);
+    }
+
+    // ---- exit paths & helpers ---------------------------------------------------------------------------------------
+    a.bind(done);
+    a.imm(rax, 0);
+    a.bind(leave);
+    a.imm(rcx, 0);
+    a.jmp(out);
+    for (uint32_t k = 0; k < kCapErrKindCount; ++k) {
+        if (!fail_used[k]) continue;
+        a.bind(fail_k[k]);
+        a.imm(rcx, cap_err_pack(k, 0));
+        a.jmp(record);
+    }
+    a.bind(fail_os);
+    {
+        if (win) {
+            a.load_teb_last_error(rcx);
+        } else {
+            a.imm(rcx, 0);
+            a.alu(Alu::Sub, rcx, rax);
+        }
+        a.imm(r8, kErrIoError);
+        for (const uint32_t e : kCapErrOsNumbers) {
+            const uint32_t k = cap_err_kind_of_os(e, win);
+            if (k == kErrIoError) continue;
+            a.imm(r9, k);
+            a.alu(Alu::Cmp, rcx, int32_t(e));
+            a.cmov(CC::E, r8, r9);
+        }
+        a.shl(r8, 32);
+        a.alu(Alu::Or, rcx, r8);
+    }
+    a.bind(record);
+    a.imm(rax, UINT64_MAX);
+    a.bind(out);
+    a.store(xs(offsetof(ExtState, last_error)), rcx);
+    a.alu(Alu::Add, rsp, kFrame);
+    for (size_t i = std::size(kSaved); i-- > 0;) a.pop(kSaved[i]);
+    a.ret();
+
+    emit_bounds(a, cfg, bounds, kFrame);
+
+    // find_ring(rdi = handle) -> rax = &V033Ring or 0
+    a.bind(find_ring);
+    {
+        const Asm::Label none = a.label();
+        a.mov(rax, rdi);
+        a.alu(Alu::And, rax, 0xFFFF);
+        a.lea(rcx, M{rax, -1});
+        cmp_j(rcx, int32_t(kV033RingSlots), CC::AE, none);
+        a.shl(rcx, 9);  // sizeof(V033Ring) == 512
+        a.lea(rsi, rs(offsetof(S, rings)));
+        a.alu(Alu::Add, rsi, rcx);
+        a.load(rcx, M{rsi, 0});
+        zero_j(rcx, none);
+        a.load(rcx, M{rsi, 8});
+        a.inc(rcx);
+        a.shl(rcx, kCapHandleGenShift);
+        a.alu(Alu::Or, rcx, rax);
+        a.alu(Alu::Cmp, rcx, rdi);
+        a.jcc(CC::NE, none);
+        a.mov(rax, rsi);
+        a.ret();
+        a.bind(none);
+        a.imm(rax, 0);
+        a.ret();
+    }
+
+    // find_fd(rdi = fd_handle, esi = need_flag) -> rax = OS fd/HANDLE (or jumps to bad_handle after popping ret addr)
+    a.bind(find_fd);
+    {
+        const Asm::Label fail_fd = a.label();
+        a.mov32(rax, rdi);
+        a.alu(Alu::And, rax, (1 << kCapHandleGenShift) - 1);
+        a.dec(rax);
+        cmp_j(rax, int32_t(kExtSlots), CC::AE, fail_fd);
+        a.shl(rax, 4);
+        a.lea(rcx, xs(offsetof(ExtState, fds), rax, 1));
+        a.load32(rdx, M{rcx, 12});  // closes
+        a.inc(rdx);
+        a.mov(r8, rdi);
+        a.shr(r8, kCapHandleGenShift);
+        a.alu(Alu::Cmp, rdx, r8);
+        a.jcc(CC::NE, fail_fd);
+        a.load32(rdx, M{rcx, 8});   // open flags
+        a.test(rdx, rsi);
+        a.jcc(CC::E, fail_fd);
+        a.load(rax, M{rcx, 0});
+        a.ret();
+        a.bind(fail_fd);
+        a.alu(Alu::Add, rsp, 8);
+        a.jmp(bad_handle);
+    }
+
+    a.bind(need_fn);
+    if (win) {
+        const Asm::Label next = a.label(), end = a.label(), names = a.label(), dll = a.label(), ch = a.label(), over = a.label();
+        a.alu(Alu::Sub, rsp, 40);
+        a.imm(rax, 1);
+        a.load(rcx, rs(offsetof(S, ready)));
+        set_j(rcx, end);
+        a.push(r12);
+        a.push(r13);
+        a.push(r14);
+        a.alu(Alu::Sub, rsp, 40);
+        a.lea(rcx, dll);
+        a.call_iat(kLoadLibraryA);
+        zero_j(rax, over);
+        a.mov(r12, rax);
+        a.lea(r13, names);
+        a.imm(r14, 0);
+        a.bind(next);
+        a.mov(rcx, r12);
+        a.mov(rdx, r13);
+        a.call_iat(kGetProcAddress);
+        zero_j(rax, over);
+        a.store(rs(offsetof(S, fn), r14), rax);
+        a.bind(ch);
+        a.load8(rax, M{r13, 0});
+        a.inc(r13);
+        set_j(rax, ch);
+        a.inc(r14);
+        cmp_j(r14, kV33FnCount, CC::B, next);
+        a.store_imm(rs(offsetof(S, ready)), 1);
+        a.imm(rax, 1);
+        a.bind(over);
+        a.alu(Alu::Add, rsp, 40);
+        a.pop(r14);
+        a.pop(r13);
+        a.pop(r12);
+        a.bind(end);
+        a.alu(Alu::Add, rsp, 40);
+        a.ret();
+        a.bind(dll);
+        a.bytes(std::string_view("kernel32.dll\0", 13));
+        a.bind(names);
+        for (const std::string_view s : kV033FnNames) {
+            a.bytes(s);
+            a.bytes(std::string_view("\0", 1));
+        }
+    }
+}
 #endif  // JOT_GENESIS_ONLY: operations 64..71
 
 // ---- the whole .text: _start | __jot_cap_dispatch | 64-byte aligned verified body -------------------------------------------
@@ -9544,6 +10404,12 @@ inline ExeText build_text(Os os, const ExeConfig& cfg, std::span<const uint8_t> 
         a.bind(dispatch);
         T.dispatch_off = a.b.size();
 #ifndef JOT_GENESIS_ONLY
+        if (cfg.ext_ops_v033 != 0) {  // v0.3.3: standalone zero-libc cap.io_ring_* (94..101: io_uring / IOCP)
+            const Asm::Label next = a.label();
+            emit_dispatch_v033(a, os, cfg, next);
+            a.align(16);
+            a.bind(next);
+        }
         if (cfg.ext_ops_v016 != 0) {  // v0.1.6: standalone zero-libc cap.mmap_* (77..80) + cap.atomic_* (81..82)
             const Asm::Label next = a.label();
             emit_dispatch_v016(a, os, cfg, next);
