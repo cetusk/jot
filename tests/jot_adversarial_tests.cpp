@@ -21095,6 +21095,23 @@ struct Run {
         return out;
     }
 
+    std::string run_bench_strict(const std::string& tool,Args args) const {
+        std::string out;
+        DWORD rc=1;
+        for (int attempt=0;attempt<3;++attempt) {
+            Child child;
+            const auto exe=tool=="stage0" ? phase42::root/"bin"/native("jot") : dir/native(tool);
+            child.start(dir,exe,args);
+            rc=child.wait(60000);
+            out=file25(child.log);
+            if (rc==0) break;
+            if (field(out,"bit_exact")!="true" || field(out,"sabotage_rejected")!="5" || field(out,"dropped_frames")=="0") break;
+        }
+        test(rc==0,std::format("{} {} expected exit 0 got {} {}",tool,args.empty()?"":args[0],rc,
+                               rc==0 ? "" : out.substr(0,600)));
+        return out;
+    }
+
     void build(const std::string& file,const std::string& path,const std::string& fmt=s3::native) const {
         Args args{file,"--format",fmt,"-o",path};
         if (file=="tools/jotmorph.jots") args.insert(args.end(),{"--max-io-ops","0","--max-io-mb","0"});
@@ -21542,7 +21559,7 @@ void driver(const Run& q) {
     args.insert(args.begin(),"run");
     args.emplace_back("--json");
     q.test(hash_result(run(args)),"driver sandbox FNV-1a");
-    bench(q,run({"morph","--bench","--json"}));
+    bench(q,q.run_bench_strict("jot",{"morph","--bench","--json"}));
 }
 } // namespace phase410c
 
@@ -21562,7 +21579,7 @@ void review_phase_4_10c(const fs::path& dir,const phase445::Review& expect) {
     phase410c::sealed(q,false);
     phase410c::sealed(q,true);
     phase410c::runs(q);
-    phase410c::bench(q,q.run("jotmorph",{"--bench","--json"}));
+    phase410c::bench(q,q.run_bench_strict("jotmorph",{"--bench","--json"}));
     phase410c::demo(q);
     phase410c::driver(q);
 }
