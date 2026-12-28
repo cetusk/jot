@@ -6,6 +6,22 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.2.3] - 2026-12-28 — Stage 1 Self-Hosted Sync (16-Slot `local.buf`, Zero-C++ CDCL SMT Verification & Stage-1 Standalone Zero-Libc TLS 1.3 PKI Binaries)
+
+`v0.2.3` synchronizes the pure-`.jots` self-hosted compiler (`stage1/jotc.jots`) and zero-C++ CDCL SAT-SMT verifier (`tools/jotverify.jots`) with the `v0.2.2` X.509 v3 PKI & authenticated TLS 1.3 stack—achieving a new cross-OS bit-identical 3-stage fixed point with **0 KiB Linux Peak RSS regression** while enabling Stage 1 itself (zero C++, zero LLVM, zero linker, zero OpenSSL) to self-certify and emit standalone zero-libc Windows `pe-exe` (`74,752 B`) and Linux static-PIE `elf-exe` (`76,456 B`) authenticated TLS 1.3 PKI HTTPS clients that interoperate live with OpenSSL 3.
+
+### Highlights
+
+- **Stage 1 `local.buf` Expansion (`4 → 16` Slots) with Zero RSS Overhead** (`stage1/codegen_x64.jots`, `stage1/runtime_x64.jots`):
+  Relocated Stage 1's per-function parameter/local-buffer descriptor tables (`reg[32]`, `local_n[16]`, `local_off[16]`, `local_size[16]`) to `Work[139392..139471]` inside an already-touched 4 KiB page, lifting the per-function `local.buf` limit from `4` to `16` without allocating a single extra memory page on Linux. Reached a verified cross-OS bit-identical 3-stage fixed point (`SHA-256(jotc2) == SHA-256(jotc3)`): `pe-exe = a72036de6d0851401ac09dbd7237d41abd1820d2569a8c8a7f4d9e9cb6955838` (`310,272 B`) and `elf-exe = 20c3272a7c2093e17196f9eaf0d224e8042ea2eea714451425f787aa8565e4ac` (`314,408 B`), updated in lockstep across `scripts/bootstrap_pure.{ps1,sh}` and `tests/jot_adversarial_tests.cpp`.
+- **Zero-C++ CDCL SAT-SMT Hardening of `lib/x509.jots`** (`lib/x509.jots`):
+  Running our pure-`.jots` CDCL SAT-SMT verifier `tools/jotverify.jots` (built by `jotc2` with zero C++) against `examples/x509_verify_chain.jots` and `examples/cli_tls13_pki_client.jots` surfaced 4 real `u64` wraparound / empty-region edge cases (`voff + vlen`, `poff + plen`, and `CN == 0`). Tightening those guards yielded **`VERIFIED`** with **0 refuted** across all 3 units (`v022_x509_chain`: 80 proved / 0 refuted; `cli_tls13_pki_client`: 200 proved / 0 refuted; `v011_x509_verify`: 80 proved / 0 refuted).
+- **Stage-1 Zero-Libc Authenticated TLS 1.3 PKI Binaries** (`examples/cli_tls13_pki_client.jots`, `examples/x509_verify_chain.jots`):
+  Pure-`.jots` `jotc2` now self-certifies (`JOT-S1-CERT/1`) `v011_x509_verify` (`zero_alloc`), `v022_x509_chain` (`zero_alloc`), and `cli_tls13_pki_client` (`11,815 insts, 105 fns`), and deterministically emits standalone zero-libc `pe-exe` (`74,752 B`) and static-PIE `elf-exe` (`76,456 B`) binaries that execute live against OpenSSL 3 3-tier PKI TLS 1.3 servers (passing valid wildcard-SAN sessions and failing closed on rogue Root CA and wrong-hostname MITM attacks).
+- **Verification**: Added adversarial **Suite 81** (`kTotalSuites = 81`), verified `PASS` alongside full `scripts/bootstrap_stage1.ps1`, `scripts/bootstrap_pure.{ps1,sh}` (15 pure-`.jots` tools + 11 `jot test` suites), and Linux Peak RSS budgets on both Windows MSVC `/W4 /WX` and Linux GCC `-Wall -Wextra -Werror` (0 warnings).
+
+---
+
 ## [v0.2.2] - 2026-12-28 — Pure-`.jots` RFC 5280 X.509 v3 PKI Root-CA Chain Validation & Authenticated RFC 8446 TLS 1.3 Client
 
 `v0.2.2` closes the X.509 PKI authentication gap in `jot`'s zero-libc networking stack. Without linking OpenSSL, BoringSSL, or any C library, pure-`.jots` verified code now performs full **RFC 5280 X.509 v3 certificate path validation** from end-entity leaf through intermediate CAs to a pinned Root CA trust anchor—enforcing ECDSA P-256 signatures, issuer/subject DN chaining, `BasicConstraints` (`cA=TRUE`), `pathLenConstraint`, `UTCTime`/`GeneralizedTime` validity windows, and RFC 6125 `SubjectAltName` (exact and single-label wildcard `dNSName`, strict SAN-overrides-CN, and CN fallback)—together with **RFC 8446 §4.4.2–4.4.3 TLS 1.3 `Certificate` and `CertificateVerify` (`ecdsa_secp256r1_sha256` / `0x0403`)** authentication live against OpenSSL 3.

@@ -21735,8 +21735,8 @@ void bootstrap(const Run& q) {
         const auto third=q.tool("jotc3",fmt);
         q.run(q.tool("jotc2"),{s3::source,third.string(),fmt});
         const auto hash=digest(file25(q.tool("jotc2",fmt)));
-        const auto fixed=fmt=="pe-exe" ? "701a62002ce61f52f789ed64af45790a88d89603f3b0d5caa02d83958c120949" :
-                                       "71589d1c147d36e98f4b2564ba6c47ddb96f3c039847b2ab279aa27c9a8e3fea";
+        const auto fixed=fmt=="pe-exe" ? "a72036de6d0851401ac09dbd7237d41abd1820d2569a8c8a7f4d9e9cb6955838" :
+                                       "20c3272a7c2093e17196f9eaf0d224e8042ea2eea714451425f787aa8565e4ac";
         q.test(hash==digest(file25(third)),fmt+" jotc2 == jotc3");
         q.test(hash==fixed,fmt+" fixed point "+hash);
     }

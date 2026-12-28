@@ -3344,6 +3344,276 @@ srv.listen(0, '127.0.0.1', () => process.stdout.write('PORT=' + srv.address().po
                 passed, live_pki_ok ? "PASS" : "skipped");
 }
 
+// =====================================================================================
+// Suite 81 (v0.2.3): Stage 1 Self-Hosted Sync (16-Slot local.buf, Cross-OS Fixed Point,
+// Zero-C++ CDCL SMT jotverify on X.509 PKI & Stage-1 Standalone Zero-Libc TLS 1.3 PKI Exe)
+// =====================================================================================
+void test_phase_7_9_v023() {
+    const fs::path root = repo_root();
+    const fs::path tmp = fs::temp_directory_path() / "jot_v023_stage1_sync";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+    struct Cleanup {
+        fs::path dir;
+        ~Cleanup() { std::error_code e; fs::remove_all(dir, e); }
+    } cleanup{tmp};
+
+    int passed = 0;
+
+    auto read_bytes = [](const fs::path& p) -> std::vector<uint8_t> {
+        std::ifstream f(p, std::ios::binary);
+        check(f.is_open(), "cannot read " + p.string());
+        return std::vector<uint8_t>(std::istreambuf_iterator<char>(f), {});
+    };
+    auto sha_file = [&](const fs::path& p) -> std::string {
+        const auto b = read_bytes(p);
+        return to_hex(sha256(b));
+    };
+    auto write_bytes = [](const fs::path& p, const std::vector<uint8_t>& b) {
+        std::ofstream f(p, std::ios::binary);
+        check(f.is_open(), "cannot write " + p.string());
+        f.write(reinterpret_cast<const char*>(b.data()), std::streamsize(b.size()));
+    };
+    auto quote_run = [](const std::string& exe, const std::vector<std::string>& args) -> std::pair<int, std::string> {
+        std::string cmd;
+#ifdef _WIN32
+        cmd = "\"\"" + exe + "\"";
+        for (const auto& a : args) cmd += " \"" + a + "\"";
+        cmd += "\"";
+#else
+        cmd = "\"" + exe + "\"";
+        for (const auto& a : args) cmd += " \"" + a + "\"";
+#endif
+        return run_cmd_capture(cmd);
+    };
+
+    // 1. Build Stage 1 jotc1 from stage1/jotc.jots, reach 3-stage cross-OS fixed point jotc2 == jotc3
+    const std::string kFixedPe = "a72036de6d0851401ac09dbd7237d41abd1820d2569a8c8a7f4d9e9cb6955838";
+    const std::string kFixedElf = "20c3272a7c2093e17196f9eaf0d224e8042ea2eea714451425f787aa8565e4ac";
+#ifdef _WIN32
+    const std::string native_fmt = "pe-exe";
+    const fs::path jotc1 = tmp / "jotc1.exe";
+    const fs::path jotc2 = tmp / "jotc2.exe";
+    const fs::path jotc3 = tmp / "jotc3.exe";
+    const fs::path jotc2_x = tmp / "jotc2.elf";
+    const fs::path jotc3_x = tmp / "jotc3.elf";
+    const fs::path jotverify_exe = tmp / "jotverify.exe";
+    const fs::path pki_exe2 = tmp / "tls13_pki_s1_2.exe";
+    const fs::path pki_exe3 = tmp / "tls13_pki_s1_3.exe";
+    const fs::path pki_elf2 = tmp / "tls13_pki_s1_2.elf";
+    const fs::path pki_elf3 = tmp / "tls13_pki_s1_3.elf";
+#else
+    const std::string native_fmt = "elf-exe";
+    const fs::path jotc1 = tmp / "jotc1";
+    const fs::path jotc2 = tmp / "jotc2";
+    const fs::path jotc3 = tmp / "jotc3";
+    const fs::path jotc2_x = tmp / "jotc2.exe";
+    const fs::path jotc3_x = tmp / "jotc3.exe";
+    const fs::path jotverify_exe = tmp / "jotverify";
+    const fs::path pki_exe2 = tmp / "tls13_pki_s1_2.exe";
+    const fs::path pki_exe3 = tmp / "tls13_pki_s1_3.exe";
+    const fs::path pki_elf2 = tmp / "tls13_pki_s1_2";
+    const fs::path pki_elf3 = tmp / "tls13_pki_s1_3";
+#endif
+    {
+        const UnitIR s1_ir = load_with_imports(root / "stage1/jotc.jots");
+        const auto s1_irv = verify_ir(s1_ir);
+        check(s1_irv.ok, "verify_ir(stage1/jotc.jots)");
+        auto s1_comp = compile_unit(s1_ir);
+        check(s1_comp.has_value(), "compile_unit(stage1/jotc.jots)");
+        const auto s1_cert = certify_unit(s1_ir, s1_comp->code);
+        check(s1_cert.verified, "JOT-CERT/6(stage1/jotc.jots)");
+        auto ei = make_emit(s1_ir, s1_irv.contract, s1_cert, s1_comp->code);
+#ifdef _WIN32
+        auto img = aot::emit_binary(ei, aot::Format::PeExe);
+#else
+        auto img = aot::emit_binary(ei, aot::Format::ElfExe);
+#endif
+        check(img.has_value(), "emit jotc1 failed: " + (img ? std::string{} : img.error()));
+        write_bytes(jotc1, img->bytes);
+#ifndef _WIN32
+        fs::permissions(jotc1, fs::perms::owner_all | fs::perms::group_exec | fs::perms::others_exec, ec);
+#endif
+        const std::string s1_src = (root / "stage1/jotc.jots").string();
+        auto [r1, o1] = quote_run(jotc1.string(), {s1_src, jotc2.string(), native_fmt});
+        check(r1 == 0 && o1.contains("BUILT "), "jotc1 -> jotc2 failed: " + o1);
+#ifndef _WIN32
+        fs::permissions(jotc2, fs::perms::owner_all | fs::perms::group_exec | fs::perms::others_exec, ec);
+#endif
+        auto [r2, o2] = quote_run(jotc2.string(), {s1_src, jotc3.string(), native_fmt});
+        check(r2 == 0 && o2.contains("BUILT "), "jotc2 -> jotc3 failed: " + o2);
+#ifndef _WIN32
+        fs::permissions(jotc3, fs::perms::owner_all | fs::perms::group_exec | fs::perms::others_exec, ec);
+#endif
+        const std::string cross_fmt = (native_fmt == "pe-exe") ? "elf-exe" : "pe-exe";
+        auto [rx2, ox2] = quote_run(jotc2.string(), {s1_src, jotc2_x.string(), cross_fmt});
+        auto [rx3, ox3] = quote_run(jotc3.string(), {s1_src, jotc3_x.string(), cross_fmt});
+        check(rx2 == 0 && rx3 == 0, "cross jotc2/jotc3 failed");
+        const std::string h_nat2 = sha_file(jotc2), h_nat3 = sha_file(jotc3);
+        const std::string h_x2 = sha_file(jotc2_x), h_x3 = sha_file(jotc3_x);
+        check(h_nat2 == h_nat3 && h_x2 == h_x3, "Stage 1 jotc2 != jotc3 fixed point");
+        check(h_nat2 == (native_fmt == "pe-exe" ? kFixedPe : kFixedElf), "native fixed point hash mismatch: " + h_nat2);
+        check(h_x2 == (cross_fmt == "pe-exe" ? kFixedPe : kFixedElf), "cross fixed point hash mismatch: " + h_x2);
+        ++passed;
+    }
+
+    // 2. Pure-.jots jotc2 builds pure-.jots jotverify (CDCL SAT-SMT) -> VERIFIED (0 refuted) on X.509 & TLS 1.3 PKI units
+    {
+        auto [rb, ob] = quote_run(jotc2.string(), {(root / "tools/jotverify.jots").string(), jotverify_exe.string(), native_fmt});
+        check(rb == 0 && ob.contains("BUILT "), "jotc2 failed to build tools/jotverify.jots: " + ob);
+#ifndef _WIN32
+        fs::permissions(jotverify_exe, fs::perms::owner_all | fs::perms::group_exec | fs::perms::others_exec, ec);
+#endif
+        for (const char* rel : {"examples/x509_verify_p256.jots", "examples/x509_verify_chain.jots", "examples/cli_tls13_pki_client.jots"}) {
+            auto [rv, ov] = quote_run(jotverify_exe.string(), {(root / rel).string()});
+            check(rv == 0 && ov.contains("VERIFIED ") && ov.contains("0 refuted"),
+                  std::string("pure-.jots jotverify failed on ") + rel + ": " + ov);
+        }
+        ++passed;
+    }
+
+    // 3. Pure-.jots jotc2 self-certifies (JOT-S1-CERT/1) and builds deterministic pe-exe + elf-exe for cli_tls13_pki_client
+    {
+        for (const char* rel : {"examples/x509_verify_p256.jots", "examples/x509_verify_chain.jots"}) {
+            auto [rv, ov] = quote_run(jotc2.string(), {(root / rel).string(), "--verify"});
+            check(rv == 0 && ov.contains("VERIFIED ") && ov.contains("zero_alloc"),
+                  std::string("jotc2 --verify failed on ") + rel + ": " + ov);
+        }
+        const std::string pki_src = (root / "examples/cli_tls13_pki_client.jots").string();
+        auto [rv3, ov3] = quote_run(jotc2.string(), {pki_src, "--verify"});
+        check(rv3 == 0 && ov3.contains("VERIFIED cli_tls13_pki_client"), "jotc2 --verify cli_tls13_pki_client: " + ov3);
+
+        auto [rp2, op2] = quote_run(jotc2.string(), {pki_src, pki_exe2.string(), "pe-exe"});
+        auto [rp3, op3] = quote_run(jotc3.string(), {pki_src, pki_exe3.string(), "pe-exe"});
+        auto [re2, oe2] = quote_run(jotc2.string(), {pki_src, pki_elf2.string(), "elf-exe"});
+        auto [re3, oe3] = quote_run(jotc3.string(), {pki_src, pki_elf3.string(), "elf-exe"});
+        check(rp2 == 0 && rp3 == 0 && re2 == 0 && re3 == 0, "jotc2/jotc3 failed to build cli_tls13_pki_client");
+        check(sha_file(pki_exe2) == sha_file(pki_exe3), "Stage 1 pe-exe cli_tls13_pki_client non-deterministic");
+        check(sha_file(pki_elf2) == sha_file(pki_elf3), "Stage 1 elf-exe cli_tls13_pki_client non-deterministic");
+#ifndef _WIN32
+        fs::permissions(pki_elf2, fs::perms::owner_all | fs::perms::group_exec | fs::perms::others_exec, ec);
+#endif
+        ++passed;
+    }
+
+    // 4. Execute the Stage-1-built ZERO-LIBC standalone executable LIVE against a real OpenSSL 3 3-tier PKI TLS 1.3 server
+#ifdef _WIN32
+    const std::string node_exe = find_on_path("node.exe");
+    const fs::path pki_native = pki_exe2;
+#else
+    const std::string node_exe = find_on_path("node");
+    const fs::path pki_native = pki_elf2;
+#endif
+    bool live_s1_ok = false;
+    if (!node_exe.empty()) {
+        const fs::path srv_js = tmp / "s1_tls13_pki_srv.cjs";
+        const fs::path root_der = tmp / "root_ca.der";
+        const fs::path rogue_der = tmp / "rogue_ca.der";
+        {
+            std::ofstream out(srv_js, std::ios::binary);
+            check(out.is_open(), "cannot write temp Stage-1 TLS 1.3 PKI server script");
+            out << R"js(
+const crypto = require('crypto'), https = require('https'), fs = require('fs');
+const rootOut = process.argv[2], rogueOut = process.argv[3];
+const dl = n => n < 128 ? Buffer.from([n]) : n < 256 ? Buffer.from([0x81, n]) : Buffer.from([0x82, n >> 8, n & 255]);
+const dt = (t, b) => Buffer.concat([Buffer.from([t]), dl(b.length), b]);
+const dsq = (...xs) => dt(0x30, Buffer.concat(xs));
+const dst = (...xs) => dt(0x31, Buffer.concat(xs));
+const din = b => dt(0x02, (b[0] & 0x80) ? Buffer.concat([Buffer.from([0]), b]) : b);
+const dbi = b => dt(0x03, Buffer.concat([Buffer.from([0]), b]));
+const dos = b => dt(0x04, b);
+const dbool = v => dt(0x01, Buffer.from([v ? 0xff : 0x00]));
+const doi = ns => { const o = [ns[0]*40+ns[1]]; for (let i=2;i<ns.length;i++){ let v=ns[i], p=[v&0x7f]; while((v>>=7)>0) p.unshift((v&0x7f)|0x80); o.push(...p);} return dt(0x06, Buffer.from(o)); };
+const toPem = der => '-----BEGIN CERTIFICATE-----\n' + der.toString('base64').match(/.{1,64}/g).join('\n') + '\n-----END CERTIFICATE-----\n';
+const alg = dsq(doi([1,2,840,10045,4,3,2]));
+const mkDn = cn => dsq(dst(dsq(doi([2,5,4,3]), dt(0x13, Buffer.from(cn)))));
+const mkExt = (oidNums, crit, valBuf) => dsq(doi(oidNums), ...(crit ? [dbool(true)] : []), dos(valBuf));
+const mkBc = (isCa, pathLen) => {
+  const parts = [];
+  if (isCa) parts.push(dbool(true));
+  if (pathLen !== null && pathLen !== undefined) parts.push(din(Buffer.from([pathLen])));
+  return mkExt([2,5,29,19], true, dsq(...parts));
+};
+const mkSan = names => mkExt([2,5,29,17], false, dsq(...names.map(s => dt(0x82, Buffer.from(s)))));
+const mkCert = (serial, issCn, subjCn, nb, na, pubKey, signKey, exts) => {
+  const val = dsq(dt(0x17, Buffer.from(nb)), dt(0x17, Buffer.from(na)));
+  const fields = [dt(0xa0, din(Buffer.from([2]))), din(Buffer.from([serial])), alg, mkDn(issCn), val, mkDn(subjCn), pubKey.export({type:'spki',format:'der'})];
+  if (exts && exts.length > 0) fields.push(dt(0xa3, dsq(...exts)));
+  const tbs = dsq(...fields);
+  return dsq(tbs, alg, dbi(crypto.sign('sha256', tbs, signKey)));
+};
+const rootK = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const rogueK = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const interK = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const leafK = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const rootDer = mkCert(1, 'Jot S1 Root CA', 'Jot S1 Root CA', '240101000000Z', '351231235959Z', rootK.publicKey, rootK.privateKey, [mkBc(true, 1)]);
+const rogueDer = mkCert(2, 'Jot S1 Root CA', 'Jot S1 Root CA', '240101000000Z', '351231235959Z', rogueK.publicKey, rogueK.privateKey, [mkBc(true, 1)]);
+const interDer = mkCert(10, 'Jot S1 Root CA', 'Jot S1 Inter CA', '240101000000Z', '351231235959Z', interK.publicKey, rootK.privateKey, [mkBc(true, 0)]);
+const leafDer = mkCert(20, 'Jot S1 Inter CA', 's1.jot.local', '240101000000Z', '351231235959Z', leafK.publicKey, interK.privateKey, [mkBc(false, null), mkSan(['s1.jot.local', '*.s1.jot.local'])]);
+fs.writeFileSync(rootOut, rootDer);
+fs.writeFileSync(rogueOut, rogueDer);
+const key = leafK.privateKey.export({ type: 'pkcs8', format: 'pem' });
+const cert = toPem(leafDer) + toPem(interDer);
+let served = 0;
+const srv = https.createServer({ key, cert, minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', ciphers: 'TLS_CHACHA20_POLY1305_SHA256' }, (req, res) => {
+  const c = req.socket.getCipher();
+  const body = 'JOT_STAGE1_ZERO_LIBC_TLS13_PKI_PASS proto=' + req.socket.getProtocol() + ' cipher=' + (c ? c.name : '?') + '\n';
+  res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': Buffer.byteLength(body), 'Connection': 'close' });
+  res.end(body);
+});
+srv.on('connection', sock => {
+  sock.on('close', () => {
+    served++;
+    if (served >= 3) setTimeout(() => { srv.close(); process.exit(0); }, 50);
+  });
+});
+srv.on('tlsClientError', () => {});
+setTimeout(() => { srv.close(); process.exit(0); }, 10000).unref();
+srv.listen(0, '127.0.0.1', () => process.stdout.write('PORT=' + srv.address().port + '\n'));
+)js";
+        }
+#ifdef _WIN32
+        const std::string scmd = std::format("\"\"{}\" \"{}\" \"{}\" \"{}\"\"",
+                                             node_exe, srv_js.string(), root_der.string(), rogue_der.string());
+        FILE* fp = _popen(scmd.c_str(), "r");
+#else
+        const std::string scmd = std::format("\"{}\" \"{}\" \"{}\" \"{}\"",
+                                             node_exe, srv_js.string(), root_der.string(), rogue_der.string());
+        FILE* fp = popen(scmd.c_str(), "r");
+#endif
+        check(fp != nullptr, "failed to start Stage-1 OpenSSL 3 PKI server");
+        char lbuf[128]{};
+        const bool got = std::fgets(lbuf, sizeof(lbuf), fp) != nullptr;
+        std::string pl = got ? std::string(lbuf) : std::string{};
+        while (!pl.empty() && (pl.back() == '\n' || pl.back() == '\r')) pl.pop_back();
+        check(pl.starts_with("PORT="), "Stage-1 TLS 1.3 PKI server did not emit PORT=: " + pl);
+        const std::string port_str = pl.substr(5);
+
+        auto [rc_ok, out_ok] = quote_run(pki_native.string(), {port_str, root_der.string(), "app.s1.jot.local"});
+        auto [rc_rogue, out_rogue] = quote_run(pki_native.string(), {port_str, rogue_der.string(), "s1.jot.local"});
+        auto [rc_host, out_host] = quote_run(pki_native.string(), {port_str, root_der.string(), "evil.example"});
+#ifdef _WIN32
+        _pclose(fp);
+#else
+        pclose(fp);
+#endif
+        check(rc_ok == 0 && out_ok.contains("TLS13_PKI VERIFIED_CHAIN_AND_CERTVERIFY") &&
+                  out_ok.contains("HTTP/1.1 200 OK") &&
+                  out_ok.contains("JOT_STAGE1_ZERO_LIBC_TLS13_PKI_PASS proto=TLSv1.3 cipher=TLS_CHACHA20_POLY1305_SHA256"),
+              "Stage-1 standalone zero-libc TLS 1.3 PKI exe failed: rc=" + std::to_string(rc_ok) + " out=" + out_ok);
+        check(rc_rogue == 1 && out_rogue.contains("TLS13_PKI FAIL_CHAIN"),
+              "Stage-1 standalone exe must reject rogue Root CA: rc=" + std::to_string(rc_rogue) + " out=" + out_rogue);
+        check(rc_host == 1 && out_host.contains("TLS13_PKI FAIL_CHAIN"),
+              "Stage-1 standalone exe must reject wrong hostname: rc=" + std::to_string(rc_host) + " out=" + out_host);
+        live_s1_ok = true;
+        ++passed;
+    }
+
+    std::printf("[7.9/v0.2.3] %d passed, 0 failed (Stage 1 16-Slot local.buf + Cross-OS Fixed Point + Zero-C++ CDCL SMT jotverify + Standalone Zero-Libc TLS 1.3 PKI Exe=%s)\n",
+                passed, live_s1_ok ? "PASS" : "skipped");
+}
+
 }  // namespace
 
 void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -3397,6 +3667,9 @@ void run_phase5_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(80, "v0.2.2 Pure-.jots X.509 v3 PKI Root-CA Chain Validation & Authenticated RFC 8446 TLS 1.3 OpenSSL 3 Interop", [] {
         test_phase_7_8_v022();
+    });
+    suite(81, "v0.2.3 Stage 1 Self-Hosted Sync: 16-Slot local.buf, Zero-C++ SMT jotverify & Standalone Zero-Libc TLS 1.3 PKI Exe", [] {
+        test_phase_7_9_v023();
     });
 }
 

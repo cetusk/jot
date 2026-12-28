@@ -6,6 +6,22 @@
 
 ---
 
+## [v0.2.3] - 2026-12-28 — Stage 1 自己ホスト同期（16 スロット `local.buf`・ゼロ C++ CDCL SMT 検証・Stage 1 生成ゼロ libc TLS 1.3 PKI 単独バイナリ）
+
+`v0.2.3` では、純粋 `.jots` 自己ホストコンパイラ（`stage1/jotc.jots`）およびゼロ C++ CDCL SAT-SMT 検証器（`tools/jotverify.jots`）を `v0.2.2` の X.509 v3 PKI・認証付き TLS 1.3 スタックと完全同期しました。Linux Peak RSS 増分 **0 KiB** のままクロス OS ビット一致 3 段不動点を達成し、Stage 1 単体（C++・LLVM・リンカ・OpenSSL すべて不使用）で自己認証およびゼロ libc 単独実行ファイル（Windows `pe-exe` `74,752 B` / Linux 静的 PIE `elf-exe` `76,456 B`）を出力して実機 OpenSSL 3 とのライブ 3 層 PKI TLS 1.3 通信・MITM 遮断を実証しています。
+
+### 主な変更点
+
+- **Stage 1 `local.buf` 上限拡張（`4 → 16` スロット・RSS 増分 0 KiB）**（`stage1/codegen_x64.jots`, `stage1/runtime_x64.jots`）:
+  関数単位のパラメータ／ローカルバッファ記述子テーブル（`reg[32]`, `local_n[16]`, `local_off[16]`, `local_size[16]`）を既存使用済み 4 KiB ページ内の `Work[139392..139471]` へ再配置し、Linux 追加ページ確保ゼロのまま関数あたり `local.buf` 上限を 4 から 16 へ拡張しました。クロス OS ビット一致の 3 段不動点（`SHA-256(jotc2) == SHA-256(jotc3)`）`pe-exe = a72036de6d0851401ac09dbd7237d41abd1820d2569a8c8a7f4d9e9cb6955838`（`310,272 B`）・`elf-exe = 20c3272a7c2093e17196f9eaf0d224e8042ea2eea714451425f787aa8565e4ac`（`314,408 B`）を確認し、`scripts/bootstrap_pure.{ps1,sh}`・`tests/jot_adversarial_tests.cpp` の記録値を同期しています。
+- **ゼロ C++ CDCL SAT-SMT による `lib/x509.jots` 境界硬化**（`lib/x509.jots`）:
+  `jotc2` が C++ ゼロでビルドした純粋 `.jots` 製 CDCL SAT-SMT 検証器 `tools/jotverify.jots` で `examples/x509_verify_chain.jots`・`examples/cli_tls13_pki_client.jots` を検証したところ、4 箇所の `u64` 加算ラップアラウンド／空リージョン（`CN == 0`）境界反例を自動検出しました。すべて修正した結果、3 ユニット全件で **`VERIFIED`（0 refuted）**（`v022_x509_chain`: 80 proved、`cli_tls13_pki_client`: 200 proved、`v011_x509_verify`: 80 proved）を達成しています。
+- **Stage 1 単体生成のゼロ libc 認証付き TLS 1.3 PKI 実行ファイル**（`examples/cli_tls13_pki_client.jots`, `examples/x509_verify_chain.jots`）:
+  純粋 `.jots` `jotc2` が `v011_x509_verify`（`zero_alloc`）・`v022_x509_chain`（`zero_alloc`）・`cli_tls13_pki_client`（`11,815 insts, 105 fns`）を `JOT-S1-CERT/1` で自己認証し、Windows `pe-exe`（`74,752 B`）および Linux 静的 PIE `elf-exe`（`76,456 B`）を決定論的に出力します。生成された単独バイナリが実機 OpenSSL 3 3 層 PKI サーバに対してワイルドカード SAN 認証・暗号化 HTTPS 通信を成功させ、偽 Root CA・不一致ホスト名 MITM を `TLS13_PKI FAIL_CHAIN` で即時拒否することを実証しました。
+- **検証**: 敵対的テスト **Suite 81**（全 81 スイート）を追加し、`scripts/bootstrap_stage1.ps1`・`scripts/bootstrap_pure.{ps1,sh}`（15 純粋 `.jots` ツール＋11 スイート `jot test`）・Linux Peak RSS 予算検査を含め Windows MSVC `/W4 /WX`・Linux GCC `-Wall -Wextra -Werror` 双方（警告 0）で PASS を確認しました。
+
+---
+
 ## [v0.2.2] - 2026-12-28 — 純粋 `.jots` RFC 5280 X.509 v3 PKI ルート CA 証明書チェーン完全検証 ＆ 認証付き RFC 8446 TLS 1.3 クライアント
 
 `v0.2.2` では、`jot` のゼロ libc ネットワークスタックに残っていた X.509 PKI 認証の制約を解消しました。OpenSSL・BoringSSL・libc を一切リンクせず、純粋 `.jots` の検証済みコードのみで **RFC 5280 準拠 X.509 v3 ルート CA 証明書チェーン検証**（Leaf → 中間 CA → 固定トラストアンカー Root CA の ECDSA P-256 署名連鎖・Issuer/Subject DN 連鎖・`BasicConstraints` `cA=TRUE`・`pathLenConstraint`・`UTCTime`/`GeneralizedTime` 有効期限・RFC 6125 `SubjectAltName` 完全一致／ワイルドカード／SAN 優先規約／CN フォールバック）および **RFC 8446 §4.4.2–4.4.3 TLS 1.3 `Certificate` / `CertificateVerify`（`ecdsa_secp256r1_sha256` / `0x0403`）認証**を実装し、実機 OpenSSL 3 HTTPS サーバとの 3 層 PKI 相互接続・MITM 遮断を実証しました。
