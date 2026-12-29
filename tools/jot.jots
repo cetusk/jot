@@ -6,7 +6,63 @@
 @cap.grant(stdio, fs_read, fs_write, args, env, random, proc)
 @const bytes JO_TEXT = utf8("usage: jot <command> [arguments] [--tools-dir <dir>]      (pure .jots toolchain: every command is a separate .jots program)\n  jot fmt <file.jots> [--json]                     canonical text\n  jot view <file.jots> [--explain] [--format text|md|json] [--json]\n  jot verify <file.jots> [--no-cache] [--cache-dir <dir>] [--cache-max-bytes <N>] [--json]\n                                                   IR proofs (jotverify), machine code (jotbuild), hybrid proof (jothybrid)\n  jot verify <file.jots> --only <fn> | --arch ptx | --arch arm64 | --arch wasm\n  jot hybrid <file.jots> --binary <artifact> [--no-cache] [--json]\n  jot build <file.jots> --format <dll|elf-so|pe-exe|elf-exe|elf-kernel> -o <out> [options]\n  jot build <file.jots> --arch arm64 [--format elf-obj|elf-so|elf-exe] -o <out>\n  jot build <file.jots> --arch ptx [--sm sm_75|sm_80|sm_86|sm_89] -o <out.ptx>\n  jot build <file.jots> --arch wasm -o <out.wasm>  (also --format wasm)\n  jot run <file.jots> [options]                    sandboxed supervised run; --record / --replay JOT-TRACE/1\n  jot morph --bench [--json] | --demo [--port <N>] [--duration-sec <N>]\n  jot test [--suite <name|csv|all>] [--json] [--jotc <path>] [--qemu <path>] [--keep-tmp] [--list]\n                                                   self-tests of the toolchain (jottest), run in the repository root\n  jot os --demo [--port <N>] [--web-dir <dir>]     local server of the browser jot OS (jotos)\n  jot help | version\nthe tools are looked up in --tools-dir, $JOT_TOOLS_DIR, then the directory of this program\njot: cannot start : the arguments exceed 28 KiB\n (cap.last_error , os error ); pass --tools-dir <dir> or set JOT_TOOLS_DIR\n--no-cache|--cache-dir|--cache-max-bytes|--markdown|--no-hybrid|--no-emu|--arch|--output|--sm|--format|--jsonx86_64--md\0-o\0--arch\0gpu.block(--format\0dll\0--format\0pe-exe\0--format\0elf-kernel\0{\"schema\":\"jot.verify/1\",\"toolchain\":\"pure-jots\",\"file\":\"\",\"verdict\":\"VERIFIED|REJECTED|ERROR\",\"exit_code\":,\"jotverify\":null,\"hybrid_verify\":,\"error\":\"jotbuild cannot build machine code for this unit (dll, pe-exe, elf-kernel)\"}\n--json\0cannot create a temporary directoryjot verify: the IR is verified, but jotbuild has no machine code for this unit (dll, pe-exe, elf-kernel): --binary\0--json|--no-cache|--cache-dir|--cache-max-bytescannot remove the temporary directory--json|--no-cache|--cache-dir|--cache-max-bytes|--arch|--onlyx86_64|ptx|arm64|wasm--only\0--verify\0{\"schema\":\"jot.build/1\",\"toolchain\":\"pure-jots\",\"result\":\"BUILT|USAGE|REJECTED,\"output\":\"\",\"error\":\"fmt|view|verify|hybrid|build|run|morph|test|os|help|--help|-h|version|--version--allow|--sandbox|--timeout-ms|--set|--file|--arg|--env|--env-pass|--stdin-file|--max-io-mb|--max-io-ops|--max-alloc-mb|--max-parallel-threads|--ffi|--record|--replay|--cache-dir|--cache-max-bytes|--port|--duration-sec|--kernels-dir|--suite|--jotc|--qemu|--web-dirunknown commandjot 4.11 (pure .jots toolchain: jotfmt jotview jotverify jothybrid jotbuild jotc_ptx jotc_arm64 jotc_wasm jotrun jotmorph jottest jotos; JOT-S1-CERT/1, JOT-S1-HYBRID/1, JOT-WASM-CERT/1, JOT-TRACE/1)\ncannot locate the jot tools: pass --tools-dir <dir> or set JOT_TOOLS_DIR--tools-dir\0")
 @const bytes JO_EXT = utf8("link|opt|rv64|spirv|migrate")
-@const bytes JO_GTEXT = utf8(".jotg@node --format\0-o\0dll\0elf-so\0pe-exe\0elf-exe\0elf-kernel\0.dll.so.exe.elfJOT-GRAPH-BUILD/1 BUILT nodes=")
+@const bytes JO_GTEXT = utf8(".jotg@node --format\0-o\0dll\0elf-so\0pe-exe\0elf-exe\0elf-kernel\0.dll.so.exe.elfJOT-GRAPH-BUILD/1 BUILT nodes=--unsafe-skip-verify--allow-deferred\0.jots")
+@fn jo_vf_eq(H:region_mut<u8,1048576>, off:u64, n:u64, voff:u64, vn:u64) -> u64 {
+  proof.stack_bound(256)
+  %z0:u64 = const.u64(0)
+  %eq0:bool = cmp.eq(n, vn)
+  %init:u64 = cast.zext<u64>(%eq0)
+  wave.while iter(%i = %z0, %ok = %init) -> (%iE, %okE) {
+    proof.terminates(max_steps = 32)
+    %c0:bool = cmp.lt(%i, n)
+    %c1:bool = cmp.eq(%ok, 1)
+    %go:bool = bit.and(%c0, %c1)
+    wave.cond(%go)
+    %hp:u64 = iadd(off, %i)
+    %hpm:u64 = bit.and(%hp, 1048575)
+    %hb:u8 = load.scalar<u8>(H, %hpm)
+    %vp0:u64 = iadd(105, voff)
+    %vp:u64 = iadd(%vp0, %i)
+    %vok:bool = cmp.lt(%vp, 147)
+    %vs:u64 = select.scalar(%vok, %vp, 0)
+    %vb:u8 = const.load<u8>(JO_GTEXT, %vs)
+    %same:bool = cmp.eq(%hb, %vb)
+    %nok:u64 = select.scalar(%same, %ok, 0)
+    %ni:u64 = iadd(%i, 1)
+    wave.yield(%ni, %nok)
+  }
+  %zi:u64 = bit.and(%iE, 0)
+  %res:u64 = bit.or(%okE, %zi)
+  wave.return(%res)
+}
+@fn jo_vf_nlit(W:region_mut<u64,524288>, N:region_mut<u8,65536>, voff:u64, vn:u64) -> void {
+  proof.stack_bound(256)
+  %t1:u64 = load.scalar<u64>(W, 12000)
+  %t2:u64 = iadd(%t1, vn)
+  %t3:bool = cmp.le(%t2, 28000)
+  %t4:u64 = select.scalar(%t3, vn, 0)
+  %z0:u64 = const.u64(0)
+  wave.while iter(%i = %z0) -> (%iE) {
+    proof.terminates(max_steps = 32)
+    %go:bool = cmp.lt(%i, %t4)
+    wave.cond(%go)
+    %vp0:u64 = iadd(105, voff)
+    %vp:u64 = iadd(%vp0, %i)
+    %vok:bool = cmp.lt(%vp, 147)
+    %vs:u64 = select.scalar(%vok, %vp, 0)
+    %b:u8 = const.load<u8>(JO_GTEXT, %vs)
+    %np:u64 = iadd(%t1, %i)
+    %npm:u64 = bit.and(%np, 65535)
+    store.scalar(N, %npm, %b)
+    %ni:u64 = iadd(%i, 1)
+    wave.yield(%ni)
+  }
+  %end:u64 = iadd(%t1, %t4)
+  %zi:u64 = bit.and(%iE, 0)
+  %end2:u64 = bit.or(%end, %zi)
+  store.scalar(W, 12000, %end2)
+  wave.return_void
+}
 @fn jo_g_nlit(W:region_mut<u64,524288>, N:region_mut<u8,65536>, off:u64, n:u64) -> void {
   proof.stack_bound(256)
   %t1:u64 = load.scalar<u64>(W, 12000)
@@ -939,6 +995,16 @@
       %t18:u64 = load.scalar<u64>(W, %t17)
       %t19:u64 = call.direct(jo_kw, H, W, %t15, %t18, 1667, 109)
       store.scalar(W, 201, 0)
+      %c_m3:bool = cmp.eq(m, 3)
+      wave.if (%c_m3) {
+        %is_vsk:u64 = call.direct(jo_vf_eq, H, %t15, %t18, 0, 20)
+        %is_vad:u64 = call.direct(jo_vf_eq, H, %t15, %t18, 20, 16)
+        %vflg_or:u64 = bit.or(%is_vsk, %is_vad)
+        %c_vflg:bool = cmp.ne(%vflg_or, 0)
+        wave.if (%c_vflg) {
+          store.scalar(W, 201, 1)
+        }
+      }
       %t20:bool = cmp.ne(m, 0)
       wave.if (%t20) {
         %t21:bool = cmp.eq(%t19, 0)
@@ -1593,8 +1659,78 @@
   %t88:u64 = load.scalar<u64>(W, 213)
   wave.return(%t88)
 }
+@fn jo_build_vgate(P:region_mut<u8,4096>, H:region_mut<u8,1048576>, W:region_mut<u64,524288>, E:region_mut<u8,65536>, N:region_mut<u8,65536>) -> u64 {
+  proof.stack_bound(1664)
+  %z0:u64 = const.u64(0)
+  %k_none:u64 = const.u64(1073741824)
+  store.scalar(W, 224, 0)
+  store.scalar(W, 225, 0)
+  store.scalar(W, 226, %k_none)
+  %nargs:u64 = load.scalar<u64>(W, 198)
+  wave.while iter(%i = %z0) -> (%iE) {
+    proof.terminates(max_steps = 256)
+    %go:bool = cmp.lt(%i, %nargs)
+    wave.cond(%go)
+    %im:u64 = bit.and(%i, 255)
+    %ap:u64 = iadd(390144, %im)
+    %apm:u64 = bit.and(%ap, 524287)
+    %ai:u64 = load.scalar<u64>(W, %apm)
+    %a2:u64 = imul(2, %ai)
+    %ao_p:u64 = iadd(389632, %a2)
+    %ao_m:u64 = bit.and(%ao_p, 524287)
+    %ao:u64 = load.scalar<u64>(W, %ao_m)
+    %an_p:u64 = iadd(%ao_p, 1)
+    %an_m:u64 = bit.and(%an_p, 524287)
+    %an:u64 = load.scalar<u64>(W, %an_m)
+    %is_sk:u64 = call.direct(jo_vf_eq, H, %ao, %an, 0, 20)
+    %c_sk:bool = cmp.eq(%is_sk, 1)
+    wave.if (%c_sk) {
+      store.scalar(W, 224, 1)
+    }
+    %is_ad:u64 = call.direct(jo_vf_eq, H, %ao, %an, 20, 16)
+    %c_ad:bool = cmp.eq(%is_ad, 1)
+    wave.if (%c_ad) {
+      store.scalar(W, 225, 1)
+    }
+    %cur_f:u64 = load.scalar<u64>(W, 226)
+    %c_nf:bool = cmp.eq(%cur_f, %k_none)
+    %c_gt5:bool = cmp.gt(%an, 5)
+    %c_chkf:bool = bit.and(%c_nf, %c_gt5)
+    wave.if (%c_chkf) {
+      %s_off0:u64 = isub(%an, 5)
+      %s_off:u64 = iadd(%ao, %s_off0)
+      %is_js:u64 = call.direct(jo_vf_eq, H, %s_off, 5, 37, 5)
+      %c_js:bool = cmp.eq(%is_js, 1)
+      wave.if (%c_js) {
+        store.scalar(W, 226, %ai)
+      }
+    }
+    %ni:u64 = iadd(%i, 1)
+    wave.yield(%ni)
+  }
+  %zi:u64 = bit.and(%iE, 0)
+  store.scalar(W, 227, %zi)
+  %skip:u64 = load.scalar<u64>(W, 224)
+  %farg:u64 = load.scalar<u64>(W, 226)
+  %c_nsk:bool = cmp.eq(%skip, 0)
+  %c_hasf:bool = cmp.lt(%farg, %k_none)
+  %c_runv:bool = bit.and(%c_nsk, %c_hasf)
+  wave.if (%c_runv) {
+    call.direct(pl_npack, W)
+    call.direct(jo_narg, H, W, N, %farg)
+    %ad:u64 = load.scalar<u64>(W, 225)
+    %c_ad2:bool = cmp.ne(%ad, 0)
+    wave.if (%c_ad2) {
+      call.direct(jo_vf_nlit, W, N, 20, 17)
+    }
+    %vrc:u64 = call.direct(jo_run, P, H, W, E, N, 2)
+    store.scalar(W, 227, %vrc)
+  }
+  %res:u64 = load.scalar<u64>(W, 227)
+  wave.return(%res)
+}
 @fn jo_build(P:region_mut<u8,4096>, S:region_mut<u8,1048576>, O:region_mut<u8,262144>, H:region_mut<u8,1048576>, W:region_mut<u64,524288>, E:region_mut<u8,65536>, N:region_mut<u8,65536>) -> u64 {
-  proof.stack_bound(2560)
+  proof.stack_bound(3072)
   %t1:u64 = const.u64(1099511627776)
   %t2:u64 = call.direct(jo_opt, H, W, 512, 6)
   %t3:u64 = call.direct(jo_opt, H, W, 226, 8)
@@ -1666,6 +1802,19 @@
     store.scalar(W, 217, %t34)
   }
   wave.else {
+    %t35_pre:u64 = load.scalar<u64>(W, 218)
+    %c_x64_v:bool = cmp.eq(%t35_pre, 0)
+    store.scalar(W, 228, 0)
+    wave.if (%c_x64_v) {
+      %vgate_rc:u64 = call.direct(jo_build_vgate, P, H, W, E, N)
+      store.scalar(W, 228, %vgate_rc)
+    }
+    %vgate_st:u64 = load.scalar<u64>(W, 228)
+    %c_vfail:bool = cmp.ne(%vgate_st, 0)
+    wave.if (%c_vfail) {
+      store.scalar(W, 217, %vgate_st)
+    }
+    wave.else {
     call.direct(pl_npack, W)
     %t35:u64 = load.scalar<u64>(W, 218)
     %t36:bool = cmp.eq(%t35, 0)
@@ -1721,6 +1870,7 @@
       %t57:u64 = call.direct(jo_run, P, H, W, E, N, %t46)
       store.scalar(W, 217, %t57)
     }
+    }
   }
   %t58:u64 = load.scalar<u64>(W, 217)
   wave.yield(%t58)
@@ -1728,7 +1878,7 @@
   wave.return(%gb_ret)
 }
 @fn jo_main(P:region_mut<u8,4096>, S:region_mut<u8,1048576>, O:region_mut<u8,262144>, H:region_mut<u8,1048576>, W:region_mut<u64,524288>, E:region_mut<u8,65536>, N:region_mut<u8,65536>) -> u64 {
-  proof.stack_bound(4032)
+  proof.stack_bound(4608)
   %t1:u64 = const.u64(1099511627776)
   call.direct(ru_init, W)
   %t2:u64 = call.direct(pl_args, H, W, E)

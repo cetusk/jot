@@ -4252,10 +4252,7 @@
       call.direct(only_resolve, Work, Src)
     }
     %n:u64 = load.scalar<u64>(Work, 506)
-    %t10:u64 = load.scalar<u64>(Work, 31)
-    %t11:u64 = bit.shr(%t10, 1)
-    %t12:u64 = iadd(%n, %t11)
-    %t13:bool = cmp.lt(%t12, 4095)
+    %t13:bool = cmp.lt(%n, 4095)
     %k7:u64 = const.u64(7)
     call.direct(need, Work, %t13, %k7)
     %k0:u64 = const.u64(0)

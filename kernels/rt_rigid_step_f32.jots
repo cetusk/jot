@@ -93,6 +93,7 @@
   %rem:u64 = idx.rem(N, 8)
   %io:v<8,u32> = iota<8>()
   %tmk:mask<8> = mask.lt_u32(%io, %rem)
+  proof.affine_bounds(masked(%tmk, %n8 + lane) < N)
   %txv:v<8,f32> = load.masked<8>(VelX, %n8, %tmk)
   %txa:v<8,f32> = fadd(%txv, %gx)
   %txw:v<8,f32> = fmul(%txa, %dm)

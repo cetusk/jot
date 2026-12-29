@@ -41,7 +41,9 @@
     wave.for %i = 0 to %sh step 2 iter(%jr = %z) -> (%jre) {
       proof.terminates(steps = N / 4 + 1)
       proof.affine_bounds(%i < %sh)
+      proof.bounds(%i + 1 < N)
       %j:u64 = bit.and(%jr, %hm)
+      proof.bounds(%j < N)
       %jo:u64 = iadd(%j, %half)
       proof.bounds(%jo < N)
       %ora:f32 = load.scalar<f32>(Re, %i + 1)
@@ -396,6 +398,7 @@
   }
   %is4:bool = cmp.eq(N, 4)
   wave.if (%is4) {
+    proof.bounds(%z + 3 < N)
     %qxr0:f32 = load.scalar<f32>(Re, %z)
     %qxi0:f32 = load.scalar<f32>(Im, %z)
     %qxr1:f32 = load.scalar<f32>(Re, %z + 1)

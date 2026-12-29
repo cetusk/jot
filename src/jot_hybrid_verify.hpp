@@ -7338,7 +7338,7 @@ public:
     // X is the entry function; a Phase 2.2 @module interprets its direct calls through M.xall (the whole buffer,
     // of which X is the prefix span 0).
     TripRun(const UnitModel& M, std::span<const XInst> X, uint64_t n, uint64_t step_budget = 0)
-        : M_(M), X_(M.xall && M.spans.size() > 1 ? std::span<const XInst>(*M.xall) : X), n_(n), concrete_(n > 0),
+        : M_(M), X_(M.xall && M.spans.size() > 1 ? std::span<const XInst>(M.xall->data(), M.xall->size()) : X), n_(n), concrete_(n > 0),
           probe_(step_budget != 0), budget_(step_budget) {
         for (size_t i = 0; i < X_.size(); ++i) idx_[X_[i].offset] = i;
         ctx_bytes_ = M.kernel_ctx ? int64_t(abi::kernel_ctx_bytes(M.params.size(), M.wide_caps)) : int64_t(sizeof(abi::FilterCtx));
@@ -10764,7 +10764,7 @@ inline void gemm_tier3(const UnitModel& M, std::span<const XInst> X, TierReport&
             }
         }
         const auto steps = witness.size() == 1 && witness[0].starts_with("proof.terminates(steps = ") && witness[0].back() == ')'
-                               ? parse_ex(std::string_view(witness[0]).substr(25, witness[0].size() - 26))
+                               ? parse_ex(std::string_view(witness[0].data(), witness[0].size()).substr(25, witness[0].size() - 26))
                                : std::nullopt;
         if (!loop || loop->head != std::format("wave.loop iv(%k = 0 .. {} step 1)", Kn) || !steps || steps->k != Ex::K::Sym ||
             steps->name != Kn) {

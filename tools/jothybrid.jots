@@ -1,6 +1,7 @@
 @import "common/jotir.jots"
 @import "verify/vlib.jots"
 @import "verify/sat_smt.jots"
+@import "verify/verify_scalar_bounds.jots"
 @import "hybrid/bin_extract.jots"
 @import "hybrid/x64_dec.jots"
 @import "hybrid/tier1_emu.jots"
@@ -909,8 +910,9 @@
   wave.return_void
 }
 @fn hy_verify(P:region_mut<u8,4096>, S:region_mut<u8,4194304>, O:region_mut<u8,4194304>, H:region_mut<u8,4194304>, W:region_mut<u64,4194304>, E:region_mut<u8,65536>, G:region_mut<u8,64>, X:region_mut<u64,4194304>) -> u64 {
-  proof.stack_bound(10688)
+  proof.stack_bound(12288)
   store.scalar(W, 892, 0)
+  store.scalar(W, 898, 0)
   call.direct(hy_reset, W)
   %t2:u64 = load.scalar<u64>(W, 887)
   %t3:u64 = load.scalar<u64>(W, 888)
@@ -918,10 +920,27 @@
   store.scalar(W, 893, %r4)
   %c5:bool = cmp.eq(%r4, 0)
   wave.if (%c5) {
+    %r9:u64 = call.direct(vl_fntable, H, W)
+    store.scalar(W, 205, 0)
+    store.scalar(W, 206, 0)
+    store.scalar(W, 207, 0)
+    store.scalar(W, 219, 0)
+    store.scalar(W, 220, 0)
+    store.scalar(W, 227, 0)
+    store.scalar(W, 228, 0)
+    store.scalar(W, 229, 0)
+    store.scalar(W, 230, 0)
+    store.scalar(W, 232, 0)
+    store.scalar(W, 233, 0)
+    store.scalar(W, 437, 0)
+    call.direct(vb_run_scalar, S, H, W, X)
+    call.direct(so_run, S, H, W, X)
+    %t_ir_d:u64 = load.scalar<u64>(W, 206)
+    store.scalar(W, 898, %t_ir_d)
+    call.direct(hy_reset, W)
     %t6:u64 = load.scalar<u64>(W, 76)
     call.direct(jc_merkle, H, W, E, G, 0, %t6)
     call.direct(hy_unit, H, W)
-    %r9:u64 = call.direct(vl_fntable, H, W)
     %c11:bool = call.direct(hf_436, W)
     %t12:u64 = load.scalar<u64>(W, 214)
     %c14:bool = call.direct(hf_23, %c11, %t12, 1073741824)
@@ -992,6 +1011,11 @@
     wave.if (%c71) {
       call.direct(hy_tiers, S, O, H, W, E, X)
     }
+    %t_ir_fail:u64 = load.scalar<u64>(W, 898)
+    %c_ir_fail:bool = cmp.ne(%t_ir_fail, 0)
+    wave.if (%c_ir_fail) {
+      call.direct(hx_diag1, W, E, 2, 16206, 16, 1073741824, 16222, 56)
+    }
     %t79:u64 = call.direct(hf_26, W)
     %c80:bool = cmp.eq(%t79, 0)
     %t81:u64 = cast.zext<u64>(%c80)
@@ -1016,7 +1040,7 @@
   wave.return(%t93)
 }
 @fn hy_main(P:region_mut<u8,4096>, S:region_mut<u8,4194304>, O:region_mut<u8,4194304>, H:region_mut<u8,4194304>, W:region_mut<u64,4194304>, E:region_mut<u8,65536>, G:region_mut<u8,64>, X:region_mut<u64,4194304>) -> u64 {
-  proof.stack_bound(12480)
+  proof.stack_bound(13312)
   %hk0:u64 = const.u64(0)
   call.direct(jc_init, W)
   %r2:u64 = call.direct(jc_args, P, H, W)

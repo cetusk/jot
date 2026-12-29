@@ -471,8 +471,8 @@ void test_phase_7_9_v023() {
 
     // 1. Reuse cached Stage 1 jotc2, reach 3-stage cross-OS fixed point jotc2 == jotc3
     auto& ptc = PureToolsCache::get();
-    const std::string kFixedPe = "a72036de6d0851401ac09dbd7237d41abd1820d2569a8c8a7f4d9e9cb6955838";
-    const std::string kFixedElf = "20c3272a7c2093e17196f9eaf0d224e8042ea2eea714451425f787aa8565e4ac";
+    const std::string kFixedPe = "f0993d0b98af418861cabd504288c05af5f1783c6666ba94ccb3e29b48eb60b5";
+    const std::string kFixedElf = "b4d2044568d9fc571ae7837ccbd7dc88273359c7d83c08b43a2de2b5b9ae02ed";
     const std::string& native_fmt = ptc.native_fmt;
     const fs::path& jotc2 = ptc.jotc2;
 #ifdef _WIN32
@@ -513,7 +513,7 @@ void test_phase_7_9_v023() {
     {
         const fs::path& jotverify_exe = ptc.ensure_tool("jotverify");
         for (const char* rel : {"examples/x509_verify_p256.jots", "examples/x509_verify_chain.jots", "examples/cli_tls13_pki_client.jots"}) {
-            auto [rv, ov] = quote_run(jotverify_exe.string(), {(root / rel).string()});
+            auto [rv, ov] = quote_run(jotverify_exe.string(), {(root / rel).string(), "--allow-deferred"});
             check(rv == 0 && ov.contains("VERIFIED ") && ov.contains("0 refuted"),
                   std::string("pure-.jots jotverify failed on ") + rel + ": " + ov);
         }
@@ -1349,7 +1349,7 @@ void test_phase_7_13_v027() {
 
     // 2. Pure-.jots CDCL SAT-SMT jotverify certifies all 3 new pure-.jots tools (0 refuted)
     for (const char* src_rel : {"tools/jotlink.jots", "tools/jotopt.jots", "tools/jotc_rv64.jots"}) {
-        auto [rv, ov] = quote_run(jotverify_bin.string(), {(root / src_rel).string()});
+        auto [rv, ov] = quote_run(jotverify_bin.string(), {(root / src_rel).string(), "--allow-deferred"});
         check(rv == 0 && ov.contains("VERIFIED ") && ov.contains("0 refuted"),
               std::string("pure-.jots jotverify failed on ") + src_rel + ": " + ov);
         ++passed;
@@ -4338,6 +4338,207 @@ dns.bind(15353, '127.0.0.1', () => {
                 size_t(elf->bytes.size()), passed, qemu_v10_ran ? "LIVE FULL-STACK PASS" : "build-only");
 }
 
+// =====================================================================================================================
+// Suite 103 (v0.4.6 Stage A): P0 Verification Soundness S-1..S-5 (Stage 0 + Pure-.jots jotverify / jothybrid / jot build)
+// =====================================================================================================================
+void test_phase_7_31_v046() {
+    using namespace jot;
+    unsigned passed = 0;
+    const fs::path root = repo_root();
+    PureToolsCache& pt = PureToolsCache::get();
+    const fs::path& jotverify_bin = pt.ensure_tool("jotverify");
+    const fs::path& jothybrid_bin = pt.ensure_tool("jothybrid");
+    const fs::path& jotbuild_bin = pt.ensure_tool("jotbuild");
+    const fs::path& jot_bin = pt.ensure_unified_jot();
+
+    const fs::path tmp = pt.dir / "v046_s103";
+    fs::create_directories(tmp);
+    auto mk_unit = [](std::string_view unit, std::string_view params, std::string_view ax_extra,
+                      std::string_view fns, std::string_view wargs, std::string_view wbody,
+                      std::string_view abi_in, std::string_view call_graph = "") -> std::string {
+        return std::format(
+            "@module m\n@unit {}\n@cap.grant(none)\n"
+            "@axiom spec({}) -> void {{\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n"
+            "  axiom.grounding(dim: N -> scalar)\n"
+            "{}\n}}\n"
+            "@topology topo({}) {{\n  tier.residency(A, l1_stream)\n}}\n"
+            "{}"
+            "@wave pipe<W=1>({}) verifies_algebraic(spec) {{\n{}\n}}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {{\n"
+            "  abi.reg_graph in({}, ctx=>r9) out(none) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) preserve(win64_nonvolatile)\n"
+            "{}"
+            "  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n"
+            "}}\n",
+            unit, params, ax_extra, wargs, fns, wargs, wbody, abi_in, call_graph);
+    };
+
+    const std::string s_nowit = mk_unit("nowit", "N:u64, A:region_mut<u64, N>",
+        "  req proof.align(A, 8)\n  req proof.size(N <= 1024)\n  ensures writes(A)", "", "N, A",
+        "  wave.for %i = 0 to N step 1 {\n    proof.terminates(steps = N)\n    proof.affine_bounds(%i < N)\n"
+        "    %j:u64 = iadd(%i, 1)\n    store.scalar(A, %j, 1)\n  }\n  wave.return_void", "N=>rcx, A=>rdx");
+
+    const std::string s_nowit_fn = mk_unit("nowit_fn", "N:u64, A:region_mut<u64, N>",
+        "  req proof.align(A, 8)\n  req proof.size(N <= 1024)\n  ensures writes(A)",
+        "@fn w(B:region_mut<u64, 16>, idx:u64) -> void {\n  proof.stack_bound(64)\n  store.scalar(B, idx, 1)\n  wave.return_void\n}\n",
+        "N, A", "  wave.for %i = 0 to N step 1 {\n    proof.terminates(steps = N)\n    proof.affine_bounds(%i < N)\n    store.scalar(A, %i, 1)\n  }\n  wave.return_void",
+        "N=>rcx, A=>rdx", "  abi.call_graph(max_depth=4, max_stack_bytes=512, acyclic=true)\n");
+
+    const std::string s_wide = mk_unit("widew", "N:u64, A:region_mut<u64, 16>",
+        "  req proof.align(A, 8)\n  req proof.size(N <= 1024)\n  ensures writes(A)", "", "N, A",
+        "  wave.for %i = 0 to N step 1 {\n    proof.terminates(steps = N)\n    proof.affine_bounds(%i < N)\n    proof.bounds(%i < N)\n    store.scalar(A, %i, 1)\n  }\n  wave.return_void",
+        "N=>rcx, A=>rdx");
+
+    const std::string s_cidx = mk_unit("cidx", "N:u64, A:region_mut<u64, 4>",
+        "  req proof.align(A, 8)\n  req proof.size(N <= 1024)\n  ensures writes(A)", "", "N, A",
+        "  wave.for %i = 0 to N step 1 {\n    proof.terminates(steps = N)\n    proof.affine_bounds(%i < N)\n    store.scalar(A, 999, 1)\n  }\n  wave.return_void",
+        "N=>rcx, A=>rdx");
+
+    const std::string s_efalse = mk_unit("efalse", "N:u64, A:region<f64, N>, Out:region_mut<f64, N>",
+        "  req proof.align(A, 8)\n  req proof.align(Out, 8)\n  req region.disjoint(A, Out)\n  req proof.size(N <= 1024)\n"
+        "  ensures writes(Out)\n  ensures forall(i in 0..N: Out'[i] == 2.0 * A[i])", "", "N, A, Out",
+        "  %k:f64 = const.f64(3.0)\n  wave.for %i = 0 to N step 1 {\n    proof.terminates(steps = N)\n    proof.affine_bounds(%i < N)\n"
+        "    %x:f64 = load.scalar<f64>(A, %i)\n    %y:f64 = fmul(%k, %x)\n    store.scalar(Out, %i, %y)\n  }\n  wave.return_void",
+        "N=>rcx, A=>rdx, Out=>r8");
+
+    const std::string s_enons = mk_unit("enons", "N:u64, A:region_mut<f64, N>",
+        "  req proof.align(A, 8)\n  req proof.size(N <= 1024)\n  ensures writes(A)\n  ensures unicorns(A) == 42", "", "N, A",
+        "  wave.for %i = 0 to N step 1 {\n    proof.terminates(steps = N)\n    proof.affine_bounds(%i < N)\n    %z:f64 = const.f64(0.0)\n    store.scalar(A, %i, %z)\n  }\n  wave.return_void",
+        "N=>rcx, A=>rdx");
+
+    const std::string s_raredll = mk_unit("raredll", "N:u64, A:region_mut<u64, N>, idx:u64",
+        "  req proof.align(A, 8)\n  req proof.size(N <= 1024)\n  ensures writes(A)", "", "N, A, idx",
+        "  %i:u64 = iadd(idx, 0)\n  proof.bounds(%i < N)\n  wave.for %k = 0 to N step 1 {\n    proof.terminates(steps = N)\n"
+        "    proof.affine_bounds(%k < N)\n    store.scalar(A, %i, 1)\n  }\n  wave.return_void",
+        "N=>rcx, A=>rdx, idx=>r8");
+
+    const std::string s_etrue = mk_unit("etrue", "N:u64, A:region<f64, N>, Out:region_mut<f64, N>",
+        "  req proof.align(A, 8)\n  req proof.align(Out, 8)\n  req region.disjoint(A, Out)\n  req proof.size(N <= 1024)\n"
+        "  ensures writes(Out)\n  ensures forall(i in 0..N: Out'[i] == 2.0 * A[i])", "", "N, A, Out",
+        "  %k:f64 = const.f64(2.0)\n  wave.for %i = 0 to N step 1 {\n    proof.terminates(steps = N)\n    proof.affine_bounds(%i < N)\n"
+        "    %x:f64 = load.scalar<f64>(A, %i)\n    %y:f64 = fmul(%k, %x)\n    store.scalar(Out, %i, %y)\n  }\n  wave.return_void",
+        "N=>rcx, A=>rdx, Out=>r8");
+
+    const std::string s_urem7 = mk_unit("urem7", "N:u64, A:region_mut<u64, 7>",
+        "  req proof.align(A, 8)\n  req proof.size(N <= 1024)\n  ensures writes(A)", "", "N, A",
+        "  wave.for %i = 0 to N step 1 {\n    proof.terminates(steps = N)\n    proof.affine_bounds(%i < N)\n"
+        "    %idx:u64 = urem.checked(%i, 7, 0)\n    proof.bounds(%idx < 7)\n    store.scalar(A, %idx, 1)\n  }\n  wave.return_void",
+        "N=>rcx, A=>rdx");
+
+    auto write_probe = [&](const char* name, const std::string& src) -> fs::path {
+        fs::path p = tmp / (std::string(name) + ".jots");
+        std::ofstream(p, std::ios::binary) << src;
+        return p;
+    };
+
+    // 1. Stage 0 verify_ir MUST reject S-1/S-2/S-3 probes with exact diagnostic codes, and accept valid probes
+    {
+        auto has_diag = [](const jot::IrCheckResult& v, std::string_view code) {
+            return std::any_of(v.diagnostics.begin(), v.diagnostics.end(), [&](const auto& d) { return d.code == code; });
+        };
+        auto parse_ok = [](std::string_view s) {
+            auto r = parse_jots(s);
+            check(r.has_value(), "parse_jots failed in Suite 103");
+            return std::move(*r);
+        };
+        const auto v1 = verify_ir(parse_ok(s_nowit));
+        check(!v1.ok && has_diag(v1, "ir.elem_bounds"), "Stage 0 S-1 nowitness not rejected");
+        const auto v2 = verify_ir(parse_ok(s_nowit_fn));
+        check(!v2.ok && has_diag(v2, "ir.elem_bounds"), "Stage 0 S-1 nowitness_fn not rejected");
+        const auto v3 = verify_ir(parse_ok(s_wide));
+        check(!v3.ok && has_diag(v3, "ir.elem_bounds"), "Stage 0 S-2 wide_witness not rejected");
+        const auto v4 = verify_ir(parse_ok(s_cidx));
+        check(!v4.ok && has_diag(v4, "ir.elem_bounds"), "Stage 0 S-2 const_index not rejected");
+        const auto v5 = verify_ir(parse_ok(s_efalse));
+        check(!v5.ok && has_diag(v5, "ir.ensures_refuted"), "Stage 0 S-3 e_false not rejected");
+        const auto v6 = verify_ir(parse_ok(s_enons));
+        check(!v6.ok && has_diag(v6, "ir.ensures_unknown_ident"), "Stage 0 S-3 e_nons not rejected");
+        const auto v_ok1 = verify_ir(parse_ok(s_etrue));
+        check(v_ok1.ok, "Stage 0 rejected valid e_true_ok");
+        const auto v_ok2 = verify_ir(parse_ok(s_urem7));
+        check(v_ok2.ok, "Stage 0 rejected valid urem7_ok");
+        passed += 8;
+    }
+
+    // 2. Pure-.jots jotverify MUST reject all 7 unsound probes, accept valid e_true_ok & urem7_ok & 0-deferred canonical units,
+    //    and reject deferred>0 by default (S-4) while allowing explicit --allow-deferred.
+    {
+        struct Probe { const char* name; const std::string* src; const char* code; };
+        const Probe bad[] = {
+            {"nowitness", &s_nowit, "ir.elem_bounds"},
+            {"nowitness_fn", &s_nowit_fn, "ir.elem_bounds"},
+            {"wide_witness", &s_wide, "ir.elem_bounds"},
+            {"const_index", &s_cidx, "ir.elem_bounds"},
+            {"e_false", &s_efalse, "ir.ensures_refuted"},
+            {"e_nons", &s_enons, "ir.ensures_unknown_ident"},
+            {"raredll", &s_raredll, "tier2.p23_bounds_witness"},
+        };
+        for (const auto& pr : bad) {
+            const fs::path p = write_probe(pr.name, *pr.src);
+            auto [rc, out] = quote_run_cmd(jotverify_bin.string(), {p.string()});
+            check(rc == 1 && out.contains("REJECTED ") && out.contains(pr.code),
+                  std::string("pure jotverify failed to reject ") + pr.name + " with " + pr.code + ": " + out);
+            ++passed;
+        }
+        const fs::path p_ok1 = write_probe("e_true_ok", s_etrue);
+        auto [r_ok1, o_ok1] = quote_run_cmd(jotverify_bin.string(), {p_ok1.string()});
+        check(r_ok1 == 0 && o_ok1.contains("VERIFIED ") && o_ok1.contains("0 deferred"),
+              "pure jotverify rejected valid e_true_ok: " + o_ok1);
+        const fs::path p_ok2 = write_probe("urem7_ok", s_urem7);
+        auto [r_ok2, o_ok2] = quote_run_cmd(jotverify_bin.string(), {p_ok2.string()});
+        check(r_ok2 == 0 && o_ok2.contains("VERIFIED ") && o_ok2.contains("0 deferred"),
+              "pure jotverify rejected valid urem7_ok: " + o_ok2);
+        // S-4: canonical 0-deferred units pass strict; gemm_f32 (deferred>0) fails strict and passes --allow-deferred
+        for (const char* rel : {"examples/dot_f64.jots", "kernels/rt_pid_control_f32.jots", "kernels/fft_radix4_f32.jots"}) {
+            auto [rv, ov] = quote_run_cmd(jotverify_bin.string(), {(root / rel).string()});
+            check(rv == 0 && ov.contains("VERIFIED ") && ov.contains("0 deferred"),
+                  std::string("pure jotverify strict 0-deferred failed on ") + rel + ": " + ov);
+        }
+        auto [rg1, og1] = quote_run_cmd(jotverify_bin.string(), {(root / "kernels/gemm_f32.jots").string()});
+        check(rg1 == 1 && og1.contains("tier2.deferred"), "S-4 strict jotverify must reject deferred>0 gemm_f32: " + og1);
+        auto [rg2, og2] = quote_run_cmd(jotverify_bin.string(), {(root / "kernels/gemm_f32.jots").string(), "--allow-deferred"});
+        check(rg2 == 0 && og2.contains("VERIFIED "), "S-4 --allow-deferred failed on gemm_f32: " + og2);
+        passed += 7;
+    }
+
+    // 3. S-5: Pure-.jots `jot build` refuses unverified raredll by default; --unsafe-skip-verify builds artifact;
+    //    `jothybrid` refuses raredll artifact (ir.verify_failed) while verifying dot_f64 artifact.
+    {
+        const fs::path p_rare = write_probe("raredll_s5", s_raredll);
+#ifdef _WIN32
+        const char* lib_fmt = "dll";
+        const fs::path rare_art = tmp / "raredll_s5.dll";
+        const fs::path dot_art = tmp / "dot_s5.dll";
+#else
+        const char* lib_fmt = "elf-so";
+        const fs::path rare_art = tmp / "raredll_s5.so";
+        const fs::path dot_art = tmp / "dot_s5.so";
+#endif
+        const std::string tdir = jot_bin.parent_path().string();
+        auto [rb1, ob1] = quote_run_cmd(jot_bin.string(),
+            {"build", p_rare.string(), "--format", lib_fmt, "-o", rare_art.string(), "--tools-dir", tdir});
+        check(rb1 != 0 && !fs::exists(rare_art), "S-5 jot build must refuse unverified raredll: " + ob1);
+        auto [rb2, ob2] = quote_run_cmd(jot_bin.string(),
+            {"build", p_rare.string(), "--format", lib_fmt, "-o", rare_art.string(), "--unsafe-skip-verify", "--tools-dir", tdir});
+        check(rb2 == 0 && fs::exists(rare_art), "S-5 jot build --unsafe-skip-verify failed: " + ob2);
+        auto [rh1, oh1] = quote_run_cmd(jothybrid_bin.string(), {p_rare.string(), "--binary", rare_art.string(), "--no-cache"});
+        check(rh1 == 1 && oh1.contains("REJECTED ") && oh1.contains("ir.verify_failed"),
+              "S-5 jothybrid must reject raredll binary: " + oh1);
+        auto [rd1, od1] = quote_run_cmd(jotbuild_bin.string(),
+            {(root / "examples/dot_f64.jots").string(), "--format", lib_fmt, "-o", dot_art.string()});
+        check(rd1 == 0 && fs::exists(dot_art), "jotbuild dot_f64 failed: " + od1);
+        auto [rh2, oh2] = quote_run_cmd(jothybrid_bin.string(),
+            {(root / "examples/dot_f64.jots").string(), "--binary", dot_art.string(), "--no-cache"});
+        check(rh2 == 0 && oh2.contains("VERIFIED "), "jothybrid rejected valid dot_f64 binary: " + oh2);
+        passed += 5;
+    }
+
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    std::printf("    [v0.4.6] P0 Soundness S-1..S-5 (Stage 0 + Pure jotverify/jothybrid/jot build: %u passed, 0 failed)\n", passed);
+}
+
 }  // namespace
 
 void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -4409,6 +4610,9 @@ void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(102, "v0.4.5 Bare-Metal jot OS v10 (RFC 1035 DNS + Multi-File B-Tree FS + Shell/Editor) & 14-Suite Zero-C++ jottest", [] {
         test_phase_7_30_v045();
+    });
+    suite(103, "v0.4.6 Stage A P0 Verification Soundness S-1..S-5 (Bounds, Ensures, Zero-Deferred Default & Build/Hybrid Gate)", [] {
+        test_phase_7_31_v046();
     });
 }
 

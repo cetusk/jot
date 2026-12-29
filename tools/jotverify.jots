@@ -2,6 +2,7 @@
 @import "verify/vlib.jots"
 @import "verify/sat_smt.jots"
 @import "verify/verify_ir.jots"
+@import "verify/verify_scalar_bounds.jots"
 @import "verify/verify_bounds.jots"
 @import "verify/verify_fp.jots"
 @module jotverify_mod
@@ -644,6 +645,14 @@
     call.direct(vb_run, S, H, W, X)
     call.direct(vf_run, S, H, W)
     call.direct(so_run, S, H, W, X)
+    %t_def:u64 = load.scalar<u64>(W, 229)
+    %c_def:bool = cmp.gt(%t_def, 0)
+    %t_ad:u64 = load.scalar<u64>(W, 690)
+    %c_nad:bool = cmp.eq(%t_ad, 0)
+    %c_def_fail:bool = bit.and(%c_def, %c_nad)
+    wave.if (%c_def_fail) {
+      call.direct(vl_diag1, S, W, 20226, 14, %hk1073741824, 20240, 96)
+    }
     %t26:u64 = load.scalar<u64>(W, 233)
     %c27:bool = cmp.ne(%t26, 0)
     %t28:u64 = load.scalar<u64>(W, 208)
@@ -804,6 +813,7 @@
   store.scalar(W, 686, 0)
   store.scalar(W, 687, 0)
   store.scalar(W, 688, 0)
+  store.scalar(W, 690, 0)
   store.scalar(W, 677, 0)
   store.scalar(W, 679, 0)
   store.scalar(W, 219, 0)
@@ -887,6 +897,11 @@
             wave.if (%c52) {
               store.scalar(W, 688, 1)
             }
+            %r51_ad:u64 = call.direct(vl_heq_t, H, W, %t15, %t18, 20210, 16)
+            %c52_ad:bool = cmp.eq(%r51_ad, 1)
+            wave.if (%c52_ad) {
+              store.scalar(W, 690, 1)
+            }
             %r53:u64 = call.direct(vl_heq_t, H, W, %t15, %t18, 18450, 6)
             %c54:bool = cmp.eq(%r53, 0)
             %r55:u64 = call.direct(vl_heq_t, H, W, %t15, %t18, 18451, 2)
@@ -894,7 +909,9 @@
             %c57:bool = bit.and(%c54, %c56)
             %r58:u64 = call.direct(vl_heq_t, H, W, %t15, %t18, 16708, 11)
             %c59:bool = cmp.eq(%r58, 0)
-            %c60:bool = bit.and(%c57, %c59)
+            %c60_a:bool = bit.and(%c57, %c59)
+            %c59_ad:bool = cmp.eq(%r51_ad, 0)
+            %c60:bool = bit.and(%c60_a, %c59_ad)
             wave.if (%c60) {
               %c61:bool = cmp.gt(%t18, 1)
               %t64:u64 = call.direct(vl_hb, H, %t15, 0)

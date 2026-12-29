@@ -9701,7 +9701,7 @@
 @fn hf_76(a0:u64) -> u64 {
   proof.stack_bound(128)
   %nl:u64 = const.len(HX_TEXT)
-  %t1:bool = cmp.lt(a0, 20210)
+  %t1:bool = cmp.lt(a0, 22294)
   %t2:u64 = select.scalar(%t1, a0, 0)
   %t3:u8 = const.load<u8>(VL_TEXT, %t2)
   %t4:u64 = cast.zext<u64>(%t3)

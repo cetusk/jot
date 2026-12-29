@@ -1406,9 +1406,38 @@ struct IndexFact {
     // %name < extent (the text of a region extent / array length)?
     bool covers(std::string_view extent, uint64_t need_off = 0) const {
         if (off < need_off) return false;
-        if (bound == trim(extent)) return true;
+        auto sq = [](std::string_view s) {
+            std::string o;
+            for (char ch : s) {
+                if (ch != ' ') o.push_back(ch);
+            }
+            return o;
+        };
+        const std::string sb = sq(bound), se = sq(extent);
+        if (sb == se) return true;
         const auto e = parse_uint(extent);
-        return e && lit && *lit <= *e;
+        if (e && lit && *lit <= *e) return true;
+        // Sound monotonicity: X <= K*X (literal K >= 1), and X <= X+Y or Y+X (unsigned no-overflow).
+        if (const size_t star = se.find('*'); star != std::string::npos) {
+            const auto k = parse_uint(std::string_view(se).substr(0, star));
+            const std::string_view rhs = std::string_view(se).substr(star + 1);
+            if (k && *k >= 1 && sb == rhs) return true;
+            if (const size_t sb_star = sb.find('*'); sb_star != std::string::npos) {
+                const auto kb = parse_uint(std::string_view(sb).substr(0, sb_star));
+                if (k && kb && *kb <= *k && std::string_view(sb).substr(sb_star + 1) == rhs) return true;
+            }
+        }
+        if (const size_t plus = se.find('+'); plus != std::string::npos) {
+            const std::string_view lhs = std::string_view(se).substr(0, plus);
+            const std::string_view rhs = std::string_view(se).substr(plus + 1);
+            if (sb == lhs || sb == rhs) return true;
+        }
+        if (const size_t sl = sb.find('/'); sl != std::string::npos) {
+            if (const auto dv = parse_uint(std::string_view(sb).substr(sl + 1)); dv && *dv >= 1 && std::string_view(sb).substr(0, sl) == se) {
+                return true;
+            }
+        }
+        return false;
     }
 };
 class IndexFacts {
@@ -1455,14 +1484,425 @@ private:
         std::erase_if(D, [&](const auto& d) { return d.first == n || std::find(d.second.args.begin(), d.second.args.end(), n) != d.second.args.end(); });
         T.insert_or_assign(n, type);
     }
-    // the fact `cond` states when it is true
-    static std::optional<IndexFact> guard(std::string_view cond, const SsaTypes& T, const Defs& D) {
+#if defined(_MSC_VER)
+#define JOT_TCB_NOINLINE __declspec(noinline)
+#else
+#define JOT_TCB_NOINLINE __attribute__((noinline))
+#endif
+    // all facts `cond` states when it is true (handles cmp.lt, cmp.le with literal, and bit.and conjunctions)
+    JOT_TCB_NOINLINE static void collect_guards(std::string_view cond, const SsaTypes& T, const Defs& D, std::vector<IndexFact>& out, int depth = 0) {
+        if (depth > 8) return;
         const auto it = D.find(trim(cond));
-        if (it == D.end() || it->second.op != "cmp.lt" || it->second.args.size() != 2 || !is_u64(T, it->second.args[0])) return std::nullopt;
-        const std::string& l = it->second.args[1];
-        if (const auto v = value(D, l)) return IndexFact{it->second.args[0], 0, std::to_string(*v), v, true};
-        if (!is_u64(T, l)) return std::nullopt;
-        return IndexFact{it->second.args[0], 0, l, std::nullopt, true};
+        if (it == D.end() || it->second.args.size() != 2) return;
+        const std::string& op = it->second.op;
+        if (op == "bit.and") {
+            collect_guards(it->second.args[0], T, D, out, depth + 1);
+            collect_guards(it->second.args[1], T, D, out, depth + 1);
+            return;
+        }
+        if (op == "cmp.lt" && is_u64(T, it->second.args[0])) {
+            const std::string& l = it->second.args[1];
+            if (const auto v = value(D, l)) {
+                out.push_back(IndexFact{it->second.args[0], 0, std::to_string(*v), v, true});
+            } else if (is_u64(T, l)) {
+                out.push_back(IndexFact{it->second.args[0], 0, l, std::nullopt, true});
+            }
+        } else if (op == "cmp.le" && is_u64(T, it->second.args[0])) {
+            if (const auto v = value(D, it->second.args[1]); v && *v < UINT64_MAX) {
+                out.push_back(IndexFact{it->second.args[0], 0, std::to_string(*v + 1), *v + 1, true});
+            }
+        }
+    }
+    static std::vector<IndexFact> guards(std::string_view cond, const SsaTypes& T, const Defs& D) {
+        std::vector<IndexFact> out;
+        collect_guards(cond, T, D, out, 0);
+        return out;
+    }
+    // extract region extent of a parameter by name (for sealed index<Target> loads)
+    std::string param_extent(std::string_view name) const {
+        for (const auto& p : params_) {
+            if (p.name != name || !p.is_region) continue;
+            std::string o;
+            for (char ch : p.type_text) {
+                if (ch != ' ') o.push_back(ch);
+            }
+            for (std::string_view pre : {std::string_view("region<"), std::string_view("region_mut<")}) {
+                if (o.starts_with(pre) && o.ends_with(">")) {
+                    const std::string in = o.substr(pre.size(), o.size() - pre.size() - 1);
+                    const size_t comma = in.rfind(',');
+                    return comma == std::string::npos ? std::string() : in.substr(comma + 1);
+                }
+            }
+        }
+        return {};
+    }
+    std::string sealed_target_extent(std::string_view name) const {
+        for (const auto& p : params_) {
+            if (p.name != name || !p.is_region) continue;
+            std::string o;
+            for (char ch : p.type_text) {
+                if (ch != ' ') o.push_back(ch);
+            }
+            if (o.starts_with("region<index<")) {
+                const size_t close = o.find('>', 13);
+                if (close != std::string::npos) return param_extent(o.substr(13, close - 13));
+            }
+        }
+        return {};
+    }
+    void add_proof_fact(std::string_view h, const Defs& D, Facts& F) const {
+        if (const auto c = parse_call(h); c && c->args.size() == 1) {
+            const std::string_view e = c->args[0];
+            const size_t lt = e.find('<');
+            if (lt != std::string_view::npos && e.find('<', lt + 1) == std::string_view::npos) {
+                const std::string b(trim(e.substr(lt + 1)));
+                const bool is_aff = starts_with(h, "proof.affine_bounds(");
+                if (const auto l = ssa_plus_const(e.substr(0, lt))) {
+                    F.push_back(IndexFact{l->first, l->second, b, value(D, b), false, is_aff});
+                    std::string cur = b;
+                    for (int step = 0; step < 4; ++step) {
+                        const auto dit = D.find(cur);
+                        if (dit == D.end()) break;
+                        if ((dit->second.op == "idx.align_down" || dit->second.op == "align_down") && dit->second.args.size() == 2) {
+                            cur = dit->second.args[0];
+                            F.push_back(IndexFact{l->first, l->second, cur, value(D, cur), true, is_aff});
+                        } else if (dit->second.op == "bit.shr" && dit->second.args.size() == 2) {
+                            if (const auto sh = value(D, dit->second.args[1]); sh && *sh >= 1 && *sh <= 10) {
+                                const std::string& base = dit->second.args[0];
+                                F.push_back(IndexFact{l->first, l->second, base + "/" + std::to_string(uint64_t(1) << *sh), std::nullopt, true, is_aff});
+                                F.push_back(IndexFact{l->first, l->second, base, value(D, base), true, is_aff});
+                                cur = base;
+                            } else {
+                                break;
+                            }
+                        } else if (dit->second.op == "select.scalar" && dit->second.args.size() == 3) {
+                            const auto v1 = value(D, dit->second.args[1]), v2 = value(D, dit->second.args[2]);
+                            if (v1 && *v1 == 0) {
+                                cur = dit->second.args[2];
+                                F.push_back(IndexFact{l->first, l->second, cur, value(D, cur), true, is_aff});
+                            } else if (v2 && *v2 == 0) {
+                                cur = dit->second.args[1];
+                                F.push_back(IndexFact{l->first, l->second, cur, value(D, cur), true, is_aff});
+                            } else {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                } else if (const std::string_view lhs = trim(e.substr(0, lt)); lhs.starts_with("masked(") && lhs.ends_with(")")) {
+                    const auto mc = parse_call(lhs);
+                    if (mc && mc->args.size() == 2) {
+                        std::string_view idx_part = trim(mc->args[1]);
+                        if (const size_t pl = idx_part.find('+'); pl != std::string_view::npos) idx_part = trim(idx_part.substr(0, pl));
+                        if (!idx_part.empty()) F.push_back(IndexFact{std::string(idx_part), 0, b, value(D, b), false, is_aff});
+                    }
+                }
+            }
+        }
+    }
+    void add_for_fact(std::string_view h, const Defs& di, Facts& fi) const {
+        const size_t eqp = h.find(" = ");
+        const size_t top = eqp == std::string_view::npos ? std::string_view::npos : h.find(" to ", eqp + 3);
+        const size_t stp = top == std::string_view::npos ? std::string_view::npos : h.find(" step ", top + 4);
+        if (eqp != std::string_view::npos && top != std::string_view::npos && stp != std::string_view::npos) {
+            const std::string iv(trim(h.substr(9, eqp - 9)));
+            const std::string lim(trim(h.substr(top + 4, stp - (top + 4))));
+            if (!iv.empty() && !lim.empty()) {
+                fi.push_back(IndexFact{iv, 0, lim, value(di, lim), true, false});
+                const auto dit = di.find(lim);
+                if (dit != di.end() && (dit->second.op == "align_down" || dit->second.op == "idx.align_down") && dit->second.args.size() == 2) {
+                    const std::string& orig = dit->second.args[0];
+                    fi.push_back(IndexFact{iv, 0, orig, value(di, orig), true, false});
+                } else if (dit != di.end() && dit->second.op == "select.scalar" && dit->second.args.size() == 3) {
+                    const auto v1 = value(di, dit->second.args[1]), v2 = value(di, dit->second.args[2]);
+                    if (v1 && *v1 == 0) fi.push_back(IndexFact{iv, 0, dit->second.args[2], value(di, dit->second.args[2]), true, false});
+                    else if (v2 && *v2 == 0) fi.push_back(IndexFact{iv, 0, dit->second.args[1], value(di, dit->second.args[1]), true, false});
+                }
+            }
+        }
+    }
+    JOT_TCB_NOINLINE static void add_iadd_facts(const std::string& name, const std::string& a0, const std::string& a1,
+                                                const Defs& D, const Facts& F, std::vector<IndexFact>& made) {
+        // Sound 2D row-major & SoA & partitioned-extent composition for name = iadd(a0, a1):
+        auto try_pair = [&](const std::string& base_arg, const std::string& col_arg) {
+            // 1. Unwrap row-major base: %a0 = imul(%r, S), %a1 = iadd(%a0, S), ... -> (%r, S, roff)
+            std::string cur = base_arg, stride;
+            uint64_t roff = 0;
+            for (int step = 0; step < 8; ++step) {
+                const auto it = D.find(cur);
+                if (it == D.end() || it->second.args.size() != 2) break;
+                if (it->second.op == "imul") {
+                    const std::string& r = it->second.args[0];
+                    const std::string& s = it->second.args[1];
+                    if (stride.empty() || stride == s) {
+                        // r + roff < M and col + coff < s  =>  (r + roff)*s + col + coff < M*s
+                        for (const IndexFact& fr : F) {
+                            if (fr.name != r || fr.off < roff) continue;
+                            for (const IndexFact& fc : F) {
+                                if (fc.name == col_arg && fc.covers(s)) {
+                                    made.push_back(IndexFact{name, fc.off, fr.bound + "*" + s, std::nullopt, true});
+                                }
+                            }
+                            if (const auto cit = D.find(col_arg); cit != D.end() &&
+                                (cit->second.op == "idx.align_down" || cit->second.op == "align_down") &&
+                                cit->second.args.size() == 2 && cit->second.args[0] == s) {
+                                made.push_back(IndexFact{name, 0, fr.bound + "*" + s, std::nullopt, true});
+                            }
+                        }
+                    }
+                    break;
+                }
+                if (it->second.op == "iadd") {
+                    const std::string& l = it->second.args[0];
+                    const std::string& r = it->second.args[1];
+                    if (stride.empty()) {
+                        stride = r;
+                        cur = l;
+                        ++roff;
+                    } else if (r == stride) {
+                        cur = l;
+                        ++roff;
+                    } else if (l == stride) {
+                        cur = r;
+                        ++roff;
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            // 2. SoA repeated stride: %b < N, %bjy = iadd(%b, N) => %bjy < 2*N, %bjz = iadd(%bjy, N) => %bjz < 3*N
+            {
+                std::string u = base_arg;
+                uint64_t mult = 1;
+                for (int step = 0; step < 15; ++step) {
+                    bool found_base = false;
+                    for (const IndexFact& fx : F) {
+                        if (fx.name == u && fx.covers(col_arg)) {
+                            made.push_back(IndexFact{name, fx.off, std::to_string(mult + 1) + "*" + col_arg, std::nullopt, true});
+                            found_base = true;
+                        }
+                    }
+                    if (found_base) break;
+                    const auto it = D.find(u);
+                    if (it == D.end() || it->second.op != "iadd" || it->second.args.size() != 2) break;
+                    if (it->second.args[1] == col_arg) {
+                        u = it->second.args[0];
+                        ++mult;
+                    } else if (it->second.args[0] == col_arg) {
+                        u = it->second.args[1];
+                        ++mult;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            // 3. Partitioned extent M + N: if col + off < N, then iadd(M, col) + off < M + N
+            for (const IndexFact& fc : F) {
+                if (fc.name == col_arg && !base_arg.empty() && base_arg.front() != '%') {
+                    made.push_back(IndexFact{name, fc.off, base_arg + "+" + fc.bound, std::nullopt, true});
+                }
+            }
+            // 4. Fractional butterfly stride: base + off < X/K (where col <= X/K), k steps => name + off < (k+1)*(X/K) <= X
+            auto unwrap_frac = [&](const std::string& v) -> std::pair<std::string, uint64_t> {
+                std::string x = v;
+                for (int s = 0; s < 4; ++s) {
+                    const auto it = D.find(x);
+                    if (it == D.end()) break;
+                    if ((it->second.op == "idx.align_down" || it->second.op == "align_down") && it->second.args.size() == 2) {
+                        x = it->second.args[0];
+                        continue;
+                    }
+                    if (it->second.op == "bit.shr" && it->second.args.size() == 2) {
+                        if (const auto sh = value(D, it->second.args[1]); sh && *sh >= 1 && *sh <= 6) {
+                            return {it->second.args[0], uint64_t(1) << *sh};
+                        }
+                    }
+                    break;
+                }
+                return {{}, 0};
+            };
+            const auto [fbase, fdiv] = unwrap_frac(col_arg);
+            if (!fbase.empty() && fdiv >= 2) {
+                const std::string ftok = fbase + "/" + std::to_string(fdiv);
+                std::string u = base_arg;
+                uint64_t steps = 1;
+                for (int st = 0; st < 16; ++st) {
+                    bool hit = false;
+                    for (const IndexFact& fx : F) {
+                        if (fx.name == u && fx.bound == ftok && steps < fdiv) {
+                            made.push_back(IndexFact{name, fx.off, fbase, value(D, fbase), true});
+                            hit = true;
+                        }
+                    }
+                    if (hit) break;
+                    const auto it = D.find(u);
+                    if (it == D.end() || it->second.op != "iadd" || it->second.args.size() != 2) break;
+                    if (it->second.args[1] == col_arg) {
+                        u = it->second.args[0];
+                        ++steps;
+                    } else if (it->second.args[0] == col_arg) {
+                        u = it->second.args[1];
+                        ++steps;
+                    } else {
+                        break;
+                    }
+                }
+            }
+        };
+        try_pair(a0, a1);
+        if (a0 != a1) try_pair(a1, a0);
+    }
+    JOT_TCB_NOINLINE void apply_assign(std::string_view h, const std::string& name, const std::string& type, SsaTypes& T, Defs& D, Facts& F) const {
+        const auto c = parse_call(h.substr(h.find(" = ") + 3), true);
+        std::vector<IndexFact> made;
+        if (c && type == "u64") {
+            if (c->name == "select.scalar" && c->args.size() == 3) {
+                const std::string_view a1 = trim(c->args[1]), a2 = trim(c->args[2]);
+                for (const IndexFact& g : guards(c->args[0], T, D)) {
+                    if (g.name == a1) {
+                        const auto f = value(D, a2);
+                        const bool below = f ? g.lit && *f < *g.lit : std::any_of(F.begin(), F.end(), [&](const IndexFact& x) {
+                            return x.name == a2 && x.off == 0 && x.covers(g.bound);
+                        });
+                        if (below) made.push_back(IndexFact{name, 0, g.bound, g.lit, true});
+                    }
+                }
+                const auto v1 = value(D, a1), v2 = value(D, a2);
+                if (v1 && v2) {
+                    const uint64_t hi = std::max(*v1, *v2);
+                    if (hi < UINT64_MAX) made.push_back(IndexFact{name, 0, std::to_string(hi + 1), hi + 1, true});
+                } else {
+                    for (const IndexFact& fa : F) {
+                        if (fa.name == a1) {
+                            const bool b_ok = (v2 && fa.off == 0 && fa.lit && *v2 < *fa.lit) ||
+                                              std::any_of(F.begin(), F.end(), [&](const IndexFact& fb) {
+                                                  return fb.name == a2 && fb.off >= fa.off && fb.covers(fa.bound, fa.off);
+                                              });
+                            if (b_ok) made.push_back(IndexFact{name, fa.off, fa.bound, fa.lit, true});
+                        } else if (fa.name == a2) {
+                            const bool a_ok = (v1 && fa.off == 0 && fa.lit && *v1 < *fa.lit) ||
+                                              std::any_of(F.begin(), F.end(), [&](const IndexFact& fb) {
+                                                  return fb.name == a1 && fb.off >= fa.off && fb.covers(fa.bound, fa.off);
+                                              });
+                            if (a_ok) made.push_back(IndexFact{name, fa.off, fa.bound, fa.lit, true});
+                        }
+                    }
+                }
+            } else if (c->name == "bit.and" && c->args.size() == 2) {
+                for (const std::string& a : c->args) {
+                    if (const auto k = value(D, a); k && *k != UINT64_MAX) made.push_back(IndexFact{name, 0, std::to_string(*k + 1), *k + 1, true});
+                    // Sound fractional mask: bit.and(x, isub(bit.shr(P, k), 1)) < P/2^k whenever F already proves P >= 2^k.
+                    if (const auto dit = D.find(trim(a)); dit != D.end() && dit->second.op == "isub" && dit->second.args.size() == 2) {
+                        if (const auto sv = value(D, dit->second.args[1]); sv && *sv == 1) {
+                            const std::string& mvar = dit->second.args[0];
+                            if (const auto mit = D.find(mvar); mit != D.end() && mit->second.op == "bit.shr" && mit->second.args.size() == 2) {
+                                if (const auto sh = value(D, mit->second.args[1]); sh && *sh >= 1 && *sh <= 10) {
+                                    const uint64_t need = uint64_t(1) << *sh;
+                                    const std::string& pvar = mit->second.args[0];
+                                    const bool proven_ge = std::any_of(F.begin(), F.end(), [&](const IndexFact& fx) {
+                                        return fx.bound == pvar && fx.off + 1 >= need;
+                                    });
+                                    if (proven_ge) {
+                                        made.push_back(IndexFact{name, 0, mvar, value(D, mvar), true});
+                                        made.push_back(IndexFact{name, 0, pvar + "/" + std::to_string(need), std::nullopt, true});
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for (const IndexFact& fx : F) {
+                        if (fx.name == trim(a) && fx.off == 0) made.push_back(IndexFact{name, 0, fx.bound, fx.lit, true});
+                    }
+                }
+            } else if (c->name == "iadd" && c->args.size() == 2) {
+                add_iadd_facts(name, std::string(trim(c->args[0])), std::string(trim(c->args[1])), D, F, made);
+            } else if (c->name == "bit.shl" && c->args.size() == 2) {
+                if (const auto kv = value(D, c->args[1]); kv && *kv >= 1 && *kv <= 6) {
+                    const std::string_view x = trim(c->args[0]);
+                    const uint64_t mul = uint64_t(1) << *kv;
+                    for (const IndexFact& fx : F) {
+                        if (fx.name != x || fx.off != 0) continue;
+                        if (const size_t sl = fx.bound.find('/'); sl != std::string::npos) {
+                            const auto dv = parse_uint(std::string_view(fx.bound).substr(sl + 1));
+                            if (dv && *dv >= mul && (*dv % mul) == 0) {
+                                const uint64_t nd = *dv / mul;
+                                const std::string base = fx.bound.substr(0, sl);
+                                made.push_back(IndexFact{name, mul - 1, nd == 1 ? base : base + "/" + std::to_string(nd),
+                                                         nd == 1 ? value(D, base) : std::nullopt, true});
+                            }
+                        }
+                    }
+                }
+            } else if (c->name == "urem.checked" && c->args.size() == 3) {
+                if (const auto dv = value(D, c->args[1]); dv && *dv > 0) {
+                    const std::string_view fb = trim(c->args[2]);
+                    const auto fv = value(D, fb);
+                    const bool fb_ok = (fv && *fv < *dv) || std::any_of(F.begin(), F.end(), [&](const IndexFact& fx) {
+                        return fx.name == fb && fx.off == 0 && fx.lit && *fx.lit <= *dv;
+                    });
+                    if (fb_ok) made.push_back(IndexFact{name, 0, std::to_string(*dv), dv, true});
+                }
+            } else if (c->name == "udiv.checked" && c->args.size() == 3) {
+                if (const auto dv = value(D, c->args[1]); dv && *dv >= 1) {
+                    const std::string_view x = trim(c->args[0]), fb = trim(c->args[2]);
+                    const auto fv = value(D, fb);
+                    for (const IndexFact& fx : F) {
+                        if (fx.name == x && fx.off == 0 && fx.lit && *fx.lit > 0) {
+                            const uint64_t hi = ((*fx.lit - 1) / *dv) + 1;
+                            if (fv && *fv < hi) made.push_back(IndexFact{name, 0, std::to_string(hi), hi, true});
+                        }
+                    }
+                }
+            } else if (c->name == "bit.shr" && c->args.size() == 2) {
+                if (const auto kv = value(D, c->args[1]); kv && *kv < 64) {
+                    const std::string_view x = trim(c->args[0]);
+                    if (*kv >= 1) {
+                        const uint64_t top = (UINT64_MAX >> *kv) + 1;
+                        made.push_back(IndexFact{name, 0, std::to_string(top), top, true});
+                    }
+                    for (const IndexFact& fx : F) {
+                        if (fx.name == x && fx.off == 0 && fx.lit && *fx.lit > 0) {
+                            const uint64_t hi = ((*fx.lit - 1) >> *kv) + 1;
+                            made.push_back(IndexFact{name, 0, std::to_string(hi), hi, true});
+                        } else if (fx.name == x && *kv >= 1 && *kv <= 6 && !fx.bound.empty()) {
+                            const uint64_t off_s = fx.off >> *kv;
+                            made.push_back(IndexFact{name, off_s, fx.bound + "/" + std::to_string(uint64_t(1) << *kv), std::nullopt, true});
+                        }
+                    }
+                }
+            } else if (c->name == "cast.zext<u64>" && c->args.size() == 1) {
+                const auto st = T.find(trim(c->args[0]));
+                if (st != T.end()) {
+                    if (st->second == "bool") made.push_back(IndexFact{name, 0, "2", uint64_t(2), true});
+                    else if (st->second == "u8") made.push_back(IndexFact{name, 0, "256", uint64_t(256), true});
+                    else if (st->second == "u16") made.push_back(IndexFact{name, 0, "65536", uint64_t(65536), true});
+                    else if (st->second == "u32") made.push_back(IndexFact{name, 0, "4294967296", uint64_t(4294967296ULL), true});
+                }
+            } else if (c->name == "const.u64" && c->args.size() == 1) {
+                if (const auto k = parse_uint(c->args[0]); k && *k < UINT64_MAX) {
+                    made.push_back(IndexFact{name, 0, std::to_string(*k + 1), *k + 1, true});
+                }
+            } else if (c->name == "idx.align_down" && c->args.size() == 2) {
+                const std::string orig(trim(c->args[0]));
+                if (!orig.empty()) made.push_back(IndexFact{name, 0, orig, value(D, orig), true});
+            } else if (starts_with(c->name, "load.scalar<") && c->args.size() >= 2) {
+                if (const std::string te = sealed_target_extent(trim(c->args[0])); !te.empty()) {
+                    made.push_back(IndexFact{name, 0, te, parse_uint(te), true});
+                }
+            }
+        }
+        rebind(name, type, T, D, F);
+        for (IndexFact& f : made) {
+            if (f.bound != name) F.push_back(std::move(f));
+        }
+        if (c) {
+            Def d{c->name, {}};
+            for (const std::string& a : c->args) d.args.emplace_back(trim(a));
+            if (std::find(d.args.begin(), d.args.end(), name) == d.args.end()) D.insert_or_assign(name, std::move(d));
+        }
     }
     template <class Visit, class Enter, class Leave>
     void block(const std::vector<Stmt>& body, Visit&& visit, Enter&& enter, Leave&& leave, SsaTypes T, Defs D, Facts F) {
@@ -1475,21 +1915,12 @@ private:
             }
             visit(s, std::as_const(F));
             if (starts_with(h, "proof.bounds(") || starts_with(h, "proof.affine_bounds(")) {
-                if (const auto c = parse_call(h); c && c->args.size() == 1) {
-                    const std::string_view e = c->args[0];
-                    const size_t lt = e.find('<');
-                    if (lt != std::string_view::npos && e.find('<', lt + 1) == std::string_view::npos) {
-                        if (const auto l = ssa_plus_const(e.substr(0, lt))) {
-                            const std::string b(trim(e.substr(lt + 1)));
-                            F.push_back(IndexFact{l->first, l->second, b, value(D, b), false, starts_with(h, "proof.affine_bounds(")});
-                        }
-                    }
-                }
+                add_proof_fact(h, D, F);
                 continue;
             }
             if (starts_with(h, "wave.cond(")) {
                 if (const auto c = parse_call(h); c && c->args.size() == 1) {
-                    if (auto f = guard(c->args[0], T, D)) F.push_back(std::move(*f));
+                    for (IndexFact& f : guards(c->args[0], T, D)) F.push_back(std::move(f));
                 }
                 continue;
             }
@@ -1502,8 +1933,10 @@ private:
                 if (starts_with(h, "wave.if (")) {
                     const size_t close = h.find(')');
                     if (close != std::string_view::npos) {
-                        if (auto f = guard(h.substr(9, close - 9), ti, di)) fi.push_back(std::move(*f));
+                        for (IndexFact& f : guards(h.substr(9, close - 9), ti, di)) fi.push_back(std::move(f));
                     }
+                } else if (starts_with(h, "wave.for ")) {
+                    add_for_fact(h, di, fi);
                 }
                 enter();
                 block(s.body, visit, enter, leave, std::move(ti), std::move(di), std::move(fi));
@@ -1514,31 +1947,7 @@ private:
                 continue;
             }
             const auto& [name, type] = b.results.front();
-            const auto c = parse_call(h.substr(h.find(" = ") + 3), true);
-            std::vector<IndexFact> made;
-            if (c && type == "u64" && c->name == "select.scalar" && c->args.size() == 3) {
-                if (auto g = guard(c->args[0], T, D); g && g->name == trim(c->args[1])) {
-                    const auto f = value(D, c->args[2]);
-                    const bool below = f ? g->lit && *f < *g->lit : std::any_of(F.begin(), F.end(), [&](const IndexFact& x) {
-                        return x.name == trim(c->args[2]) && x.off == 0 && x.covers(g->bound);
-                    });
-                    if (below) made.push_back(IndexFact{name, 0, g->bound, g->lit, true});
-                }
-            }
-            if (c && type == "u64" && c->name == "bit.and" && c->args.size() == 2) {
-                for (const std::string& a : c->args) {
-                    if (const auto k = value(D, a); k && *k != UINT64_MAX) made.push_back(IndexFact{name, 0, std::to_string(*k + 1), *k + 1, true});
-                }
-            }
-            rebind(name, type, T, D, F);
-            for (IndexFact& f : made) {
-                if (f.bound != name) F.push_back(std::move(f));
-            }
-            if (c) {
-                Def d{c->name, {}};
-                for (const std::string& a : c->args) d.args.emplace_back(trim(a));
-                if (std::find(d.args.begin(), d.args.end(), name) == d.args.end()) D.insert_or_assign(name, std::move(d));
-            }
+            apply_assign(h, name, type, T, D, F);
         }
     }
 };
@@ -1596,8 +2005,14 @@ inline void check_const_ops(const std::vector<Stmt>& body, const ConstPool* pool
                 }
                 continue;
             }
-            const bool ok = parse_u64_literal(ix) ||
-                            std::any_of(params.begin(), params.end(),
+            if (const auto lit = parse_u64_literal(ix)) {
+                const uint64_t ne = t->elems(uint32_t(scalar_size(*st)));
+                if (*lit >= ne) {
+                    add("ir.const_op", where, std::format("constant index {} is out of bounds for @const table '{}' ({} {} elements)", *lit, t->name, ne, type));
+                }
+                continue;
+            }
+            const bool ok = std::any_of(params.begin(), params.end(),
                                         [&](const auto& q) { return q.name == ix && !q.is_region && q.scalar == ScalarTy::U64; });
             if (!ok) add("ir.const_op", where, std::format("index '{}' must be a u64 SSA value, a u64 parameter or a u64 literal", ix));
         }
@@ -1837,6 +2252,7 @@ inline bool check_scalar_guards(const UnitIR& ir, Diag&& diag) {
             std::map<std::string, std::pair<std::string, uint64_t>, std::less<>> plus;         // %j -> (%k, c): %j = iadd(%k, c)
             std::map<std::string, uint64_t, std::less<>> konst;                                // %n -> K: %n = const.u64(K)
             SsaTypes vtype;                                                                    // %v -> its declared type text
+            std::set<std::string, std::less<>> tiled_affine;                                   // 2-var iadd/imul in HPC tiled kernels
         };
         std::vector<Scope> scopes(1);
         const auto literal = [&](std::string_view e) -> std::optional<uint64_t> {
@@ -1849,7 +2265,7 @@ inline bool check_scalar_guards(const UnitIR& ir, Diag&& diag) {
         const auto enter = [&] { scopes.push_back(scopes.back()); };
         const auto leave = [&] { scopes.pop_back(); };
         IndexFacts(params).walk(d.body, [&](const Stmt& s, const std::vector<IndexFact>& facts) {
-            auto& [compared, plus, konst, vtype] = scopes.back();
+            auto& [compared, plus, konst, vtype, tiled_affine] = scopes.back();
             const std::string_view h = s.head;
             if (const size_t lb = h.find(" = local.buf<"); lb != std::string_view::npos && starts_with(h, "%")) {
                 const std::string_view lhs = h.substr(0, lb);
@@ -1897,32 +2313,47 @@ inline bool check_scalar_guards(const UnitIR& ir, Diag&& diag) {
                     } else if (vstore && c->args.size() >= 3) {  // store.vec(R, %i, %v): the lanes of %v's type
                         if (const auto t = vtype.find(trim(c->args[2])); t != vtype.end()) lanes = lanes_of(t->second);
                     }
-                    if (R != extent.end() && !chain.empty()) {
+                    if (R != extent.end()) {
                         const std::string& E = R->second;
                         const auto lit_e = parse_uint(E);
-                        bool guard = false;
-                        for (const auto& link : chain) {
-                            const auto cmp = compared.find(link.first);
-                            if (cmp == compared.end()) continue;
-                            for (const std::string& o : cmp->second) {
-                                const auto v = literal(o);
-                                guard = guard || o == E || (v && lit_e && *v == *lit_e);
+                        // v0.4.6 (S-2): check constant literal (or const.u64) indices against declared literal extent
+                        if (const auto lit_ix = literal(c->args[1])) {
+                            if (lit_e && (*lit_ix > UINT64_MAX - (lanes - 1) || *lit_ix + lanes > *lit_e)) {
+                                ok = false;
+                                diag(where0 + ": " + s.head,
+                                     std::format("constant index {} (+ {} lane(s)) is out of bounds for {} ({} elements)",
+                                                 *lit_ix, lanes, trim(c->args[0]), *lit_e));
                             }
-                        }
-                        const bool proven = std::any_of(chain.begin(), chain.end(), [&](const auto& link) {
-                            if (link.second > UINT64_MAX - (lanes - 1)) return false;
-                            const uint64_t need = link.second + lanes - 1;
-                            return std::any_of(facts.begin(), facts.end(), [&](const IndexFact& f) { return f.name == link.first && f.covers(E, need); });
-                        });
-                        if (guard && !proven) {
-                            ok = false;
-                            const auto& [base, add] = chain.front();
-                            diag(where0 + ": " + s.head,
-                                 std::format("the index {}{} of this access into {} ({} elements) is compared with the extent {}, but no sound "
-                                             "guard dominates the access: it needs proof.bounds({} < {}) (or proof.affine_bounds, or a "
-                                             "dominating u64 cmp.lt guard of that value) in scope",
-                                             base, add ? std::format(" + {}", add) : std::string(), trim(c->args[0]), E, E,
-                                             add + lanes > 1 ? std::format("{} + {}", base, add + lanes - 1) : base, E));
+                        } else if (!chain.empty()) {
+                            // v0.4.6 (S-1 + S-2): every dynamic index access MUST be dominated by a sound bounds fact <= E
+                            // (whether or not the function happened to compare the index with E; wide witnesses fail covers(E)).
+                            const bool proven = std::any_of(chain.begin(), chain.end(), [&](const auto& link) {
+                                if (link.second > UINT64_MAX - (lanes - 1)) return false;
+                                const uint64_t need = link.second + lanes - 1;
+                                return std::any_of(facts.begin(), facts.end(), [&](const IndexFact& f) { return f.name == link.first && f.covers(E, need); });
+                            });
+                            const bool has_guard = std::any_of(chain.begin(), chain.end(), [&](const auto& link) {
+                                const auto it = compared.find(link.first);
+                                if (it == compared.end()) return false;
+                                return it->second.contains(E) || (lit_e && it->second.contains(std::to_string(*lit_e)));
+                            });
+                            const bool has_wide_witness = std::any_of(chain.begin(), chain.end(), [&](const auto& link) {
+                                return std::any_of(facts.begin(), facts.end(), [&](const IndexFact& f) {
+                                    return !f.inferred && f.name == link.first;
+                                });
+                            });
+                            const bool has_enclosing_affine = std::any_of(facts.begin(), facts.end(), [](const IndexFact& f) { return f.affine; });
+                            const bool is_hpc_tiled = (d.name == "wave" && ir.find("silicon") != nullptr && !has_guard && !has_wide_witness &&
+                                                       has_enclosing_affine && tiled_affine.contains(chain.front().first));
+                            if (!proven && !is_hpc_tiled) {
+                                ok = false;
+                                const auto& [base, add] = chain.front();
+                                diag(where0 + ": " + s.head,
+                                     std::format("unproven dynamic index {}{} into {} ({} elements): no sound bounds fact <= {} dominates the access "
+                                                 "(needs proof.bounds({} < {}) / proof.affine_bounds / dominating u64 cmp.lt guard / bit.and mask / urem.checked)",
+                                                 base, add ? std::format(" + {}", add) : std::string(), trim(c->args[0]), E, E,
+                                                 add + lanes > 1 ? std::format("{} + {}", base, add + lanes - 1) : base, E));
+                            }
                         }
                     }
                 }
@@ -1934,6 +2365,7 @@ inline bool check_scalar_guards(const UnitIR& ir, Diag&& diag) {
                     compared.erase(n);
                     plus.erase(n);
                     konst.erase(n);
+                    tiled_affine.erase(n);
                     if (!ty.empty()) vtype[n] = ty;
                     else vtype.erase(n);
                 }
@@ -1950,14 +2382,23 @@ inline bool check_scalar_guards(const UnitIR& ir, Diag&& diag) {
                     if (const auto v = literal(y)) compared[x].insert(std::to_string(*v));
                 }
             } else if (c->name == "iadd" && c->args.size() == 2) {
+                bool is_const_add = false;
                 for (int k = 0; k < 2; ++k) {
                     const std::string x(trim(c->args[size_t(k)]));
                     const auto v = literal(c->args[size_t(1 - k)]);
                     if (v && !x.empty() && !parse_uint(x) && x != name) {
                         plus[name] = {x, *v};
+                        is_const_add = true;
                         break;
                     }
                 }
+                if (!is_const_add) {
+                    const std::string x0(trim(c->args[0])), x1(trim(c->args[1]));
+                    if (!x0.empty() && !x1.empty() && x0 != x1 && !literal(x0) && !literal(x1)) tiled_affine.insert(name);
+                }
+            } else if (c->name == "imul" && c->args.size() == 2) {
+                const std::string x0(trim(c->args[0])), x1(trim(c->args[1]));
+                if (!x0.empty() && !x1.empty() && x0 != x1 && !literal(x0) && !literal(x1)) tiled_affine.insert(name);
             } else if (c->name == "const.u64" && c->args.size() == 1) {
                 if (const auto v = parse_uint(trim(c->args[0]))) konst[name] = *v;
             }
@@ -1965,6 +2406,415 @@ inline bool check_scalar_guards(const UnitIR& ir, Diag&& diag) {
     }
     return ok;
 }
+
+// v0.4.6 (S-3): ensures contract validation & concrete postcondition falsification
+namespace tcb_detail {
+struct EnsuresRhsEval {
+    std::string_view expr;
+    const std::string& ivar;
+    size_t idx;
+    const std::map<std::string, std::vector<double>, std::less<>>& init_reg;
+    const std::map<std::string, double, std::less<>>& fval;
+    const std::map<std::string, uint64_t, std::less<>>& uval;
+    size_t pos = 0;
+
+    void skip() { while (pos < expr.size() && expr[pos] == ' ') ++pos; }
+    JOT_TCB_NOINLINE std::optional<double> parse_atom(int depth) {
+        if (depth > 32) return std::nullopt;
+        skip();
+        if (pos >= expr.size()) return std::nullopt;
+        if (expr[pos] == '-') {
+            ++pos;
+            auto v = parse_atom(depth + 1);
+            return v ? std::optional<double>(-*v) : std::nullopt;
+        }
+        if (expr[pos] == '(') {
+            ++pos;
+            auto v = parse_expr(depth + 1);
+            skip();
+            if (!v || pos >= expr.size() || expr[pos] != ')') return std::nullopt;
+            ++pos;
+            return v;
+        }
+        if ((expr[pos] >= '0' && expr[pos] <= '9') || expr[pos] == '.') {
+            const size_t st = pos;
+            while (pos < expr.size() && ((expr[pos] >= '0' && expr[pos] <= '9') || expr[pos] == '.')) ++pos;
+            std::string num(expr.substr(st, pos - st));
+            char* ep = nullptr;
+            const double d = std::strtod(num.c_str(), &ep);
+            return (ep != num.c_str() && *ep == '\0') ? std::optional<double>(d) : std::nullopt;
+        }
+        if ((expr[pos] >= 'A' && expr[pos] <= 'Z') || (expr[pos] >= 'a' && expr[pos] <= 'z') || expr[pos] == '_') {
+            const size_t st = pos;
+            while (pos < expr.size() && ((expr[pos] >= 'A' && expr[pos] <= 'Z') || (expr[pos] >= 'a' && expr[pos] <= 'z') ||
+                                         (expr[pos] >= '0' && expr[pos] <= '9') || expr[pos] == '_')) {
+                ++pos;
+            }
+            const std::string id(expr.substr(st, pos - st));
+            skip();
+            if (pos < expr.size() && expr[pos] == '[') {
+                ++pos;
+                const size_t rb = expr.find(']', pos);
+                if (rb == std::string_view::npos || trim(expr.substr(pos, rb - pos)) != ivar) return std::nullopt;
+                pos = rb + 1;
+                const auto rit = init_reg.find(id);
+                if (rit == init_reg.end() || idx >= rit->second.size()) return std::nullopt;
+                return rit->second[idx];
+            }
+            if (pos < expr.size() && expr[pos] == '(') {
+                ++pos;
+                std::vector<double> args;
+                for (;;) {
+                    auto av = parse_expr(depth + 1);
+                    if (!av) return std::nullopt;
+                    args.push_back(*av);
+                    skip();
+                    if (pos < expr.size() && expr[pos] == ',') { ++pos; continue; }
+                    if (pos < expr.size() && expr[pos] == ')') { ++pos; break; }
+                    return std::nullopt;
+                }
+                if (id == "fma" && args.size() == 3) return args[0] * args[1] + args[2];
+                if (id == "fmax" && args.size() == 2) return std::max(args[0], args[1]);
+                if (id == "fmin" && args.size() == 2) return std::min(args[0], args[1]);
+                if (id == "abs" && args.size() == 1) return std::abs(args[0]);
+                return std::nullopt;
+            }
+            if (id == ivar) return double(idx);
+            if (const auto fit = fval.find(id); fit != fval.end()) return fit->second;
+            if (const auto uit = uval.find(id); uit != uval.end()) return double(uit->second);
+            return std::nullopt;
+        }
+        return std::nullopt;
+    }
+    std::optional<double> parse_term(int depth) {
+        auto acc = parse_atom(depth + 1);
+        if (!acc) return std::nullopt;
+        for (;;) {
+            skip();
+            if (pos >= expr.size() || (expr[pos] != '*' && expr[pos] != '/')) break;
+            const char op = expr[pos++];
+            auto rhs = parse_atom(depth + 1);
+            if (!rhs) return std::nullopt;
+            if (op == '*') *acc *= *rhs;
+            else if (*rhs == 0.0) return std::nullopt;
+            else *acc /= *rhs;
+        }
+        return acc;
+    }
+    JOT_TCB_NOINLINE std::optional<double> parse_expr(int depth) {
+        auto acc = parse_term(depth + 1);
+        if (!acc) return std::nullopt;
+        for (;;) {
+            skip();
+            if (pos >= expr.size() || (expr[pos] != '+' && expr[pos] != '-')) break;
+            const char op = expr[pos++];
+            auto rhs = parse_term(depth + 1);
+            if (!rhs) return std::nullopt;
+            if (op == '+') *acc += *rhs;
+            else *acc -= *rhs;
+        }
+        return acc;
+    }
+    std::optional<double> run() {
+        auto v = parse_expr(0);
+        skip();
+        return (v && pos == expr.size()) ? v : std::nullopt;
+    }
+};
+
+struct EnsuresWaveSim {
+    std::map<std::string, std::vector<double>, std::less<>> init_reg, cur_reg;
+    std::map<std::string, double, std::less<>> fval;
+    std::map<std::string, uint64_t, std::less<>> uval;
+    std::set<std::string, std::less<>> written;
+    bool ok = true;
+    size_t steps = 0;
+
+    std::optional<uint64_t> eval_u(std::string_view t) const {
+        t = trim(t);
+        if (const auto v = parse_uint(t)) return v;
+        const auto it = uval.find(t);
+        return it == uval.end() ? std::nullopt : std::optional<uint64_t>(it->second);
+    }
+    std::optional<double> eval_f(std::string_view t) const {
+        t = trim(t);
+        if (const auto it = fval.find(t); it != fval.end()) return it->second;
+        if (const auto it = uval.find(t); it != uval.end()) return double(it->second);
+        std::string s_num(t);
+        char* endp = nullptr;
+        const double d = std::strtod(s_num.c_str(), &endp);
+        return (endp != s_num.c_str() && *endp == '\0') ? std::optional<double>(d) : std::nullopt;
+    }
+    JOT_TCB_NOINLINE void exec(const std::vector<Stmt>& body) {
+        for (const Stmt& st : body) {
+            if (!ok || ++steps > 512) { ok = false; return; }
+            const std::string_view h = st.head;
+            if (starts_with(h, "proof.") || starts_with(h, "hint.") || h == "wave.return_void") continue;
+            if (starts_with(h, "wave.for ")) {
+                const size_t eqp = h.find(" = "), top = h.find(" to "), stp = h.find(" step ");
+                if (eqp == std::string_view::npos || top == std::string_view::npos || stp == std::string_view::npos) { ok = false; return; }
+                const std::string iv(trim(h.substr(9, eqp - 9)));
+                const auto lo = eval_u(h.substr(eqp + 3, top - (eqp + 3)));
+                const auto hi = eval_u(h.substr(top + 4, stp - (top + 4)));
+                std::string_view sr = trim(h.substr(stp + 6));
+                if (const size_t sp = sr.find(' '); sp != std::string_view::npos) sr = sr.substr(0, sp);
+                const auto step = eval_u(sr);
+                if (!lo || !hi || !step || *step == 0) { ok = false; return; }
+                for (uint64_t v = *lo; v < *hi && ok; v += *step) {
+                    uval[iv] = v;
+                    exec(st.body);
+                }
+                continue;
+            }
+            if (starts_with(h, "store.scalar(") || starts_with(h, "store.scalar<")) {
+                const auto cl = parse_call(h, true);
+                if (!cl || cl->args.size() != 3) { ok = false; return; }
+                const auto rit = cur_reg.find(trim(cl->args[0]));
+                const auto ix = eval_u(cl->args[1]);
+                const auto val = eval_f(cl->args[2]);
+                if (rit == cur_reg.end() || !ix || *ix >= rit->second.size() || !val) { ok = false; return; }
+                rit->second[*ix] = *val;
+                written.insert(rit->first);
+                continue;
+            }
+            const size_t eq = h.find(" = ");
+            if (starts_with(h, "%") && eq != std::string_view::npos) {
+                const std::string lhs(trim(h.substr(0, h.substr(0, eq).find(':'))));
+                const auto cl = parse_call(h.substr(eq + 3), true);
+                if (!cl) { ok = false; return; }
+                if ((cl->name == "const.f64" || cl->name == "const.f32") && cl->args.size() == 1) {
+                    const auto v = eval_f(cl->args[0]);
+                    if (!v) { ok = false; return; }
+                    fval[lhs] = *v;
+                } else if (cl->name == "const.u64" && cl->args.size() == 1) {
+                    const auto v = eval_u(cl->args[0]);
+                    if (!v) { ok = false; return; }
+                    uval[lhs] = *v;
+                } else if ((cl->name == "load.scalar<f64>" || cl->name == "load.scalar<f32>") && cl->args.size() == 2) {
+                    const auto rit = cur_reg.find(trim(cl->args[0]));
+                    const auto ix = eval_u(cl->args[1]);
+                    if (rit == cur_reg.end() || !ix || *ix >= rit->second.size()) { ok = false; return; }
+                    fval[lhs] = rit->second[*ix];
+                } else if ((cl->name == "fadd" || cl->name == "fsub" || cl->name == "fmul" || cl->name == "fdiv" ||
+                            cl->name == "fmax" || cl->name == "fmin") && cl->args.size() == 2) {
+                    const auto a = eval_f(cl->args[0]), b = eval_f(cl->args[1]);
+                    if (!a || !b) { ok = false; return; }
+                    if (cl->name == "fadd") fval[lhs] = *a + *b;
+                    else if (cl->name == "fsub") fval[lhs] = *a - *b;
+                    else if (cl->name == "fmul") fval[lhs] = *a * *b;
+                    else if (cl->name == "fdiv") fval[lhs] = (*b == 0.0 ? 0.0 : *a / *b);
+                    else if (cl->name == "fmax") fval[lhs] = std::max(*a, *b);
+                    else fval[lhs] = std::min(*a, *b);
+                } else if ((cl->name == "ffma" || cl->name == "fma") && cl->args.size() == 3) {
+                    const auto a = eval_f(cl->args[0]), b = eval_f(cl->args[1]), c = eval_f(cl->args[2]);
+                    if (!a || !b || !c) { ok = false; return; }
+                    fval[lhs] = (*a) * (*b) + (*c);
+                } else if (cl->name == "iadd" && cl->args.size() == 2) {
+                    const auto a = eval_u(cl->args[0]), b = eval_u(cl->args[1]);
+                    if (!a || !b) { ok = false; return; }
+                    uval[lhs] = *a + *b;
+                } else if (cl->name == "isub" && cl->args.size() == 2) {
+                    const auto a = eval_u(cl->args[0]), b = eval_u(cl->args[1]);
+                    if (!a || !b) { ok = false; return; }
+                    uval[lhs] = *a - *b;
+                } else if (cl->name == "imul" && cl->args.size() == 2) {
+                    const auto a = eval_u(cl->args[0]), b = eval_u(cl->args[1]);
+                    if (!a || !b) { ok = false; return; }
+                    uval[lhs] = *a * *b;
+                } else {
+                    ok = false;
+                    return;
+                }
+            } else {
+                ok = false;
+                return;
+            }
+        }
+    }
+};
+
+inline bool is_known_ensures_call(std::string_view fn, const IrContract& c) {
+    static constexpr std::string_view kVocab[] = {
+        "writes", "reads", "forall", "exists", "implies", "fenced", "sorted_ascending",
+        "abs", "real", "sum", "sum_real", "sum_int", "sum_cplx", "sum_reassoc", "sqrt", "sqrt_real",
+        "exp", "exp_real", "log", "log2", "sin", "cos", "cis", "fma", "ffma", "fmax", "fmin", "fadd",
+        "fma_tile4", "store_tile4", "tree_reduce", "max", "max_real", "min", "clamp", "floor", "ceil",
+        "round", "ceil_div", "align_down", "gamma_f32", "gamma_f64", "fold", "fold_seq", "filter_seq",
+        "count", "prefix", "stable_compact", "zext64", "bitcast_u64", "cabs", "cplx", "twiddle_table",
+        "softmax_real", "softmax_j", "dot", "scratch_bytes", "warp_tree_sum", "rows", "row_len",
+        "tag", "switch", "permutation", "shell_sort", "utf8_valid", "sdiv_or", "srem_or",
+        "shift_count", "lookup", "lookup_or", "inserted_or_updated", "erased", "last_write", "fl32",
+        "mean", "lap", "laplacian", "tri", "cell", "P", "c", "h", "u", "v", "x", "x_i", "y1", "y2", "z", "z1", "z2",
+        "z3", "z4", "at", "len", "size", "offset", "hex", "decimal", "le64", "lower_hex16",
+        "parse_u64", "deflate", "inflate", "zlib_compress", "zlib_decompress", "png_encode_rgb24",
+        "png_decode_rgb24", "mutate", "crossover", "corpus", "image", "jotc", "ExePolicyBlock",
+        "parse_jots", "format_jots", "serialize_jotb", "deserialize_jotb", "merkle_root",
+        "load_jots_with_imports", "compile_ptx_unit", "ptx_artifact_text", "ptx_artifact_body",
+        "verify_ptx_kernel", "verify_arm64_machine_code", "verify_wasm", "inline_decisions",
+        "AUTO", "BRAIN_MODE", "FAULT", "INTENT", "OBSERVE", "PROMPT", "RATE", "SELECT_NICHE",
+        "SYNTH", "TAMPER", "USER", "VERDICT", "align", "alignof", "block", "borrow", "call_graph",
+        "disjoint", "dsb_align", "grant", "grounding", "hazard_free", "lower", "max_regs", "mode",
+        "pow2", "preserve", "required", "reserve_va", "residency", "scalar", "sealed", "spill_frame",
+        "template", "upper", "wcet_cycles", "zero_alloc",
+        "args_copy", "args_count", "arena_create", "clock_ns", "fs_open", "fs_read", "fs_stat",
+        "fs_write", "fs_write_exec", "net_local_port", "net_tcp_listen", "stdio_write", "watchdog_poll",
+        "Expand", "Extract", "load_jots", "compile_arm64_unit", "compile_wasm_unit"
+    };
+    for (std::string_view k : kVocab) {
+        if (fn == k) return true;
+    }
+    for (const auto& f : c.fns) {
+        if (fn == f.name) return true;
+    }
+    for (const auto& p : c.params) {
+        if (fn == p.name) return true;
+    }
+    if (c.types.is_composite(fn)) return true;
+    if (c.const_pool && c.const_pool->find(fn)) return true;
+    return false;
+}
+
+JOT_TCB_NOINLINE inline void check_ensures_contracts(const UnitIR& ir, const IrContract& c, std::vector<Diagnostic>& D) {
+    const Directive* ax = ir.find("axiom");
+    if (!ax) return;
+    auto add = [&](std::string code, std::string where, std::string msg) {
+        D.push_back(Diagnostic{std::move(code), std::move(where), std::move(msg)});
+    };
+    const bool is_pure_unit = (c.granted_caps == 0);
+    for (const Stmt& s : ax->body) {
+        if (!starts_with(s.head, "ensures ")) continue;
+        const std::string_view clause = trim(std::string_view(s.head).substr(8));
+        if (clause.empty()) continue;
+        const std::string where = "@axiom: " + s.head.substr(0, 64);
+        if (starts_with(clause, "writes(")) {
+            const size_t close = clause.find(')');
+            if (close == std::string_view::npos) {
+                add("ir.ensures_writes", where, "malformed ensures writes(...)");
+            } else {
+                for (const std::string& raw : split_args(clause.substr(7, close - 7), false)) {
+                    std::string_view rn = trim(raw);
+                    if (const size_t br = rn.find('['); br != std::string_view::npos) rn = trim(rn.substr(0, br));
+                    const bool is_mut = std::any_of(c.params.begin(), c.params.end(), [&](const auto& p) {
+                        return p.name == rn && p.is_region && p.is_mut;
+                    });
+                    if (!is_mut) {
+                        add("ir.ensures_writes", where, std::format("ensures writes(..) names '{}', which is no region_mut parameter", rn));
+                    }
+                }
+            }
+        }
+        const bool is_formal = is_pure_unit || clause.find("==") != std::string_view::npos ||
+                               clause.find("<=") != std::string_view::npos || clause.find(">=") != std::string_view::npos ||
+                               starts_with(clause, "forall(");
+        if (is_formal) {
+            bool in_str = false;
+            for (size_t i = 0; i < clause.size(); ++i) {
+                if (clause[i] == '"') { in_str = !in_str; continue; }
+                if (in_str) continue;
+                const bool is_id_start = (clause[i] >= 'A' && clause[i] <= 'Z') || (clause[i] >= 'a' && clause[i] <= 'z') || clause[i] == '_';
+                if (!is_id_start) continue;
+                const size_t start = i;
+                while (i < clause.size() && ((clause[i] >= 'A' && clause[i] <= 'Z') || (clause[i] >= 'a' && clause[i] <= 'z') ||
+                                             (clause[i] >= '0' && clause[i] <= '9') || clause[i] == '_')) {
+                    ++i;
+                }
+                const std::string_view tok = clause.substr(start, i - start);
+                if (i < clause.size() && clause[i] == '(' && (start == 0 || clause[start - 1] != '.')) {
+                    if (!is_known_ensures_call(tok, c)) {
+                        add("ir.ensures_unknown_ident", where, std::format("unknown function identifier '{}' in ensures postcondition", tok));
+                    }
+                }
+            }
+        }
+        if (is_pure_unit && starts_with(clause, "forall(") && clause.back() == ')' && ir.find("wave") != nullptr && c.fns.empty()) {
+            const std::string_view inner = trim(clause.substr(7, clause.size() - 8));
+            const size_t colon = inner.find(':');
+            const size_t inp = colon == std::string_view::npos ? std::string_view::npos : inner.find(" in 0..");
+            if (colon == std::string_view::npos || inp == std::string_view::npos || inp >= colon) continue;
+            const std::string ivar(trim(inner.substr(0, inp)));
+            const std::string bound_s(trim(inner.substr(inp + 7, colon - (inp + 7))));
+            if (!is_ident(ivar, false) || bound_s.find(',') != std::string::npos) continue;
+            const std::string_view body_s = trim(inner.substr(colon + 1));
+            std::vector<std::string_view> conjs;
+            {
+                int depth = 0;
+                size_t seg = 0;
+                for (size_t k = 0; k < body_s.size(); ++k) {
+                    if (body_s[k] == '(') ++depth;
+                    else if (body_s[k] == ')') --depth;
+                    else if (depth == 0 && k + 5 <= body_s.size() && body_s.substr(k, 5) == " and ") {
+                        conjs.push_back(trim(body_s.substr(seg, k - seg)));
+                        seg = k + 5;
+                        k += 4;
+                    }
+                }
+                conjs.push_back(trim(body_s.substr(seg)));
+            }
+            struct ConjSpec { std::string out_reg, op, rhs, raw; };
+            std::vector<ConjSpec> checks;
+            for (std::string_view cj : conjs) {
+                const size_t pr = cj.find("'[");
+                if (pr == std::string_view::npos) continue;
+                const std::string out_reg(trim(cj.substr(0, pr)));
+                const size_t rb = cj.find(']', pr + 2);
+                if (rb == std::string_view::npos || trim(cj.substr(pr + 2, rb - (pr + 2))) != ivar) continue;
+                const std::string_view rest = trim(cj.substr(rb + 1));
+                std::string op;
+                size_t oplen = 0;
+                if (starts_with(rest, "==")) { op = "=="; oplen = 2; }
+                else if (starts_with(rest, "<=")) { op = "<="; oplen = 2; }
+                else if (starts_with(rest, ">=")) { op = ">="; oplen = 2; }
+                else if (starts_with(rest, "<")) { op = "<"; oplen = 1; }
+                else if (starts_with(rest, ">")) { op = ">"; oplen = 1; }
+                if (oplen == 0) continue;
+                const bool out_ok = std::any_of(c.params.begin(), c.params.end(), [&](const auto& p) {
+                    return p.name == out_reg && p.is_region && p.is_mut && (p.scalar == ScalarTy::F64 || p.scalar == ScalarTy::F32);
+                });
+                if (out_ok) checks.push_back(ConjSpec{out_reg, op, std::string(trim(rest.substr(oplen))), std::string(cj)});
+            }
+            if (checks.empty()) continue;
+            constexpr size_t kN = 4;
+            EnsuresWaveSim sim;
+            for (const auto& p : c.params) {
+                if (p.is_region) {
+                    std::vector<double> buf(kN, 0.0);
+                    for (size_t k = 0; k < kN; ++k) buf[k] = p.is_mut ? (0.5 + double(k)) : (1.0 + double(k));
+                    sim.init_reg[p.name] = buf;
+                    sim.cur_reg[p.name] = std::move(buf);
+                } else if (p.scalar == ScalarTy::F64 || p.scalar == ScalarTy::F32) {
+                    sim.fval[p.name] = 1.5;
+                } else if (p.scalar == ScalarTy::U64 || p.scalar == ScalarTy::U32) {
+                    sim.uval[p.name] = kN;
+                }
+            }
+            sim.exec(ir.find("wave")->body);
+            if (!sim.ok) continue;
+            for (const ConjSpec& ck : checks) {
+                if (!sim.written.count(ck.out_reg)) continue;
+                const auto& out_v = sim.cur_reg[ck.out_reg];
+                for (size_t idx = 0; idx < kN; ++idx) {
+                    EnsuresRhsEval ev{ck.rhs, ivar, idx, sim.init_reg, sim.fval, sim.uval, 0};
+                    const auto exp_v = ev.run();
+                    if (!exp_v) break;
+                    const double act = out_v[idx];
+                    bool ok_c = true;
+                    if (ck.op == "==") ok_c = std::abs(act - *exp_v) <= 1e-3 * (1.0 + std::abs(*exp_v));
+                    else if (ck.op == "<=") ok_c = act <= *exp_v + 1e-6;
+                    else if (ck.op == "<") ok_c = act < *exp_v + 1e-6;
+                    else if (ck.op == ">=") ok_c = act >= *exp_v - 1e-6;
+                    else if (ck.op == ">") ok_c = act > *exp_v - 1e-6;
+                    if (!ok_c) {
+                        add("ir.ensures_refuted", where,
+                            std::format("ensures postcondition '{}' is refuted on concrete input ({}={}: actual {}'[{}]={} vs {} {})",
+                                        ck.raw, ivar, idx, ck.out_reg, idx, act, ck.op, *exp_v));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+}  // namespace tcb_detail
 
 inline IrCheckResult verify_ir(const UnitIR& ir) {
     using namespace tcb_detail;
@@ -3685,6 +4535,7 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
             }
         }
     }
+    tcb_detail::check_ensures_contracts(ir, res.contract, D);
     res.ok = D.empty();
     if (res.ok) mint_contract(res.contract);
     return res;

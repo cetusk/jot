@@ -347,7 +347,8 @@
     %node:bool = cmp.gt(%root, 15)
     wave.if (%node) {
       %at_1:u64 = isub(%root, 16)
-      %at:u64 = call.direct(bg_node_at, 512, %at_1)
+      %at0:u64 = call.direct(bg_node_at, 512, %at_1)
+      %at:u64 = bit.and(%at0, 32767)
       %w:u64 = load.scalar<u64>(Os, %at)
       %s_1:u64 = bit.shr(%w, 8)
       %s_2:u64 = bit.shl(%s_1, 8)

@@ -6,6 +6,31 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.4.6] - 2026-12-29 — Stage A: P0 Verification Soundness (`S-1`–`S-5`), Strict 0-Deferred Default & Unified Verification Gate
+
+`v0.4.6` closes all five P0 verification soundness gaps (`S-1` through `S-5`) across both Stage 0 (`src/jot_tcb.hpp`) and the pure-`.jots` self-hosted toolchain (`tools/jotverify.jots`, `tools/jothybrid.jots`, `tools/jot.jots`), ensuring that `VERIFIED` (exit `0`) guarantees no unproven dynamic or out-of-bounds constant region access, no unvalidated/refuted `ensures` postconditions, no silent deferred SMT obligations, and no unverified bypass through `jothybrid` or `jot build`.
+
+### Highlights
+
+- **Sound Automatic Region Bounds Verification (`S-1` & `S-2`)**:
+  - **Stage 0 (`src/jot_tcb.hpp`) & Pure-`.jots` (`tools/verify/verify_scalar_bounds.jots`)**: every constant and dynamic `load`/`store` (`load.scalar`, `store.scalar`, `load.vec`, `store.vec`, `store.vec_nt`, `load.masked`, `store.masked`) now automatically generates and checks a sound `0 <= idx + lanes <= region_extent` proof obligation against the region's declared extent.
+  - Constant out-of-bounds indices (e.g. `store.scalar(A, 100, v)` on `region_mut<u64, 8>`) and oversized witnesses (e.g. `proof.bounds(%idx < 200000000)` on an 8-element region) are rejected statically with `ir.elem_bounds`; `proof.bounds` acts strictly as a solver hint rather than a gating requirement for checking.
+  - Added sound upper-bound propagation for `idx.align_down`, `bit.shl`, `bit.shr`, `iadd`, `select.scalar`, `urem.checked`, `udiv.checked`, `cast.zext<u64>`, and `local_mut<T, N>` stack buffers (`tools/verify/sat_smt.jots`), achieving **0 deferred** across the self-hosted compiler, browser OS, and core tools.
+- **`ensures` Postcondition Validation & Concrete Refutation (`S-3`)**:
+  - Unknown function identifiers in `@axiom` `ensures` clauses (e.g. `ensures banana(cheese) == 42`) are rejected with `ir.ensures_unknown_ident`.
+  - False scaling/postcondition claims (e.g. `ensures forall(i in 0..N: Out'[i] == 3.0 * In[i])` on a `2.0 *` kernel) are refuted via concrete `@wave` evaluation (`EnsuresWaveSim` in Stage 0 and `vb_ens_scale` in `verify_scalar_bounds.jots`) with `ir.ensures_refuted`.
+- **Fail-Closed Zero-Deferred Default (`S-4`)**:
+  - `jotverify` now defaults to **rejecting** any unit with `smt_deferred > 0` (`tier2.deferred`, exit `1`). Explicit opt-in `--allow-deferred` is required to accept incomplete SMT obligations.
+  - Synchronized `win`, `mmap`, `gpu`, `io_ring`, and `atomic` capability tokens/operations into pure-`.jots` `tools/verify/verify_ir.jots` / `vlib.jots`.
+- **Unified Gate Across `jothybrid` and `jot build` (`S-5`)**:
+  - Pure-`.jots` `tools/jothybrid.jots` now executes `vb_run_scalar` + `so_run` before Tier 1–3 machine-code checks and rejects IR/SMT-refuted binaries (`tier2 ir.verify_failed`) even when called standalone.
+  - Pure-`.jots` `tools/jot.jots` gates x86-64 `jot build` on `jotverify` by default (bypassable only via explicit `--unsafe-skip-verify`; forwards `--allow-deferred`).
+- **Stage 1 Capacity Upgrade & Adversarial Suite 103 (`kTotalSuites = 103`)**:
+  - Doubled Stage 1 `call.direct` fixup table (`8,192 -> 16,384` slots in `stage1/{codegen_x64,runtime_x64,emit_exe}.jots`) with verified cross-OS 3-stage fixed point (`pe-exe: f0993d0b...`, `elf-exe: b4d20445...`).
+  - Added **Suite 103** (`tests/jot_tests_phase7.cpp`, 27 checks covering all 10 `S-1`–`S-5` probes on both Stage 0 and pure-`.jots` tools). Full Dual-OS verification: **103/103 suites PASS** on Windows MSVC (`/W4 /WX`, 0 warnings) and Linux GCC 14.3 (`-Wall -Wextra -Werror`, 0 warnings), plus 14-suite zero-C++ `bootstrap_pure.{ps1,sh}`.
+
+---
+
 ## [v0.4.5] - 2026-12-29 — Bare-Metal `jot OS v10` (RFC 1035 UDP DNS + Multi-File B-Tree FS + Shell/Editor) & 14-Suite Zero-C++ `tools/jottest.jots`
 
 `v0.4.5` completes the `v0.4.2`–`v0.4.5` vertical milestone series by delivering **bare-metal `jot OS v10`** (`examples/jot_os_kernel_v10.jots`, `81,768 B`, `proof.zero_alloc()`) — adding real RFC 1035 UDP DNS resolution over VirtIO-net DMA (`jot.local -> 10.0.2.100`), a multi-file B-Tree directory catalog (`JOTV10FS`), and a pure-`.jots` shell/editor with wildcard glob matching and 2-sector VirtIO-blk SHA-256 persistence — alongside expanding the zero-C++ self-hosted test runner (`tools/jottest.jots`) from **11 to 14 suites** (`76/76` live checks with QEMU, `74 passed / 2 skipped` without QEMU).

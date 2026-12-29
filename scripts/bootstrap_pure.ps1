@@ -20,8 +20,8 @@ $ErrorActionPreference = 'Stop'
 
 $Root = Split-Path -Parent $PSScriptRoot
 $Tmp  = Join-Path $env:TEMP ('jot_pure_' + [guid]::NewGuid().ToString('N'))
-$FixedPe  = 'a72036de6d0851401ac09dbd7237d41abd1820d2569a8c8a7f4d9e9cb6955838'
-$FixedElf = '20c3272a7c2093e17196f9eaf0d224e8042ea2eea714451425f787aa8565e4ac'
+$FixedPe  = 'f0993d0b98af418861cabd504288c05af5f1783c6666ba94ccb3e29b48eb60b5'
+$FixedElf = 'b4d2044568d9fc571ae7837ccbd7dc88273359c7d83c08b43a2de2b5b9ae02ed'
 if ($OutDir) { $OutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir) }
 
 function Get-Sha([string]$Path) {

@@ -15,6 +15,9 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CXX="${CXX:-g++}"
 FLAGS_OPT=(-std=c++23 -O3 -mavx2 -mfma -pthread -Wall -Wextra -Werror -pipe "-I${ROOT}/src")
 FLAGS_TEST=(-std=c++23 -O2 -mavx2 -mfma -pthread -Wall -Wextra -Werror -pipe "-I${ROOT}/src")
+if "${CXX}" --version 2>/dev/null | grep -qiE 'g\+\+|gcc'; then
+    FLAGS_TEST+=(--param=ggc-min-expand=100 --param=ggc-min-heapsize=524288)
+fi
 
 command -v "${CXX}" >/dev/null 2>&1 || { echo "[build] compiler not found: ${CXX}" >&2; exit 1; }
 echo "[build] $("${CXX}" --version | head -n 1)"

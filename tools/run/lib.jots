@@ -222,7 +222,9 @@
   wave.while iter(%j = %o, %fill = %f0) -> (%jE, %fillE) {
     proof.terminates(max_steps = N)
     %go:bool = cmp.lt(%j, %end)
-    wave.cond(%go)
+    %go_n:bool = cmp.lt(%j, N)
+    %go_all:bool = bit.and(%go, %go_n)
+    wave.cond(%go_all)
     proof.bounds(%j < N)
     %q3:u8 = load.scalar<u8>(Msg, %j)
     %q4:u64 = cast.zext<u64>(%q3)

@@ -6,6 +6,31 @@
 
 ---
 
+## [v0.4.6] - 2026-12-29 — Stage A: P0 検証器健全性確立（`S-1`〜`S-5`）・未証明 0 件既定拒否＆統合検証ゲート
+
+`v0.4.6` ではフィードバック最優先事項（P0 検証器健全性 **`S-1`〜`S-5`**）を Stage 0（`src/jot_tcb.hpp`）および純 `.jots` 自己ホストツール群（`tools/jotverify.jots`, `tools/jothybrid.jots`, `tools/jot.jots`）の双方で完全解消し、「`VERIFIED`（終了コード 0）ならば宣言リージョン範囲外アクセス・未検証/偽 `ensures`・未証明 `deferred`・検証すり抜けビルドのいずれも発生しない」体制を確立しました。
+
+### 主な変更点
+
+- **全メモリアクセスの健全自動境界検査（`S-1`・`S-2`）**:
+  - Stage 0（`src/jot_tcb.hpp`）および純 `.jots`（`tools/verify/verify_scalar_bounds.jots`）で、定数・動的を問わず全 `load` / `store` に対して宣言リージョン長との照合義務を自動生成・検査。
+  - witness なしの動的範囲外アクセス、宣言長を超える過大 witness（例：長さ 8 に `proof.bounds(%idx < 200000000)`）、および定数範囲外添字（例：`store.scalar(A, 100, v)`）を静的に `ir.elem_bounds` で拒否。
+  - `idx.align_down` / `bit.shl` / `bit.shr` / `iadd` / `select.scalar` / `urem.checked` / `udiv.checked` / `cast.zext<u64>` および `local_mut<T, N>` スタックバッファに対する健全な上限伝播を実装し、自己ホストコンパイラ・ブラウザ OS・主要ツール群の `0 deferred` を達成。
+- **`ensures` 事後条件の名前解決と具体実行反証（`S-3`）**:
+  - `@axiom` `ensures` 内の未定義識別子（例：`ensures banana(cheese) == 42`）を `ir.ensures_unknown_ident` で拒否。
+  - 偽の事後条件（例：2 倍カーネルへの `ensures forall(i in 0..N: Out'[i] == 3.0 * In[i])`）を具体 `@wave` シミュレータ（Stage 0 `EnsuresWaveSim`・純 `.jots` `vb_ens_scale`）で反証し `ir.ensures_refuted` を発行。
+- **`deferred > 0` の既定不合格化（`S-4`）**:
+  - `jotverify` は未証明 SMT 義務が 1 件でも残る場合、既定で `REJECTED`（`tier2.deferred`・終了コード 1）を返すフェイルクローズ動作へ変更。緩和は明示的 `--allow-deferred` 指定時のみ許可。
+  - `tools/verify/verify_ir.jots` / `vlib.jots` へ `win` / `mmap` / `gpu` / `io_ring` / `atomic` ケイパビリティ定義を同期。
+- **`jothybrid`・`jot build` の一貫ゲート統合（`S-5`）**:
+  - 純 `.jots` `tools/jothybrid.jots` に `vb_run_scalar` + `so_run` を組み込み、単体実行時でも IR/SMT 拒否対象ユニットを `tier2 ir.verify_failed` で拒否。
+  - 純 `.jots` 統一 CLI `tools/jot.jots` の x86-64 `jot build` に `jotverify` 先行ゲートを統合（スキップは `--unsafe-skip-verify` 明示時のみ）。
+- **Stage 1 容量拡張 ＆ 敵対的 Suite 103（全 103 スイート）**:
+  - `stage1/{codegen_x64,runtime_x64,emit_exe}.jots` の `call.direct` fixup テーブルを 8,192 → 16,384 エントリへ倍増し、クロス OS 3 段不動点（`pe-exe: f0993d0b...`, `elf-exe: b4d20445...`）を維持。
+  - 全 10 種の `S-1`〜`S-5` 再現プローブを Stage 0・純 `.jots` 双方で検証する **Suite 103**（27 項目）を追加。Windows MSVC（`/W4 /WX` 警告 0・全 103/103 スイート PASS）および Linux GCC 14.3（`-Wall -Wextra -Werror` 警告 0・14 スイート `bootstrap_pure.sh` PASS）の両環境で完走確認済み。
+
+---
+
 ## [v0.4.5] - 2026-12-29 — ベアメタル `jot OS v10`（RFC 1035 UDP DNS・マルチファイル B-Tree FS・シェル／エディタ）＆ 14 スイート完全ゼロ C++ `tools/jottest.jots`
 
 `v0.4.5` では `v0.4.2`〜`v0.4.5` 縦断マイルストーンの総仕上げとして、**ベアメタル `jot OS v10`**（`examples/jot_os_kernel_v10.jots`, `81,768 B`, `proof.zero_alloc()`）を実装し、実機 QEMU 10.1.2 上で純 `.jots` RFC 1035 UDP DNS 解決 → 解決済み IP への TLS 1.3 HTTPS 通信 → マルチファイル B-Tree FS（`JOTV10FS`）＆シェル／エディタの 2 セクタ永続化を全段ライブ実証しました。あわせてゼロ C++ 自己ホストテストランナー `tools/jottest.jots` を **11 → 14 スイート（76 項目）** へ拡張し、次世代ツール群と最新スタンドアロン AOT まで完全ゼロ C++ で自己回帰検証する体制を確立しました。
