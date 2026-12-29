@@ -1,0 +1,129 @@
+@const bytes JT_EXT_SUITES = utf8("nextgen|rv64_spirv|standalone_ext2")
+@const bytes TS_NEXTGEN = utf8("* nextgen\n= jot link (.jotg) and jot opt (JOT-SUPEROPT/1)\n$0 jot link examples/app_modular_tick.jotg --json --tools-dir %T\no \"schema\":\"JOT-COMP-CERT/1\"\no \"verdict\":\"VERIFIED\"\n$0 jot opt examples/opt_redundant_dsp.jots --json --tools-dir %T\no \"schema\":\"JOT-SUPEROPT/1\"\no \"verdict\":\"VERIFIED\"\n= jot migrate --scaffold-spec generates a verified unit\nw %t/sp.json\n|{\"unit\":\"jt_gen_aff\",\"wcet\":180000,\"scale\":3,\"bias\":7}\n$0 jot migrate --scaffold-spec %t/sp.json -o %t/jt_gen_aff.jots --json --tools-dir %T\no \"schema\":\"JOT-MIGRATE/1\"\no \"verdict\":\"SCAFFOLD_SPEC\"\nF %t/jt_gen_aff.jots\n$0 jot verify %t/jt_gen_aff.jots --no-cache --tools-dir %T\no VERIFIED jt_gen_aff (\n* rv64_spirv\n= jot build --arch rv64 and verify --arch rv64 (EM_RISCV)\n$0 jot build examples/dot_f64.jots --arch rv64 --format elf-obj -o %t/dot_rv.o --tools-dir %T\nF %t/dot_rv.o\nB 16 0100f300\n$0 jot verify examples/dot_f64.jots --arch rv64 --tools-dir %T\no VERIFIED\n= jot build --arch spirv structured GPU loop and shared memory\n$0 jot build kernels/gpu_custom_loop_shared_f32.jots --arch spirv -o %t/loop.spv --json --tools-dir %T\no \"schema\":\"JOT-SPIRV-CERT/1\"\no \"verdict\":\"VERIFIED\"\nF %t/loop.spv\nB 0 03022307\n* standalone_ext2\n= app_standalone_desktop: built with pure jotbuild and run headless\n$0 jotbuild examples/app_standalone_desktop.jots -o %t/desk%E --format %X --diag\nv JOT_HEADLESS=1\n$0 %t/desk%E\no JOT-STANDALONE-DESKTOP frames=4 audio=256\no PASS\n= cli_async_io_ring_fixed: built with pure jotbuild and run in sandbox\n$0 jotbuild examples/cli_async_io_ring_fixed.jots -o %t/ior%E --format %X --sandbox %t --diag\n$0 %t/ior%E\no JOT-IO-RING-FIXED/1 PASS reg_bufs=4 fixed_ops=4 bytes=512 sha256_match=1\n\0")
+
+@fn ts_nextgen(H:region_mut<u8,1048576>) -> void {
+  proof.stack_bound(192)
+  %nlen:u64 = const.len(TS_NEXTGEN)
+  %z0:u64 = const.u64(0)
+  wave.while iter(%i = %z0) -> (%iE) {
+    proof.terminates(max_steps = 4096)
+    %go:bool = cmp.lt(%i, %nlen)
+    wave.cond(%go)
+    %ok:bool = cmp.lt(%i, %nlen)
+    %si:u64 = select.scalar(%ok, %i, 0)
+    proof.bounds(%si < %nlen)
+    %b:u8 = const.load<u8>(TS_NEXTGEN, %si)
+    %dm:u64 = bit.and(%i, 1048575)
+    store.scalar(H, %dm, %b)
+    %ni:u64 = iadd(%i, 1)
+    wave.yield(%ni)
+  }
+  %zi:u64 = bit.and(%iE, 0)
+  %z_drop:u64 = bit.or(%zi, 0)
+  wave.return_void
+}
+
+@fn jt_ext_heq(H:region_mut<u8,1048576>, off:u64, n:u64, to:u64, tn:u64) -> u64 {
+  proof.stack_bound(256)
+  %slen:u64 = const.len(JT_EXT_SUITES)
+  %eq0:bool = cmp.eq(n, tn)
+  %init:u64 = cast.zext<u64>(%eq0)
+  %z0:u64 = const.u64(0)
+  wave.while iter(%i = %z0, %ok = %init) -> (%iE, %okE) {
+    proof.terminates(max_steps = 64)
+    %c0:bool = cmp.lt(%i, n)
+    %c1:bool = cmp.eq(%ok, 1)
+    %go:bool = bit.and(%c0, %c1)
+    wave.cond(%go)
+    %hp:u64 = iadd(off, %i)
+    %hm:u64 = bit.and(%hp, 1048575)
+    %hb:u8 = load.scalar<u8>(H, %hm)
+    %tp:u64 = iadd(to, %i)
+    %tok:bool = cmp.lt(%tp, %slen)
+    %ts:u64 = select.scalar(%tok, %tp, 0)
+    proof.bounds(%ts < %slen)
+    %tb:u8 = const.load<u8>(JT_EXT_SUITES, %ts)
+    %same:bool = cmp.eq(%hb, %tb)
+    %nok:u64 = cast.zext<u64>(%same)
+    %ni:u64 = iadd(%i, 1)
+    wave.yield(%ni, %nok)
+  }
+  %zi:u64 = bit.and(%iE, 0)
+  %res:u64 = bit.or(%okE, %zi)
+  wave.return(%res)
+}
+
+@fn jt_ext_kw(H:region_mut<u8,1048576>, off:u64, n:u64) -> u64 {
+  proof.stack_bound(384)
+  %m0:u64 = call.direct(jt_ext_heq, H, off, n, 0, 7)
+  %m1:u64 = call.direct(jt_ext_heq, H, off, n, 8, 10)
+  %m2:u64 = call.direct(jt_ext_heq, H, off, n, 19, 15)
+  %b0:bool = cmp.eq(%m0, 1)
+  %b1:bool = cmp.eq(%m1, 1)
+  %b2:bool = cmp.eq(%m2, 1)
+  %none:u64 = const.u64(1073741824)
+  %r2:u64 = select.scalar(%b2, 13, %none)
+  %r1:u64 = select.scalar(%b1, 12, %r2)
+  %r0:u64 = select.scalar(%b0, 11, %r1)
+  wave.return(%r0)
+}
+
+@fn jt_ext_oword(O:region_mut<u8,262144>, W:region_mut<u64,524288>, k:u64) -> void {
+  proof.stack_bound(384)
+  %slen:u64 = const.len(JT_EXT_SUITES)
+  %b0:bool = cmp.eq(k, 0)
+  %b1:bool = cmp.eq(k, 1)
+  %off1:u64 = select.scalar(%b1, 8, 19)
+  %len1:u64 = select.scalar(%b1, 10, 15)
+  %off:u64 = select.scalar(%b0, 0, %off1)
+  %len:u64 = select.scalar(%b0, 7, %len1)
+  %z0:u64 = const.u64(0)
+  wave.while iter(%i = %z0) -> (%iE) {
+    proof.terminates(max_steps = 32)
+    %go:bool = cmp.lt(%i, %len)
+    wave.cond(%go)
+    %tp:u64 = iadd(%off, %i)
+    %tok:bool = cmp.lt(%tp, %slen)
+    %ts:u64 = select.scalar(%tok, %tp, 0)
+    proof.bounds(%ts < %slen)
+    %tb:u8 = const.load<u8>(JT_EXT_SUITES, %ts)
+    %tu:u64 = cast.zext<u64>(%tb)
+    call.direct(ru_obyte, O, W, %tu)
+    %ni:u64 = iadd(%i, 1)
+    wave.yield(%ni)
+  }
+  %zi:u64 = bit.and(%iE, 0)
+  %zd:u64 = bit.or(%zi, 0)
+  wave.return_void
+}
+
+@fn jt_ext_copy_name(H:region_mut<u8,1048576>, W:region_mut<u64,524288>, k:u64) -> void {
+  proof.stack_bound(256)
+  %slen:u64 = const.len(JT_EXT_SUITES)
+  %b0:bool = cmp.eq(k, 0)
+  %b1:bool = cmp.eq(k, 1)
+  %off1:u64 = select.scalar(%b1, 8, 19)
+  %len1:u64 = select.scalar(%b1, 10, 15)
+  %off:u64 = select.scalar(%b0, 0, %off1)
+  %len:u64 = select.scalar(%b0, 7, %len1)
+  %z0:u64 = const.u64(0)
+  wave.while iter(%i = %z0) -> (%iE) {
+    proof.terminates(max_steps = 32)
+    %go:bool = cmp.lt(%i, %len)
+    wave.cond(%go)
+    %tp:u64 = iadd(%off, %i)
+    %tok:bool = cmp.lt(%tp, %slen)
+    %ts:u64 = select.scalar(%tok, %tp, 0)
+    proof.bounds(%ts < %slen)
+    %tb:u8 = const.load<u8>(JT_EXT_SUITES, %ts)
+    %dp:u64 = iadd(432256, %i)
+    %dm:u64 = bit.and(%dp, 1048575)
+    store.scalar(H, %dm, %tb)
+    %ni:u64 = iadd(%i, 1)
+    wave.yield(%ni)
+  }
+  store.scalar(W, 228, %len)
+  %zi:u64 = bit.and(%iE, 0)
+  %zd:u64 = bit.or(%zi, 0)
+  wave.return_void
+}

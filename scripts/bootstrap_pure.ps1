@@ -158,7 +158,7 @@ try {
 
     $verdict = 'suites skipped (-SkipTests)'
     if (-not $SkipTests) {
-        Write-Host '[pure] jot test (eleven suites, no C++ program involved)'
+        Write-Host '[pure] jot test (fourteen suites, no C++ program involved)'
         Push-Location $Root
         try {
             & (Join-Path $Pure 'jot.exe') test --tools-dir $Pure --jotc $Jotc2 | ForEach-Object { Write-Host $_ }
@@ -166,7 +166,7 @@ try {
         } finally {
             Pop-Location
         }
-        $verdict = 'eleven suites passed'
+        $verdict = 'fourteen suites passed'
     }
 
     if ($OutDir) {

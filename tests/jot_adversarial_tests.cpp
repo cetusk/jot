@@ -21810,7 +21810,7 @@ void tools(const Run& q) {
     }
 }
 
-const std::set<std::string> suites{"bootstrap","fmt_view","verify","hybrid","build","arm64","ptx","run","morph","apps","driver"};
+const std::set<std::string> suites{"bootstrap","fmt_view","verify","hybrid","build","arm64","ptx","run","morph","apps","driver","nextgen","rv64_spirv","standalone_ext2"};
 
 void report(const Run& q,const std::string& json,bool full,bool qemu) {
     const std::string label=full ? "full" : "filtered";
@@ -21842,7 +21842,7 @@ void report(const Run& q,const std::string& json,bool full,bool qemu) {
     std::printf("[4.10D] %s jot test: %u passed, %u skipped\n",label.c_str(),passed,skipped);
     q.test(wanted.empty(),label+" exact suite selection");
     q.test(field(json,"passed")==std::to_string(passed) && field(json,"skipped")==std::to_string(skipped) &&
-           (full ? (qemu ? passed==70 && !skipped : passed>=68 && skipped==2) : passed==16 && !skipped),
+           (full ? (qemu ? passed==76 && !skipped : passed>=74 && skipped==2) : passed==16 && !skipped),
            label+" check totals");
 }
 
@@ -21857,7 +21857,7 @@ void runner(const Run& q) {
     auto wanted=suites;
     bool unique=true;
     for (std::string key;list>>key;) unique &= wanted.erase(key)==1;
-    q.test(unique && wanted.empty(),"jot test --list exact eleven keys");
+    q.test(unique && wanted.empty(),"jot test --list exact fourteen keys");
     report(q,q.run(jot,{"test","--suite","fmt_view,verify","--json","--tools-dir",dir}),false,false);
     const auto qemu=phase49b::qemu();
     Args args{"test","--json","--tools-dir",dir,"--jotc",q.tool("jotc2").string()};

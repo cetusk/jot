@@ -4085,6 +4085,259 @@ static void test_phase_7_29_v044() {
                 passed);
 }
 
+// ============================================================================
+// Suite 102 (v0.4.5): Bare-Metal jot OS v10 (RFC 1035 UDP DNS + Multi-File
+// B-Tree FS + Shell/Editor + TLS 1.3 HTTPS + Vector Font) & 14-Suite Zero-C++
+// `tools/jottest.jots`
+// ============================================================================
+static void test_phase_7_30_v045() {
+    using namespace jot;
+    unsigned passed = 0;
+    const fs::path root = repo_root();
+
+    // 1. Full IR + JOT-CERT/6 zero_alloc + freestanding caps verification + ELF64 kernel emit
+    const UnitIR ir = load_with_imports(root / "examples/jot_os_kernel_v10.jots");
+    const auto irv = verify_ir(ir);
+    check(irv.ok && irv.contract.zero_alloc,
+          "v0.4.5 verify_ir(jot_os_kernel_v10): " +
+              (irv.diagnostics.empty() ? std::string{} : irv.diagnostics[0].message));
+    const auto cu = compile_wave_unit(ir);
+    check(cu.has_value(), "v0.4.5 compile_wave_unit(jot_os_kernel_v10): " + (cu ? std::string{} : cu.error()));
+    const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+    check(cert.verified && cert.rt.zero_alloc && cert.granted_caps == kFreestandingCapsMask,
+          "v0.4.5 jot_os_kernel_v10 JOT-CERT/6 zero_alloc + freestanding caps");
+    const auto ei = make_cert_emit(ir, irv.contract, cert, cu->kernel.code);
+    const auto elf = aot::emit_binary(ei, aot::Format::ElfKernel);
+    check(elf.has_value() && elf->bytes.size() > 32768 && elf->bytes[0] == 0x7F && elf->bytes[1] == 'E' &&
+              elf->bytes[2] == 'L' && elf->bytes[3] == 'F',
+          "v0.4.5 emit_binary(ElfKernel, jot_os_kernel_v10): " + (elf ? std::string{} : elf.error()));
+    ++passed;
+
+    // 2. Pure-.jots `jotbuild` preserves jot_os_pure.elf SHA-256 & builds all 14-suite jottest clients
+    auto& pt = PureToolsCache::get();
+    const fs::path& jb = pt.ensure_tool("jotbuild");
+    for (const char* t : {"jotfmt", "jotview", "jotverify", "jothybrid", "jotc_ptx", "jotc_arm64",
+                          "jotlink", "jotopt", "jotc_rv64", "jotc_spirv", "jotmigrate"}) {
+        (void)pt.ensure_tool(t);
+    }
+    const fs::path& jot_bin = pt.ensure_unified_jot();
+    auto ensure_client = [&](const std::string& name, bool unlimited_io) {
+        const fs::path dst = pt.tools_dir / (name + pt.ext);
+        if (fs::exists(dst)) return;
+        std::vector<std::string> a = {
+            (root / ("tools/" + name + ".jots")).string(), "-o", dst.string(), "--format", pt.native_fmt, "--diag"
+        };
+        if (unlimited_io) { a.push_back("--max-io-ops"); a.push_back("0"); a.push_back("--max-io-mb"); a.push_back("0"); }
+        auto [rc, out] = quote_run_cmd(jb.string(), a);
+        check(rc == 0 && out.contains("BUILT "), "v0.4.5 jotbuild -> " + name + " failed: " + out);
+        make_exec_file(dst);
+    };
+    ensure_client("jotrun", false);
+    ensure_client("jotmorph", true);
+    ensure_client("jottest", true);
+    const fs::path work = pt.dir / "v045_work";
+    fs::create_directories(work);
+    {
+        const fs::path os_elf = work / "jot_os_pure.elf";
+        auto [r0, o0] = quote_run_cmd(
+            jb.string(),
+            {(root / "examples/jot_os_kernel.jots").string(), "--format", "elf-kernel", "-o", os_elf.string()});
+        check(r0 == 0 && o0.contains("BUILT "), "v0.4.5 pure jotbuild jot_os_kernel failed: " + o0);
+        std::ifstream f(os_elf, std::ios::binary);
+        std::vector<uint8_t> raw((std::istreambuf_iterator<char>(f)), {});
+        const auto sha = to_hex(sha256(std::span<const uint8_t>(raw.data(), raw.size())));
+        check(sha == "66851ff99d039a0f83382496516afc112d7ceff23def3fb6b975742837b00a7a",
+              "v0.4.5 jot_os_pure.elf SHA-256 drifted: " + sha);
+        ++passed;
+    }
+
+    // 3. 14-suite zero-C++ `jot test`: verify `--list` contains all 14 suites and run the 3 new suites live!
+    {
+        auto [rl, ol] = quote_run_cmd(jot_bin.string(), {"test", "--list", "--tools-dir", pt.tools_dir.string()});
+        check(rl == 0 && ol.contains("bootstrap") && ol.contains("driver") &&
+              ol.contains("nextgen") && ol.contains("rv64_spirv") && ol.contains("standalone_ext2"),
+              "v0.4.5 jot test --list missing new suites: " + ol);
+
+        auto [rt, ot] = quote_run_cmd(
+            jot_bin.string(),
+            {"test", "--suite", "nextgen,rv64_spirv,standalone_ext2", "--json",
+             "--tools-dir", pt.tools_dir.string(), "--jotc", pt.jotc2.string()});
+        check(rt == 0 && ot.contains("\"schema\":\"jot.test/1\"") && ot.contains("\"ok\":true") &&
+              ot.contains("\"result\":\"PASS\"") && ot.contains("\"passed\":6") &&
+              ot.contains("\"failed\":0") && ot.contains("\"skipped\":0") &&
+              ot.contains("\"temp_removed\":true"),
+              "v0.4.5 14-suite jottest new suites failed (rc=" + std::to_string(rt) + "): " + ot);
+        ++passed;
+    }
+
+    // 4. Live QEMU 10.1.2 full-stack boot of jot OS v10:
+    //    Real RFC 1035 UDP DNS (jot.local -> 10.0.2.100) + OpenSSL 3 TLS 1.3 HTTPS + Multi-File B-Tree FS
+    //    + Shell glob (`*.jots`) + Editor persistence (Sectors 1 & 2) + Vector Font -> Bochs VBE VRAM
+    bool qemu_v10_ran = false;
+#ifndef _WIN32
+    std::string qemu_exe = get_env_str("JOT_QEMU");
+    if (qemu_exe.empty()) qemu_exe = find_on_path("qemu-system-x86_64");
+    std::string node_exe = find_on_path("node");
+    if (!qemu_exe.empty() && !node_exe.empty()) {
+        const fs::path tmp_elf = fs::temp_directory_path() / "jot_os_kernel_v10_test.elf";
+        const fs::path tmp_disk = fs::temp_directory_path() / "jot_os_v10_disk.img";
+        const fs::path js_path = fs::temp_directory_path() / "jot_v045_dns_https_srv.js";
+        {
+            std::ofstream out(tmp_elf, std::ios::binary);
+            check(out.is_open(), "cannot write temp jot_os_kernel_v10.elf");
+            out.write(reinterpret_cast<const char*>(elf->bytes.data()), std::streamsize(elf->bytes.size()));
+        }
+        // Seed disk sector 0 with shell editor command: magic "JSH1" + len 17 + "EDIT note V10 日!" (valid UTF-8)
+        std::vector<uint8_t> disk(65536, 0);
+        static constexpr uint8_t kEdBody[] = {
+            'E', 'D', 'I', 'T', ' ', 'n', 'o', 't', 'e', ' ', 'V', '1', '0', ' ', 0xE6, 0x97, 0xA5
+        };
+        disk[0] = 'J'; disk[1] = 'S'; disk[2] = 'H'; disk[3] = '1'; disk[4] = uint8_t(sizeof(kEdBody));
+        std::memcpy(disk.data() + 5, kEdBody, sizeof(kEdBody));
+        for (size_t i = 5 + sizeof(kEdBody); i < 512; ++i) disk[i] = uint8_t((i * 53u + 19u) & 0xFFu);
+        Sha256 sec0_sha;
+        sec0_sha.update(std::span<const uint8_t>(disk.data(), 512));
+        const Digest sec0_dig = sec0_sha.finish();
+        Sha256 ed_sha;
+        ed_sha.update(std::span<const uint8_t>(kEdBody, sizeof(kEdBody)));
+        const Digest ed_dig = ed_sha.finish();
+        {
+            std::ofstream dout(tmp_disk, std::ios::binary);
+            check(dout.is_open(), "cannot write temp jot_os_v10_disk.img");
+            dout.write(reinterpret_cast<const char*>(disk.data()), std::streamsize(disk.size()));
+        }
+        {
+            std::ofstream jf(js_path, std::ios::binary);
+            jf << R"js(
+const crypto = require('crypto'), https = require('https'), dgram = require('dgram');
+const dl = n => n < 128 ? Buffer.from([n]) : (n < 256 ? Buffer.from([0x81, n]) : Buffer.from([0x82, n >> 8, n & 0xff]));
+const dt = (t, b) => Buffer.concat([Buffer.from([t]), dl(b.length), b]);
+const dsq = (...a) => dt(0x30, Buffer.concat(a));
+const dst = (...a) => dt(0x31, Buffer.concat(a));
+const din = b => dt(0x02, b[0] & 0x80 ? Buffer.concat([Buffer.from([0]), b]) : b);
+const dbi = b => dt(0x03, Buffer.concat([Buffer.from([0]), b]));
+const doi = ns => { const o = [ns[0]*40+ns[1]]; for (let i=2;i<ns.length;i++){ let v=ns[i], p=[v&0x7f]; while((v>>=7)>0) p.unshift((v&0x7f)|0x80); o.push(...p);} return dt(0x06, Buffer.from(o)); };
+const { publicKey, privateKey } = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' });
+const alg = dsq(doi([1,2,840,10045,4,3,2]));
+const cn = dsq(dst(dsq(doi([2,5,4,3]), dt(0x13, Buffer.from('10.0.2.100')))));
+const val = dsq(dt(0x17, Buffer.from('240101000000Z')), dt(0x17, Buffer.from('351231235959Z')));
+const tbs = dsq(dt(0xa0, din(Buffer.from([2]))), din(Buffer.from([1])), alg, cn, val, cn, publicKey.export({type:'spki',format:'der'}));
+const certDer = dsq(tbs, alg, dbi(crypto.sign('sha256', tbs, privateKey)));
+const cert = '-----BEGIN CERTIFICATE-----\n' + certDer.toString('base64').match(/.{1,64}/g).join('\n') + '\n-----END CERTIFICATE-----\n';
+const key = privateKey.export({ type: 'pkcs8', format: 'pem' });
+
+const dns = dgram.createSocket('udp4');
+dns.on('message', (msg, rinfo) => {
+  if (msg.length < 17) return;
+  const txid = msg.subarray(0, 2);
+  let pos = 12, labels = [];
+  while (pos < msg.length && msg[pos] !== 0) {
+    const ln = msg[pos++];
+    labels.push(msg.subarray(pos, pos + ln).toString('ascii'));
+    pos += ln;
+  }
+  const qname = labels.join('.');
+  const qend = pos + 5;
+  const question = msg.subarray(12, Math.min(qend, msg.length));
+  const hdr = Buffer.from([txid[0], txid[1], 0x81, 0x80, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00]);
+  const ans = Buffer.from([0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 10, 0, 2, 100]);
+  const resp = Buffer.concat([hdr, question, ans]);
+  process.stdout.write('DNS_SERVED qname=' + qname + ' -> 10.0.2.100\n');
+  dns.send(resp, rinfo.port, rinfo.address);
+});
+
+const srv = https.createServer({ key, cert, minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3', ciphers: 'TLS_CHACHA20_POLY1305_SHA256' }, (req, res) => {
+  const c = req.socket.getCipher();
+  const body = 'JOT-OS-V10-BAREMETAL-HTTPS-OK\n';
+  process.stdout.write('SERVED proto=' + req.socket.getProtocol() + ' cipher=' + (c ? c.name : '?') + '\n');
+  res.writeHead(200, { 'Content-Type': 'text/plain', 'Content-Length': Buffer.byteLength(body), 'Connection': 'close' });
+  res.end(body, () => setTimeout(() => { dns.close(); srv.close(); process.exit(0); }, 250));
+});
+setTimeout(() => { dns.close(); srv.close(); process.exit(2); }, 20000).unref();
+dns.bind(15353, '127.0.0.1', () => {
+  srv.listen(0, '127.0.0.1', () => process.stdout.write('PORT=' + srv.address().port + '\n'));
+});
+)js";
+        }
+        const std::string srv_cmd = std::format("\"{}\" \"{}\"", node_exe, js_path.string());
+        FILE* srv_fp = popen(srv_cmd.c_str(), "r");
+        check(srv_fp != nullptr, "failed to start v0.4.5 DNS + TLS 1.3 HTTPS server");
+        char line_buf[256]{};
+        const bool got_port = std::fgets(line_buf, sizeof(line_buf), srv_fp) != nullptr;
+        std::string port_line = got_port ? std::string(line_buf) : std::string{};
+        while (!port_line.empty() && (port_line.back() == '\n' || port_line.back() == '\r')) port_line.pop_back();
+        check(port_line.starts_with("PORT="), "v0.4.5 DNS+TLS server did not emit PORT=: " + port_line);
+        const std::string port_str = port_line.substr(5);
+
+        const std::string qemu_cmd = std::format(
+            "timeout 25 \"{}\" -kernel \"{}\" -cpu max -m 128M -display none -vga std -monitor none -serial stdio -no-reboot "
+            "-device isa-debug-exit,iobase=0xf4,iosize=0x04 "
+            "-drive file=\"{}\",if=none,format=raw,id=hd0 -device virtio-blk-pci,drive=hd0,disable-modern=on "
+            "-netdev user,id=n0,guestfwd=tcp:10.0.2.100:443-tcp:127.0.0.1:{} "
+            "-device virtio-net-pci,netdev=n0,disable-modern=on,mac=52:54:00:12:34:56 2>&1",
+            qemu_exe, tmp_elf.string(), tmp_disk.string(), port_str);
+        const auto [q_rc, q_log] = run_cmd_capture(qemu_cmd);
+
+        std::string srv_log;
+        while (std::fgets(line_buf, sizeof(line_buf), srv_fp) != nullptr) srv_log += line_buf;
+        const int srv_raw = pclose(srv_fp);
+        const int srv_rc = WIFEXITED(srv_raw) ? WEXITSTATUS(srv_raw) : -1;
+
+        std::vector<uint8_t> after_disk(1536, 0);
+        {
+            std::ifstream din(tmp_disk, std::ios::binary);
+            check(din.is_open(), "cannot reopen jot_os_v10_disk.img");
+            din.read(reinterpret_cast<char*>(after_disk.data()), std::streamsize(after_disk.size()));
+            check(din.gcount() == 1536, "short read on post-QEMU jot_os_v10_disk.img");
+        }
+        std::error_code ec;
+        fs::remove(tmp_elf, ec);
+        fs::remove(tmp_disk, ec);
+        fs::remove(js_path, ec);
+
+        check(q_rc == 1, std::format("QEMU jot_os_kernel_v10 expected isa-debug-exit rc=1, got {} (srv_rc={}, srv_log={}): {}",
+                                     q_rc, srv_rc, srv_log, q_log));
+        check(q_log.find("[P1][P2]") != std::string::npos, "jot_os_kernel_v10 missing [P1][P2]: " + q_log);
+        check(q_log.find("[JOT-OS-V10] BOOT cr3=0x") != std::string::npos &&
+                  q_log.find("wx=1") != std::string::npos &&
+                  q_log.find("dns_ok=1") != std::string::npos &&
+                  q_log.find("fs_files=3") != std::string::npos &&
+                  q_log.find("shell_ok=1") != std::string::npos &&
+                  q_log.find("btree_ok=1") != std::string::npos &&
+                  q_log.find("blk_rt=1") != std::string::npos &&
+                  q_log.find("arp_ok=1") != std::string::npos &&
+                  q_log.find("tcp_ok=1") != std::string::npos &&
+                  q_log.find("tls13_ok=1") != std::string::npos &&
+                  q_log.find("https_ok=1") != std::string::npos &&
+                  q_log.find("vfont_ok=1") != std::string::npos &&
+                  q_log.find("fb_ok=1") != std::string::npos &&
+                  q_log.find("p1_exit=1042") != std::string::npos &&
+                  q_log.find("p2_ipc=966 PASS") != std::string::npos,
+              "QEMU jot_os_kernel_v10 serial output mismatch: " + q_log);
+        check(srv_rc == 0 &&
+                  srv_log.find("DNS_SERVED qname=jot.local -> 10.0.2.100") != std::string::npos &&
+                  srv_log.find("SERVED proto=TLSv1.3 cipher=TLS_CHACHA20_POLY1305_SHA256") != std::string::npos,
+              std::format("Host DNS+TLS1.3 server mismatch (rc={}): {}", srv_rc, srv_log));
+        const uint8_t* sec1 = after_disk.data() + 512;
+        check(std::memcmp(sec1, "JOTV10FS", 8) == 0, "jot_os_kernel_v10 disk sector 1 missing JOTV10FS magic");
+        check(std::memcmp(sec1 + 8, sec0_dig.data(), 32) == 0, "jot_os_kernel_v10 disk sector 1 SHA-256 mismatch");
+        check(sec1[48] == 3 && sec1[49] == 2 && sec1[50] == 12 && sec1[51] >= 2,
+              std::format("jot_os_kernel_v10 FS/B-Tree stats mismatch: files={} ls={} keys={} splits={}",
+                          sec1[48], sec1[49], sec1[50], sec1[51]));
+        const uint8_t* sec2 = after_disk.data() + 1024;
+        check(std::memcmp(sec2, "JOTEDIT!", 8) == 0, "jot_os_kernel_v10 disk sector 2 missing JOTEDIT! magic");
+        check(sec2[8] == sizeof(kEdBody) && std::memcmp(sec2 + 16, kEdBody, sizeof(kEdBody)) == 0,
+              "jot_os_kernel_v10 disk sector 2 editor body mismatch");
+        check(std::memcmp(sec2 + 80, ed_dig.data(), 32) == 0, "jot_os_kernel_v10 disk sector 2 editor SHA-256 mismatch");
+        qemu_v10_ran = true;
+        ++passed;
+    }
+#endif
+
+    std::printf("    [v0.4.5] Bare-Metal jot OS v10 (DNS+FS+Shell+TLS1.3 Elf=%zu B) & 14-Suite Zero-C++ jottest (%u passed, QEMU=%s)\n",
+                size_t(elf->bytes.size()), passed, qemu_v10_ran ? "LIVE FULL-STACK PASS" : "build-only");
+}
+
 }  // namespace
 
 void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -4153,6 +4406,9 @@ void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(101, "v0.4.4 Generic Pure-.jots GPU Control Flow, Shared Memory & Loops (jotc_spirv + jotc_ptx, 3-Way 0-ULP Parity)", [] {
         test_phase_7_29_v044();
+    });
+    suite(102, "v0.4.5 Bare-Metal jot OS v10 (RFC 1035 DNS + Multi-File B-Tree FS + Shell/Editor) & 14-Suite Zero-C++ jottest", [] {
+        test_phase_7_30_v045();
     });
 }
 

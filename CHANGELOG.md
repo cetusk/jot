@@ -6,6 +6,24 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.4.5] - 2026-12-29 — Bare-Metal `jot OS v10` (RFC 1035 UDP DNS + Multi-File B-Tree FS + Shell/Editor) & 14-Suite Zero-C++ `tools/jottest.jots`
+
+`v0.4.5` completes the `v0.4.2`–`v0.4.5` vertical milestone series by delivering **bare-metal `jot OS v10`** (`examples/jot_os_kernel_v10.jots`, `81,768 B`, `proof.zero_alloc()`) — adding real RFC 1035 UDP DNS resolution over VirtIO-net DMA (`jot.local -> 10.0.2.100`), a multi-file B-Tree directory catalog (`JOTV10FS`), and a pure-`.jots` shell/editor with wildcard glob matching and 2-sector VirtIO-blk SHA-256 persistence — alongside expanding the zero-C++ self-hosted test runner (`tools/jottest.jots`) from **11 to 14 suites** (`76/76` live checks with QEMU, `74 passed / 2 skipped` without QEMU).
+
+### Highlights
+
+- **Bare-Metal `jot OS v10` (`examples/jot_os_kernel_v10.jots`, `81,768 B` ELF64, `proof.zero_alloc()`)**:
+  - **Pure-`.jots` RFC 1035 UDP DNS Resolver** (`v10_dns_build_query`, `v10_dns_parse_reply`, `v10_dns_resolve`): constructs full Ethernet + IPv4 + UDP (with pseudo-header checksum) + RFC 1035 DNS A-record query packets over VirtIO-net DMA, parses compressed RFC 1035 DNS replies, resolves `jot.local -> 10.0.2.100`, and gates live TCP + RFC 8446 TLS 1.3 HTTPS (`TLS_CHACHA20_POLY1305_SHA256`) on DNS resolution.
+  - **Multi-File B-Tree Directory Catalog (`JOTV10FS`) & Pure-`.jots` Shell/Editor** (`v10_run_fs_shell`, `v10_glob_match`, `v10_decode_cmd`): validates UTF-8 shell/editor commands from Sector 0, runs `ls *.jots` wildcard glob matching (`boot.jots`, `note.jots`, `net.cfg` → `2` matches), indexes 12 directory/inode keys across multi-level B-Tree splits, persists both the `JOTV10FS` directory catalog + SHA-256 digest (Sector 1) and the `JOTEDIT!` editor body + SHA-256 digest (Sector 2) via VirtIO-blk DMA with byte-for-byte readback, and renders the vector-font shell window to Bochs VBE VRAM.
+- **14-Suite Zero-C++ Self-Hosted Test Runner (`tools/jottest.jots`, `tools/test/s_nextgen.jots`, `tools/test/harness.jots`)**:
+  - Added 3 new pure-`.jots` suites (`nextgen`, `rv64_spirv`, `standalone_ext2`; +6 checks → **76 checks total** with QEMU, **74 passed / 2 skipped** without QEMU) covering `jot link` (`JOT-COMP-CERT/1`), `jot opt` (`JOT-SUPEROPT/1`), `jot migrate --scaffold-spec` (`JOT-MIGRATE/1`), `jot build/verify --arch rv64` (`EM_RISCV`), `jot build --arch spirv` (structured GPU loop + shared memory `JOT-SPIRV-CERT/1`), and pure-`jotbuild` standalone AOT + live execution of `app_standalone_desktop.jots` (`JOT_HEADLESS=1`) and `cli_async_io_ring_fixed.jots` (`--sandbox`).
+  - Cross-OS bit-identical `jottest` binaries (`pe-exe: 1423a4bf...`, `elf-exe: 2d621fba...`) verified by pure-`.jots` `jothybrid` (`tier1 11,126 / tier2 1,741 / tier3 1,891 obligations`), with Stage 1 fixed points (`pe-exe: a72036de...`, `elf-exe: 20c3272a...`) and `jot_os_pure.elf` (`66851ff99d...`) preserved byte-for-byte.
+- **Adversarial Suite 102 (`kTotalSuites = 102`) & Dual-OS Verification**:
+  - Added **Suite 102** (`tests/jot_tests_phase7.cpp`) verifying `jot_os_kernel_v10.jots` (`verify_ir` `zero_alloc` + `JOT-CERT/6` + `ElfKernel`), live QEMU 10.1.2 full-stack boot against a dual UDP DNS + OpenSSL 3 TLS 1.3 HTTPS peer with host `disk.img` Sectors 1 & 2 cryptographic audit, and 14-suite zero-C++ `jot test` (`nextgen,rv64_spirv,standalone_ext2` `6/6 PASS`).
+  - Updated Suite 58 (`157/157` Win, `158/158` Linux) and `scripts/bootstrap_pure.{ps1,sh}` for the 14-suite runner; Dual-OS verified with 0 warnings on MSVC `/W4 /WX` and GCC 14.3 `-Wall -Wextra -Werror`.
+
+---
+
 ## [v0.4.4] - 2026-12-29 — Generic Pure-`.jots` GPU Structured Control Flow, Shared Memory & Loops (`jotc_spirv` + `jotc_ptx`)
 
 `v0.4.4` elevates the pure-`.jots` Vulkan SPIR-V 1.3 compiler (`tools/jotc_spirv.jots`) to full parity with pure-`.jots` `jotc_ptx` on structured GPU kernels: arbitrary unseen `@wave` kernels combining `gpu.block(BX, 1, 1)`, workgroup shared memory (`gpu.shared` + `shared.load/store`), uniform `gpu.barrier()`, nested value-yielding `wave.if`/`wave.else`, and bounded `wave.for ... iter(...)` loops now lower generically to `JOT-SPIRV-CERT/1`-verified SPIR-V 1.3 and `JOT-PTX-CERT/1`-verified PTX with bit-exact 3-way 0-ULP parity (CPU == SPIR-V 1.3 == PTX, zero GPU execution).

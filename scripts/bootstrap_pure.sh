@@ -112,9 +112,9 @@ fi
 
 verdict="suites skipped (--skip-tests)"
 if ((TESTS)); then
-    echo "[pure] jot test (eleven suites, no C++ program involved)"
+    echo "[pure] jot test (fourteen suites, no C++ program involved)"
     "${PURE}/jot" test --tools-dir "${PURE}" --jotc "${PURE}/jotc2" </dev/null || fail "jot test (exit $?)"
-    verdict="eleven suites passed"
+    verdict="fourteen suites passed"
 fi
 
 if [[ -n "${OUT}" ]]; then

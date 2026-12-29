@@ -5,6 +5,7 @@
 @import "test/s_core.jots"
 @import "test/s_backends.jots"
 @import "test/s_runtime.jots"
+@import "test/s_nextgen.jots"
 @module jottest_mod
 @unit jottest
 @cap.grant(stdio, fs_read, fs_write, env, clock, args, random, proc, net)
@@ -53,7 +54,16 @@
     %t23:u64 = load.scalar<u64>(W, 281)
     %t24:u64 = isub(%t23, %t5)
     %t25:u64 = call.direct(jt_kw, H, W, %t22, %t24, 1093, 74)
-    %t26:bool = cmp.eq(%t25, 1073741824)
+    %is_all:bool = cmp.eq(%t25, 11)
+    %miss0:bool = cmp.eq(%t25, 1073741824)
+    wave.if (%miss0) -> (%t25f:u64) {
+      %ext_k:u64 = call.direct(jt_ext_kw, H, %t22, %t24)
+      wave.yield(%ext_k)
+    }
+    wave.else {
+      wave.yield(%t25)
+    }
+    %t26:bool = cmp.eq(%t25f, 1073741824)
     wave.if (%t26) {
       %t27:u64 = load.scalar<u64>(W, 280)
       %t28:u64 = iadd(o, %t27)
@@ -64,10 +74,9 @@
     }
     wave.else {
       %t31:u64 = load.scalar<u64>(W, 279)
-      %t32:bool = cmp.eq(%t25, 11)
-      %t33:u64 = bit.and(%t25, 63)
+      %t33:u64 = bit.and(%t25f, 63)
       %t34:u64 = bit.shl(1, %t33)
-      %t35:u64 = select.scalar(%t32, 2047, %t34)
+      %t35:u64 = select.scalar(%is_all, 16383, %t34)
       %t36:u64 = bit.or(%t31, %t35)
       store.scalar(W, 279, %t36)
     }
@@ -385,7 +394,7 @@
   %t3:u64 = const.u64(0)
   wave.while iter(%t4 = %t3) -> (%t5) {
     proof.terminates(max_steps = 1099511627776)
-    %t6:bool = cmp.lt(%t4, 11)
+    %t6:bool = cmp.lt(%t4, 14)
     wave.cond(%t6)
     wave.if (%t2) {
       %t7:bool = cmp.gt(%t4, 0)
@@ -394,7 +403,14 @@
       }
       call.direct(ru_obyte, O, W, 34)
     }
-    call.direct(jt_oword, O, W, 998, 70, %t4)
+    %is_b11:bool = cmp.lt(%t4, 11)
+    wave.if (%is_b11) {
+      call.direct(jt_oword, O, W, 998, 70, %t4)
+    }
+    wave.else {
+      %ekn:u64 = isub(%t4, 11)
+      call.direct(jt_ext_oword, O, W, %ekn)
+    }
     %t8:u64 = select.scalar(%t2, 34, 10)
     call.direct(ru_obyte, O, W, %t8)
     %t9:u64 = iadd(%t4, 1)
@@ -477,7 +493,7 @@
     %t10:u64 = const.u64(0)
     wave.while iter(%t11 = %t10) -> (%t12) {
       proof.terminates(max_steps = 1099511627776)
-      %t13:bool = cmp.lt(%t11, 11)
+      %t13:bool = cmp.lt(%t11, 14)
       wave.cond(%t13)
       %t14:u64 = load.scalar<u64>(W, 225)
       %t15:u64 = bit.shr(%t14, %t11)
@@ -543,7 +559,7 @@
   store.scalar(W, 289, 0)
   store.scalar(W, 223, 0)
   store.scalar(W, 224, 0)
-  store.scalar(W, 225, 2047)
+  store.scalar(W, 225, 16383)
   store.scalar(W, 226, 0)
   store.scalar(W, 227, 0)
   store.scalar(W, 229, 0)

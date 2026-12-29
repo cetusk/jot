@@ -6,6 +6,23 @@
 
 ---
 
+## [v0.4.5] - 2026-12-29 — ベアメタル `jot OS v10`（RFC 1035 UDP DNS・マルチファイル B-Tree FS・シェル／エディタ）＆ 14 スイート完全ゼロ C++ `tools/jottest.jots`
+
+`v0.4.5` では `v0.4.2`〜`v0.4.5` 縦断マイルストーンの総仕上げとして、**ベアメタル `jot OS v10`**（`examples/jot_os_kernel_v10.jots`, `81,768 B`, `proof.zero_alloc()`）を実装し、実機 QEMU 10.1.2 上で純 `.jots` RFC 1035 UDP DNS 解決 → 解決済み IP への TLS 1.3 HTTPS 通信 → マルチファイル B-Tree FS（`JOTV10FS`）＆シェル／エディタの 2 セクタ永続化を全段ライブ実証しました。あわせてゼロ C++ 自己ホストテストランナー `tools/jottest.jots` を **11 → 14 スイート（76 項目）** へ拡張し、次世代ツール群と最新スタンドアロン AOT まで完全ゼロ C++ で自己回帰検証する体制を確立しました。
+
+### 主な変更点
+
+- **ベアメタル `jot OS v10`（`examples/jot_os_kernel_v10.jots`, `81,768 B` ELF64, `proof.zero_alloc()`）**:
+  - **純 `.jots` RFC 1035 UDP DNS リゾルバ**（`v10_dns_build_query`, `v10_dns_parse_reply`, `v10_dns_resolve`）：VirtIO-net DMA 上で Ethernet＋IPv4＋UDP（疑似ヘッダチェックサム込み）＋RFC 1035 DNS A レコード問い合わせ（`jot.local`）を送出し、圧縮ポインタ付き DNS 応答を解析して `10.0.2.100` を動的解決した上で、ライブ TCP＋RFC 8446 TLS 1.3 HTTPS（`TLS_CHACHA20_POLY1305_SHA256`）へ接続。
+  - **マルチファイル B-Tree ディレクトリ（`JOTV10FS`）＆ 純 `.jots` シェル／エディタ**（`v10_run_fs_shell`, `v10_glob_match`, `v10_decode_cmd`）：セクタ 0 の UTF-8 シェル編集コマンド（多バイト日本語含む）を厳格検証し、`ls *.jots` ワイルドカード glob（`boot.jots`/`note.jots`/`net.cfg` → 2 件一致）と 12 キー多段分割 B-Tree ディレクトリを構築。セクタ 1（`JOTV10FS`＋SHA-256）とセクタ 2（`JOTEDIT!`＋編集本文＋SHA-256）を VirtIO-blk DMA で永続化・完全リードバック検証し、ベクタフォント付きシェル画面を Bochs VBE VRAM へ描画。
+- **14 スイート完全ゼロ C++ 自己テストランナー（`tools/jottest.jots`, `tools/test/s_nextgen.jots`, `tools/test/harness.jots`）**:
+  - 新規 3 スイート（`nextgen`, `rv64_spirv`, `standalone_ext2`、計 +6 項目 → QEMU あり **76 項目**／なし **74 PASS + 2 SKIP**）を追加し、`jot link`・`jot opt`・`jot migrate --scaffold-spec`・`jot build/verify --arch rv64`・`jot build --arch spirv`（構造化 GPU ループ＋共有メモリ）・純 `jotbuild` による `app_standalone_desktop.jots`（`JOT_HEADLESS=1`）＆ `cli_async_io_ring_fixed.jots`（`--sandbox`）実機実行をすべてゼロ C++ で回帰検証。
+  - クロス OS ビット一致 `jottest`（`pe-exe: 1423a4bf...`, `elf-exe: 2d621fba...`）は純 `.jots` `jothybrid` 全 3 層通過、Stage 1 不動点（`pe-exe: a72036de...`, `elf-exe: 20c3272a...`）および `jot_os_pure.elf`（`66851ff99d...`）も 1 バイトも変わらず完全維持。
+- **敵対的 Suite 102（全 102 スイート）＆ Dual-OS 検証**:
+  - **Suite 102**（`tests/jot_tests_phase7.cpp`）を追加し、`jot_os_kernel_v10.jots` の `zero_alloc` + `JOT-CERT/6` 検証、実機 QEMU 10.1.2 での UDP DNS＋OpenSSL 3 TLS 1.3 HTTPS＋`disk.img` セクタ 1/2 暗号照合ライブ実証、および 14 スイート `jot test` を確認。Suite 58（Win 157/157・Linux 158/158）および `scripts/bootstrap_pure.{ps1,sh}` も 14 スイート体制へ完全同期（両 OS 警告 0）。
+
+---
+
 ## [v0.4.4] - 2026-12-29 — 純 `.jots` GPU コンパイラの汎用制御フロー・共有メモリ・ループ降下（`jotc_spirv` + `jotc_ptx`）
 
 `v0.4.4` では純 `.jots` Vulkan SPIR-V 1.3 コンパイラ（`tools/jotc_spirv.jots`）を構造化 GPU カーネルの汎用降下へ拡張し、未知の `@wave` カーネル（`gpu.block`・共有メモリ `gpu.shared` + `shared.load/store`・均一バリア `gpu.barrier()`・ネスト `wave.if`/`wave.else`・有界 `wave.for ... iter(...)`）を純 `.jots` `jotc_spirv` / `jotc_ptx` 双方でコンパイルして **3 系統 0-ULP 完全一致（CPU == SPIR-V 1.3 == PTX、GPU 非実行）** を実証しました。
