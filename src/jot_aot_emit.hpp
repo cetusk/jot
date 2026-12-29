@@ -645,6 +645,10 @@ inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in, bo
                         cfg.ext_ops_v033 |= uint64_t(1) << (o->id - kOpIoRingOpen);
                         continue;
                     }
+                    if (o->id >= kOpFfiOpen && o->id <= kOpFfiClose) {
+                        cfg.ext_ops_v048 |= uint64_t(1) << (o->id - kOpFfiOpen);
+                        continue;
+                    }
                     if (o->id > kCapOpAotHiLast) {
                         if (host_only_op.empty()) host_only_op = std::string(o->name);
                         continue;
@@ -659,7 +663,7 @@ inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in, bo
             return err("aot.host_only_cap", "'{}' uses cap.{} (hosted-only capability; run via 'jot run')", in.unit_name, host_only_op);
         }
         // the dispatchers of 64..71 and 77..82 work on the state of an extended image and record failures for cap.last_error
-        if (cfg.ext_ops_hi != 0 || cfg.ext_ops_v016 != 0 || cfg.ext_ops_v033 != 0 || cfg.ext_ops_v038 != 0)
+        if (cfg.ext_ops_hi != 0 || cfg.ext_ops_v016 != 0 || cfg.ext_ops_v033 != 0 || cfg.ext_ops_v038 != 0 || cfg.ext_ops_v048 != 0)
             cfg.ext_ops |= uint64_t(1) << kOpLastError;
     }
     // Phase 4.4B: kParallelTable rows must name verified helper spans inside the body
@@ -1747,6 +1751,12 @@ inline std::vector<uint8_t> exe_ro_bytes(const EmitInput& in, const RoLayout& L,
         ro.align(8);
         cfg.ro_v038 = uint32_t(ro.size());
         ro.u64(cfg.ext_ops_v038 & exe::allowed_v038_ops(cfg.granted_caps));
+        ro.u64(0);
+    }
+    if (cfg.ext_ops_v048 != 0) {  // v0.4.8: exe::ExeConstV048 (standalone dynamic FFI)
+        ro.align(8);
+        cfg.ro_v048 = uint32_t(ro.size());
+        ro.u64(cfg.ext_ops_v048 & exe::allowed_v048_ops(cfg.granted_caps));
         ro.u64(0);
     }
     return std::move(ro.v);

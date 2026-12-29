@@ -1435,7 +1435,22 @@
   %t4:u64 = call.direct(hf_3, 1703936, %t2, 8)
   %t7:u64 = call.direct(hf_0, W, %t4, 4)
   %r8:u64 = call.direct(sb_const, W, X, 71)
-  %r9:u64 = call.direct(sb_ult, W, X, %r8, %r1)
+  %r9_0:u64 = call.direct(sb_ult, W, X, %r8, %r1)
+  %gc_f:u64 = load.scalar<u64>(W, 461)
+  %has_f:u64 = bit.and(%gc_f, 1024)
+  %c_hasf:bool = cmp.ne(%has_f, 0)
+  wave.if (%c_hasf) -> (%r9:u64) {
+    %k103:u64 = call.direct(sb_const, W, X, 103)
+    %k106:u64 = call.direct(sb_const, W, X, 106)
+    %lt103:u64 = call.direct(sb_ult, W, X, %r1, %k103)
+    %gt106:u64 = call.direct(sb_ult, W, X, %k106, %r1)
+    %not_ff:u64 = call.direct(sa_or, W, X, %lt103, %gt106)
+    %r9_f:u64 = call.direct(sa_and, W, X, %r9_0, %not_ff)
+    wave.yield(%r9_f)
+  }
+  wave.else {
+    wave.yield(%r9_0)
+  }
   store.scalar(W, 843, %r9)
   %z10:u64 = const.u64(0)
   wave.while iter(%w11 = %z10) -> (%w11e) {

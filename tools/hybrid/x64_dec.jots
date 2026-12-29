@@ -1005,7 +1005,12 @@
         %k24:u64 = const.u64(4294967296)
         %t25:u64 = bit.or(%k24, %r21)
         call.direct(hf_20, W, %t18, %t25)
-        %c28:bool = cmp.gt(%r21, 71)
+        %c28_0:bool = cmp.gt(%r21, 71)
+        %c28_f1:bool = cmp.ge(%r21, 103)
+        %c28_f2:bool = cmp.le(%r21, 106)
+        %c28_ff:bool = bit.and(%c28_f1, %c28_f2)
+        %c28_nf:bool = bit.xor(%c28_ff, 1)
+        %c28:bool = bit.and(%c28_0, %c28_nf)
         %c29:bool = call.direct(hf_35, %r21, 0, %c28)
         wave.if (%c29) {
           %t32:u64 = call.direct(hf_0, W, %t7, 4)

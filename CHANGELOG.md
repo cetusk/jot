@@ -6,6 +6,25 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.4.8] - 2026-12-29 — Stage B2: Modular `jothybrid` (`--fn`/`--step-limit`/`.jotmap` PC Attribution) & Dynamic Native Library FFI (`@cap.grant(ffi)`)
+
+`v0.4.8` delivers the Stage B2 scalability and native-interoperability milestones (**`T-1`** and **`P-2`**) across both Stage 0 (`src/`) and the pure-`.jots` self-hosted toolchain (`tools/`).
+
+### Highlights
+
+- **Modular Verification, Step-Budget Override & `.jotmap` PC Attribution (`T-1`)**:
+  - Added `--fn <name>` (modular function-level verification mode bypassing whole-program Tier 1 differential iteration while keeping full TCB + Tier 2 SMT + Tier 3 CFG checks and rejecting unknown functions with `modular.unknown_fn`), `--step-limit <N>` (Tier 1 step-budget override), and `--map <file.jotmap>` (plus automatic `<binary>.jotmap` discovery) across Stage 0 (`src/jot_cli.hpp`, `src/jot_main.cpp`, `src/jot_hybrid_verify.hpp`), pure-`.jots` `tools/jothybrid.jots`, `tools/hybrid/{tier1_emu,tier3_cfg}.jots`, and unified `tools/jot.jots`.
+  - Pure-`.jots` `jothybrid` decodes `JOT-MAP/1` binary maps and attributes machine-code PC diagnostics to `file:line` and function names in both text (`(<file>:<line> in <fn>)`) and JSON (`"fn"`, `"file"`, `"line"`).
+  - Unified `tools/jot.jots` now emits `<artifact>.jotmap` during `jot verify` so every machine-code diagnostic carries source-level PC attribution automatically.
+- **Dynamic Native Library FFI (`@cap.grant(ffi)`) & Explicit Trust Boundary (`P-2`)**:
+  - Added `cap.ffi_open`, `cap.ffi_sym`, `cap.ffi_call_u64`, and `cap.ffi_close` (`CapOpId 103..106`, `kCapFfi`) with generation-tagged library/symbol handles, automatic symbol invalidation on `ffi_close` (rejecting use-after-close with `cap.bad_handle`), sandbox relative-path enforcement, and re-entrancy guards across Stage 0 (`src/jot_ir.hpp`, `src/jot_cap_io.hpp`, `src/jot_hybrid_verify.hpp`, `src/jot_aot_exe_runtime.hpp`) and the pure-`.jots` toolchain (`tools/build/`, `tools/verify/`, `tools/hybrid/`).
+  - Implemented live `LoadLibraryA` / `GetProcAddress` / `FreeLibrary` (Windows) and `dlopen` / `dlsym` / `dlclose` (Linux) in Stage 0 `jot run`, plus standalone zero-libc `pe-exe` `emit_dispatch_v048` in `DISPATCH_EXT2_WIN` (and fail-closed `kErrFfiDenied` in static zero-libc `elf-exe`).
+  - Every verifier (`jot verify`, `jotverify`, `jothybrid`) now explicitly prints `[trust] UNTRUSTED FFI BOUNDARY` in text output and `"trust_boundary":"untrusted_ffi"` (vs `"certified"`) in JSON whenever `@cap.grant(ffi)` is present.
+- **Adversarial Suite 105 (`kTotalSuites = 105`)**:
+  - Added **Suite 105** (`tests/jot_tests_phase7.cpp`, 20 checks on Windows / 17 on Linux), verified on Windows MSVC (`/W4 /WX`, 0 warnings) and Linux GCC 14.3 (`-Wall -Wextra -Werror`, 0 warnings) with bit-identical Stage 1 fixed points (`pe-exe: f0993d0b...`, `elf-exe: b4d20445...`) and 14-suite zero-C++ `bootstrap_pure.{ps1,sh}`.
+
+---
+
 ## [v0.4.7] - 2026-12-29 — Stage B1: Pure-`.jots` `mmap`/`atomic` AOT, Bundled Stdlib (`-I`/`std/`), Unified Arity/Diagnostics, Symbolic `urem` & Loop-Free/Dead-Cap Units
 
 `v0.4.7` delivers the Stage B1 developer-experience and self-contained toolchain milestones (**`P-1(mmap)`**, **`P-3`**, **`T-2`**, **`T-3`**, **`T-4`**) across both Stage 0 and the pure-`.jots` self-hosted toolchain.

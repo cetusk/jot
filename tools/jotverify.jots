@@ -202,6 +202,12 @@
   call.direct(vl_olit, O, W, 17170, 14)
   call.direct(vm_oroot, O, H, W)
   call.direct(vl_olit, O, W, 16719, 1)
+  %t_gc_t:u64 = load.scalar<u64>(W, 216)
+  %t_ff_t:u64 = bit.and(%t_gc_t, 1024)
+  %c_ff_t:bool = cmp.ne(%t_ff_t, 0)
+  wave.if (%c_ff_t) {
+    call.direct(vl_olit, O, W, 22874, 96)
+  }
   %z31:u64 = const.u64(0)
   wave.while iter(%w32 = %z31) -> (%w32e) {
     proof.terminates(max_steps = 1099511627776)
@@ -349,6 +355,15 @@
   call.direct(vl_olit, O, W, 17528, 7)
   %t31:u64 = load.scalar<u64>(W, 208)
   call.direct(jc_odec, O, W, %t31)
+  %t_gc_j:u64 = load.scalar<u64>(W, 216)
+  %t_ff_j:u64 = bit.and(%t_gc_j, 1024)
+  %c_ff_j:bool = cmp.ne(%t_ff_j, 0)
+  wave.if (%c_ff_j) {
+    call.direct(vl_olit, O, W, 22970, 33)
+  }
+  wave.else {
+    call.direct(vl_olit, O, W, 23003, 29)
+  }
   call.direct(vl_olit, O, W, 167, 1)
   call.direct(vm_ocounts, O, W, 1)
   call.direct(vl_olit, O, W, 17535, 16)

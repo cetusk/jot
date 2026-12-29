@@ -12205,8 +12205,22 @@ private:
         std::deque<std::pair<uint64_t, uint64_t>> cq;  // (tag, bytes_or_err)
         std::vector<RegBuf> reg_bufs;
     };
+    struct ModelFfiLib {
+        bool used = false;
+        uint64_t gen = 1;
+        uint64_t hash = 0;
+    };
+    struct ModelFfiSym {
+        bool used = false;
+        uint64_t gen = 1;
+        uint32_t lib_slot = 0;
+        uint64_t lib_gen = 0;
+        uint64_t hash = 0;
+    };
     std::array<ModelGpuBuf, kGpuBufSlots> gpu_bufs_{};
     std::array<ModelIoRing, 8> io_rings_{};
+    std::array<ModelFfiLib, kFfiLibSlots> ffi_libs_{};
+    std::array<ModelFfiSym, kFfiSymSlots> ffi_syms_{};
     uint64_t gpu_bytes_ = 0, gpu_dispatches_ = 0;
     std::vector<ModelStream> streams_;
     std::set<std::string> removed_;
@@ -13127,6 +13141,88 @@ private:
                 ring->cq.emplace_back(w[5], res_bytes);
                 return 1;
             }
+            // ---- v0.4.8: deterministic model of dynamic native library FFI (@cap.grant(ffi)) ----------------------
+            case kOpFfiOpen: {
+                if (w[1] == 0 || w[1] > kProcPathMax) return fail("cap.bad_path");
+                if (!in_bounds(b[0], w[1], false)) return fail("cap.buffer_bounds");
+                const uint8_t* p = b[0].bytes->data() + b[0].off;
+                uint64_t h = 0xCBF29CE484222325ull;
+                for (uint64_t i = 0; i < w[1]; ++i) {
+                    if (p[i] == 0) return fail("cap.bad_path");
+                    h = (h ^ p[i]) * 0x100000001B3ull;
+                }
+                size_t free_i = kFfiLibSlots;
+                for (size_t i = 0; i < kFfiLibSlots; ++i) {
+                    if (!ffi_libs_[i].used) {
+                        free_i = i;
+                        break;
+                    }
+                }
+                if (free_i == kFfiLibSlots) return fail("cap.handles_exhausted");
+                ffi_libs_[free_i].used = true;
+                ffi_libs_[free_i].hash = h;
+                return cap_handle(ffi_libs_[free_i].gen, uint64_t(free_i + 1));
+            }
+            case kOpFfiSym: {
+                if (w[2] == 0 || w[2] > kFfiSymNameMax) return fail("cap.invalid_arg");
+                if (!in_bounds(b[1], w[2], false)) return fail("cap.buffer_bounds");
+                const uint64_t lslot = cap_handle_slot(w[0]);
+                if (lslot < 1 || lslot > kFfiLibSlots) return fail("cap.bad_handle");
+                const ModelFfiLib& lib = ffi_libs_[size_t(lslot - 1)];
+                if (!lib.used || w[0] != cap_handle(lib.gen, lslot)) return fail("cap.bad_handle");
+                const uint8_t* p = b[1].bytes->data() + b[1].off;
+                uint64_t h = lib.hash ^ 0x9E3779B97F4A7C15ull;
+                for (uint64_t i = 0; i < w[2]; ++i) {
+                    if (p[i] == 0) return fail("cap.invalid_arg");
+                    h = (h ^ p[i]) * 0x100000001B3ull;
+                }
+                size_t free_i = kFfiSymSlots;
+                for (size_t i = 0; i < kFfiSymSlots; ++i) {
+                    if (!ffi_syms_[i].used) {
+                        free_i = i;
+                        break;
+                    }
+                }
+                if (free_i == kFfiSymSlots) return fail("cap.handles_exhausted");
+                ffi_syms_[free_i].used = true;
+                ffi_syms_[free_i].lib_slot = uint32_t(lslot);
+                ffi_syms_[free_i].lib_gen = lib.gen;
+                ffi_syms_[free_i].hash = h;
+                return cap_handle(ffi_syms_[free_i].gen, uint64_t(free_i + 1));
+            }
+            case kOpFfiCallU64: {
+                const uint64_t sslot = cap_handle_slot(w[0]);
+                if (sslot < 1 || sslot > kFfiSymSlots) return fail("cap.bad_handle");
+                const ModelFfiSym& sym = ffi_syms_[size_t(sslot - 1)];
+                if (!sym.used || w[0] != cap_handle(sym.gen, sslot)) return fail("cap.bad_handle");
+                if (sym.lib_slot < 1 || sym.lib_slot > kFfiLibSlots) return fail("cap.bad_handle");
+                const ModelFfiLib& lib = ffi_libs_[size_t(sym.lib_slot - 1)];
+                if (!lib.used || lib.gen != sym.lib_gen) return fail("cap.bad_handle");
+                uint64_t h = sym.hash;
+                for (size_t k = 1; k < 5; ++k) {
+                    h = (h ^ w[k]) * 0xBF58476D1CE4E5B9ull;
+                    h ^= h >> 31;
+                }
+                return h;
+            }
+            case kOpFfiClose: {
+                const uint64_t lslot = cap_handle_slot(w[0]);
+                if (lslot < 1 || lslot > kFfiLibSlots) return fail("cap.bad_handle");
+                ModelFfiLib& lib = ffi_libs_[size_t(lslot - 1)];
+                if (!lib.used || w[0] != cap_handle(lib.gen, lslot)) return fail("cap.bad_handle");
+                const uint64_t old_gen = lib.gen;
+                for (ModelFfiSym& s : ffi_syms_) {
+                    if (s.used && s.lib_slot == uint32_t(lslot) && s.lib_gen == old_gen) {
+                        s.used = false;
+                        s.lib_slot = 0;
+                        s.lib_gen = 0;
+                        ++s.gen;
+                    }
+                }
+                lib.used = false;
+                ++lib.gen;
+                return 0;
+            }
             default: return fail("cap.permission_denied");
         }
     }
@@ -13463,9 +13559,14 @@ inline uint32_t exp_fast(uint32_t bits) {
     return std::bit_cast<uint32_t>(p * std::bit_cast<float>(e + 0x3F800000u));
 }
 
+// v0.4.8 (T-1): thread-local Tier 1 differential step budget override (0 = default limits)
+inline thread_local uint64_t g_hybrid_step_limit = 0;
+
 class IrInterp {
 public:
-    IrInterp(const UnitModel& M, std::vector<RegionBuf>& regs, ParseCache* cache = nullptr) : M_(M), regs_(regs), cache_(cache ? cache : &own_) {}
+    IrInterp(const UnitModel& M, std::vector<RegionBuf>& regs, ParseCache* cache = nullptr) : M_(M), regs_(regs), cache_(cache ? cache : &own_) {
+        if (g_hybrid_step_limit != 0) step_limit = g_hybrid_step_limit;
+    }
     std::string err;
     uint64_t steps = 0;
     uint64_t step_limit = 50'000'000;  // Phase 4.4.5: lowered for a parallel-model worker run
@@ -20561,6 +20662,10 @@ inline MRun run_machine(const UnitModel& M, std::span<const XInst> A, const Inpu
     const auto g0 = E.g;
     const auto y0 = E.y;
     const std::vector<uint8_t> ctx0 = E.segs[1].b;
+    if (p22::g_hybrid_step_limit != 0) {
+        max_steps = p22::g_hybrid_step_limit <= (std::numeric_limits<uint64_t>::max() / 4) ? p22::g_hybrid_step_limit * 4
+                                                                                           : std::numeric_limits<uint64_t>::max();
+    }
     if (!E.run(A, kSentinel, max_steps)) {
         out.err = E.err;
         return out;

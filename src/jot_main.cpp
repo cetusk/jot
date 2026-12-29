@@ -403,7 +403,8 @@ int cmd_verify_rv64(const std::filesystem::path& path, bool json) {
     return 0;
 }
 
-int cmd_verify(const std::filesystem::path& path, bool json, const CacheOptions& copt, std::string_view arch = {}) {
+int cmd_verify(const std::filesystem::path& path, bool json, CacheOptions copt, std::string_view arch = {},
+               uint64_t step_limit = 0, const std::filesystem::path& map_path = {}) {
     if (arch == "ptx") return cmd_verify_ptx(path, json, true);
     if (arch == "arm64") return cmd_verify_arm64(path, json);
     if (arch == "rv64") return cmd_verify_rv64(path, json);
@@ -411,6 +412,29 @@ int cmd_verify(const std::filesystem::path& path, bool json, const CacheOptions&
         // Phase 4.2: a GPU-native unit (gpu.block in @topology) has no CPU lowering: verify its PTX
         if (auto ir = load_jots_with_imports(path); ir && is_gpu_native_unit(*ir)) return cmd_verify_ptx(path, json, false);
     }
+    std::optional<aot::JotMap> ext_map;
+    if (!map_path.empty()) {
+        std::ifstream mf(map_path, std::ios::binary);
+        if (!mf) {
+            if (json) jot_io::println("{}", JObj().add("schema", jstr("jot.verify/1")).add("verdict", jstr("REJECTED")).add("error", jstr("cannot read --map file")).str());
+            else jot_io::println("  REJECTED: cannot read --map '{}'", map_path.string());
+            return 2;
+        }
+        std::vector<uint8_t> mb((std::istreambuf_iterator<char>(mf)), std::istreambuf_iterator<char>());
+        auto dec = aot::decode_jotmap(mb);
+        if (!dec) {
+            if (json) jot_io::println("{}", JObj().add("schema", jstr("jot.verify/1")).add("verdict", jstr("REJECTED")).add("error", jstr(dec.error())).str());
+            else jot_io::println("  REJECTED: invalid --map '{}': {}", map_path.string(), dec.error());
+            return 2;
+        }
+        ext_map = std::move(*dec);
+    }
+    struct StepLimitScope {
+        uint64_t prev;
+        explicit StepLimitScope(uint64_t v) : prev(hv::p22::g_hybrid_step_limit) { hv::p22::g_hybrid_step_limit = v; }
+        ~StepLimitScope() { hv::p22::g_hybrid_step_limit = prev; }
+    } step_scope(step_limit);
+    if (step_limit != 0) copt.enabled = false;
     if (json) {
         auto P = run_pipeline(path);
         if (!P) {
@@ -418,14 +442,14 @@ int cmd_verify(const std::filesystem::path& path, bool json, const CacheOptions&
             o.add("schema", jstr("jot.verify/1")).add("file", jstr(path.string())).add("verdict", jstr("REJECTED")).add("error", jstr(P.error()));
             // Phase 4.7 review: a unit that stops before a certificate still gets structured {file, line, fn, pc} diagnostics
             if (auto ir = load_jots_with_imports(path)) {
-                const DiagAttribution attr(*ir, path);
+                const DiagAttribution attr(*ir, path, nullptr, nullptr, ext_map ? &*ext_map : nullptr);
                 o.add("diagnostics", diagnostics_json(pipeline_failure_diagnostics(*ir, P.error())));
             }
             jot_io::println("{}", o.str());
             return 2;
         }
         const HybridRun H = run_hybrid(*P, copt);
-        const DiagAttribution attr(P->ir, path, &P->kernel, &P->fn_spans);  // Phase 4.7C
+        const DiagAttribution attr(P->ir, path, &P->kernel, &P->fn_spans, ext_map ? &*ext_map : nullptr);  // Phase 4.7C / v0.4.8
         jot_io::println("{}", pipeline_json(*P, &H));
         return P->ok() && H.rep.verified ? 0 : 2;
     }
@@ -435,8 +459,11 @@ int cmd_verify(const std::filesystem::path& path, bool json, const CacheOptions&
         jot_io::println("  REJECTED: {}", P.error());
         return 2;
     }
-    const DiagAttribution attr(P->ir, path, &P->kernel, &P->fn_spans);  // Phase 4.7C
+    const DiagAttribution attr(P->ir, path, &P->kernel, &P->fn_spans, ext_map ? &*ext_map : nullptr);  // Phase 4.7C / v0.4.8
     for (const auto& s : P->steps) jot_io::println("  {}", s);
+    if ((P->irc.contract.granted_caps & kCapFfi) != 0) {
+        jot_io::println("  [trust]       UNTRUSTED FFI BOUNDARY (@cap.grant(ffi): external native library code is outside the verified TCB)");
+    }
     if (!P->kernel.regime_plan.empty()) jot_io::println("  [regime]      {}", P->kernel.regime_plan);
     for (const auto& l : P->kernel.loops) {
         jot_io::println("  [loop]        {:<22} @0x{:04x} ({} B, 64B-aligned: {})", l.name, l.offset, l.bytes,
@@ -830,6 +857,7 @@ int cmd_verify_only(const std::filesystem::path& path, const std::string& want, 
                                     .add("proof_wcet_cycles", K.wcet_budget ? jnum(K.wcet_budget) : std::string("null"))
                                     .str())
             .add("hybrid", jstr("SKIPPED"))
+            .add("trust_boundary", jstr((K.granted_caps & kCapFfi) != 0 ? "untrusted_ffi" : "certified"))
             .add("skipped_fns", jnum(uint64_t(P->skipped_fns)))
             .add("elapsed_ms", jnum(ms))
             .add("diagnostics_count", jnum(uint64_t(diags.size())))
@@ -838,6 +866,9 @@ int cmd_verify_only(const std::filesystem::path& path, const std::string& want, 
         return ok ? 0 : 2;
     }
     jot_io::println("jot verify {} --only {}", path.string(), want);
+    if ((K.granted_caps & kCapFfi) != 0) {
+        jot_io::println("  [trust]       UNTRUSTED FFI BOUNDARY (@cap.grant(ffi): external native library code is outside the verified TCB)");
+    }
     jot_io::println("  [match]       {} match: '{}' -> span {} '{}' @0x{:04x} +{} B", T.match, want, T.span, span_name, sp.offset, sp.size);
     if (P->skipped_fns != 0) {
         jot_io::println("  [scope]       {} function(s) compiled; {} out of reach of '{}'{}: verify_ir only", fns.size() + (P->focused ? 0 : 1),
@@ -2657,29 +2688,43 @@ int main(int argc, char** argv) {
     } source_diag_flush{json};
     try {
         if (!bad_opt && !args.empty() && args[0] == "verify") {
-            // Phase 4.5: jot verify <file.jots> --only <name> (any flag order)
-            if (const auto it = std::find(args.begin(), args.end(), std::string("--only")); it != args.end()) {
-                if (it + 1 == args.end()) {
-                    print_usage(stderr);
-                    return 1;
+            // Phase 4.5 + v0.4.8 (T-1): jot verify <file.jots> [--only|--fn <name>] [--arch ptx|arm64|rv64] [--step-limit <N>] [--map <file.jotmap>]
+            std::string want_only, arch, map_file, file_arg;
+            uint64_t step_limit = 0;
+            bool ok_v = true;
+            for (size_t i = 1; i < args.size(); ++i) {
+                const std::string& a = args[i];
+                if ((a == "--only" || a == "--fn") && i + 1 < args.size()) {
+                    want_only = args[++i];
+                } else if (a == "--arch" && i + 1 < args.size()) {
+                    arch = args[++i];
+                } else if (a == "--step-limit" && i + 1 < args.size()) {
+                    if (auto v = tcb_detail::parse_uint(args[++i]); v && *v > 0) step_limit = *v;
+                    else ok_v = false;
+                } else if (a == "--map" && i + 1 < args.size()) {
+                    map_file = args[++i];
+                } else if (!a.empty() && a[0] != '-' && file_arg.empty()) {
+                    file_arg = a;
+                } else {
+                    ok_v = false;
                 }
-                const std::string want = *(it + 1);
-                std::vector<std::string> rest(args.begin(), it);
-                rest.insert(rest.end(), it + 2, args.end());
-                if (rest.size() != 2) {
-                    print_usage(stderr);
-                    return 1;
-                }
-                return cmd_verify_only(rest[1], want, json);
             }
-        }
-        if (!bad_opt && args.size() == 2 && args[0] == "verify") return cmd_verify(args[1], json, copt);
-        if (!bad_opt && args.size() == 4 && args[0] == "verify") {
-            // Phase 4.2: jot verify <unit> --arch ptx  (either order)
-            const bool tail = args[2] == "--arch", head = args[1] == "--arch";
-            if ((tail || head) && args[tail ? 3 : 2] == "ptx") return cmd_verify(args[tail ? 1 : 3], json, copt, "ptx");
-            if ((tail || head) && args[tail ? 3 : 2] == "arm64") return cmd_verify(args[tail ? 1 : 3], json, copt, "arm64");
-            if ((tail || head) && args[tail ? 3 : 2] == "rv64") return cmd_verify(args[tail ? 1 : 3], json, copt, "rv64");
+            if (!ok_v || file_arg.empty()) {
+                print_usage(stderr);
+                return 1;
+            }
+            if (!want_only.empty()) {
+                if (!arch.empty()) {
+                    print_usage(stderr);
+                    return 1;
+                }
+                return cmd_verify_only(file_arg, want_only, json);
+            }
+            if (!arch.empty() && arch != "ptx" && arch != "arm64" && arch != "rv64") {
+                print_usage(stderr);
+                return 1;
+            }
+            return cmd_verify(file_arg, json, copt, arch, step_limit, map_file);
         }
         if (!bad_opt && args.size() == 2 && args[0] == "fmt") return cmd_fmt(args[1], json);
         if (!bad_opt && args.size() == 2 && args[0] == "link") return cmd_link(args[1], json, copt);

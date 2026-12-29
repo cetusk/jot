@@ -4843,7 +4843,7 @@ void test_phase_7_32_v047() {
     {
         const std::string loop_free =
             "@unit o_noproof\n@cap.grant(none)\n"
-            "@axiom spec(A:u64, B:u64, Out:region_mut<u64, 4>) -> u64 {\n"
+            "@axiom spec(A:u64, B:u64, Out:region_mut<u64, 1>) -> u64 {\n"
             "  fp.mode(strict_ieee, ftz_daz=off)\n  axiom.grounding(dim: A -> scalar)\n  req proof.align(Out, 8)\n  ensures writes(Out)\n}\n"
             "@topology topo(A, B, Out) {\n  tier.residency(Out, l1_stream)\n}\n"
             "@wave pipe<W=1>(A, B, Out) verifies_algebraic(spec) {\n"
@@ -4886,6 +4886,332 @@ void test_phase_7_32_v047() {
     std::error_code ec;
     fs::remove_all(tmp, ec);
     std::printf("    [v0.4.7] Stage B1: P-1(mmap), P-3(-I/std), T-2(arity/diag), T-3(sym urem), T-4(loop-free/dead-cap) (%u passed, 0 failed)\n", passed);
+}
+
+void test_phase_7_33_v048() {
+    namespace fs = std::filesystem;
+    using namespace jot;
+    const fs::path root = repo_root();
+    PureToolsCache& pt = PureToolsCache::get();
+    const fs::path& jotverify_bin = pt.ensure_tool("jotverify");
+    const fs::path& jothybrid_bin = pt.ensure_tool("jothybrid");
+    const fs::path& jotbuild_bin = pt.ensure_tool("jotbuild");
+    const fs::path& jot_bin = pt.ensure_unified_jot();
+    const std::string tdir = jot_bin.parent_path().string();
+#ifdef _WIN32
+    const fs::path jot_s0 = root / "bin" / "jot.exe";
+    const std::string lib_fmt = "dll";
+    const std::string lib_ext = ".dll";
+#else
+    const fs::path jot_s0 = root / "bin" / "jot";
+    const std::string lib_fmt = "elf-so";
+    const std::string lib_ext = ".so";
+#endif
+    const fs::path tmp = fs::temp_directory_path() / "jot_suite105_v048";
+    {
+        std::error_code ec;
+        fs::remove_all(tmp, ec);
+        fs::create_directories(tmp, ec);
+    }
+    auto write_file_str = [&](const fs::path& p, const std::string& s) {
+        std::error_code ec;
+        fs::create_directories(p.parent_path(), ec);
+        std::ofstream(p, std::ios::binary) << s;
+    };
+    unsigned passed = 0;
+
+    // 1. T-1a: --step-limit & --fn modular verification on a high-step-count unit (Stage 0 + pure jothybrid / jot verify).
+    {
+        const std::string heavy_src =
+            "@module HeavyMod\n"
+            "@unit heavy_unit\n"
+            "@cap.grant(none)\n"
+            "@fn helper_add(x:u64, y:u64) -> u64 {\n"
+            "  proof.stack_bound(128)\n"
+            "  %r:u64 = iadd(x, y)\n"
+            "  wave.return(%r)\n"
+            "}\n"
+            "@axiom spec(Out:region_mut<u64, 1>, Seed:u64) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n"
+            "  axiom.grounding(dim: Out -> scalar)\n"
+            "  req proof.align(Out, 8)\n"
+            "  ensures writes(Out)\n"
+            "}\n"
+            "@topology topo(Out, Seed) {\n"
+            "  tier.residency(Out, l1_stream)\n"
+            "}\n"
+            "@wave pipe<W=1>(Out, Seed) verifies_algebraic(spec) {\n"
+            "  %z0:u64 = const.u64(0)\n"
+            "  wave.while iter(%i = %z0, %acc = Seed) -> (%iE, %accE) {\n"
+            "    proof.terminates(max_steps = 2000)\n"
+            "    %go:bool = cmp.lt(%i, 2000)\n"
+            "    wave.cond(%go)\n"
+            "    %na:u64 = call.direct(helper_add, %acc, 1)\n"
+            "    %ni:u64 = iadd(%i, 1)\n"
+            "    wave.yield(%ni, %na)\n"
+            "  }\n"
+            "  %zi:u64 = bit.and(%iE, 0)\n"
+            "  %res:u64 = bit.or(%accE, %zi)\n"
+            "  store.scalar(Out, 0, %res)\n"
+            "  wave.return(%res)\n"
+            "}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(Out=>rcx, Seed=>rdx) out(result=>rax) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=512)\n"
+            "  abi.call_graph(max_depth=4, max_stack_bytes=1024, acyclic=true)\n"
+            "  code.dsb_align(64)\n"
+            "  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n"
+            "}\n";
+        const fs::path p_heavy = tmp / "heavy_unit.jots";
+        const fs::path p_hlib = tmp / ("heavy_unit" + lib_ext);
+        write_file_str(p_heavy, heavy_src);
+
+        auto [rb, ob] = quote_run_cmd(jotbuild_bin.string(), {p_heavy.string(), "--format", lib_fmt, "-o", p_hlib.string(), "--emit-map"});
+        check(rb == 0 && fs::exists(p_hlib) && fs::exists(tmp / ("heavy_unit" + lib_ext + ".jotmap")),
+              "jotbuild heavy_unit --emit-map failed: " + ob);
+
+        // Pure jothybrid --step-limit 500 rejects (proves step-limit override is enforced)
+        auto [rsl_lo, osl_lo] = quote_run_cmd(jothybrid_bin.string(),
+                                              {p_heavy.string(), "--binary", p_hlib.string(), "--step-limit", "500", "--no-cache"});
+        check(rsl_lo != 0 && osl_lo.contains("REJECTED "), "jothybrid --step-limit 500 should reject: " + osl_lo);
+
+        // Pure jothybrid --step-limit 200000 succeeds
+        auto [rsl, osl] = quote_run_cmd(jothybrid_bin.string(),
+                                        {p_heavy.string(), "--binary", p_hlib.string(), "--step-limit", "200000", "--no-cache"});
+        check(rsl == 0 && osl.contains("VERIFIED "), "jothybrid --step-limit 200000 failed: " + osl);
+
+        // Pure jothybrid --fn helper_add modular verification (JSON)
+        auto [rmod, omod] = quote_run_cmd(jothybrid_bin.string(),
+                                          {p_heavy.string(), "--binary", p_hlib.string(), "--fn", "helper_add", "--no-cache", "--json"});
+        check(rmod == 0 && omod.contains("\"verdict\":\"VERIFIED\"") && omod.contains("\"mode\":\"modular\"") &&
+                  omod.contains("\"target_fn\":\"helper_add\"") && omod.contains("\"trust_boundary\":\"certified\""),
+              "jothybrid --fn helper_add --json failed: " + omod);
+
+        // Unknown --fn must reject cleanly with modular.unknown_fn
+        auto [rbad, obad] = quote_run_cmd(jothybrid_bin.string(),
+                                          {p_heavy.string(), "--binary", p_hlib.string(), "--fn", "no_such_fn", "--no-cache"});
+        check(rbad != 0 && obad.contains("modular.unknown_fn"), "jothybrid unknown --fn should reject: " + obad);
+
+        // Unified pure `jot verify --fn helper_add`
+        auto [rufn, oufn] = quote_run_cmd(jot_bin.string(), {"verify", p_heavy.string(), "--fn", "helper_add", "--no-cache", "--tools-dir", tdir});
+        check(rufn == 0 && oufn.contains("VERIFIED ") && oufn.contains("modular fn=helper_add"),
+              "pure jot verify --fn helper_add failed: " + oufn);
+
+        // Stage 0 `jot verify --fn` and `--step-limit`
+        auto [rs0f, os0f] = quote_run_cmd(jot_s0.string(), {"verify", p_heavy.string(), "--fn", "helper_add", "--json"});
+        check(rs0f == 0 && os0f.contains("\"verdict\":\"VERIFIED\"") && os0f.contains("\"trust_boundary\":\"certified\""),
+              "Stage 0 jot verify --fn failed: " + os0f);
+        auto [rs0s, os0s] = quote_run_cmd(jot_s0.string(), {"verify", p_heavy.string(), "--step-limit", "20000000", "--json"});
+        check(rs0s == 0 && os0s.contains("\"verdict\":\"VERIFIED\""), "Stage 0 jot verify --step-limit failed: " + os0s);
+        passed += 7;
+    }
+
+    // 2. T-1b: .jotmap PC -> file:line & function attribution in pure jothybrid (text + JSON) and Stage 0 --map.
+    {
+        const std::string map_src =
+            "@unit map_unit\n"
+            "@cap.grant(none)\n"
+            "@axiom spec(A:u64, B:u64, Out:region_mut<u64, 1>) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n"
+            "  axiom.grounding(dim: A -> scalar)\n"
+            "  req proof.align(Out, 8)\n"
+            "  ensures writes(Out)\n"
+            "}\n"
+            "@topology topo(A, B, Out) {\n"
+            "  tier.residency(Out, l1_stream)\n"
+            "}\n"
+            "@wave pipe<W=1>(A, B, Out) verifies_algebraic(spec) {\n"
+            "  %p:u64 = imul(A, B)\n"
+            "  store.scalar(Out, 0, %p)\n"
+            "  wave.return(%p)\n"
+            "}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(A=>rcx, B=>rdx, Out=>r8) out(result=>rax) preserve(win64_nonvolatile)\n"
+            "  code.dsb_align(64)\n"
+            "  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n"
+            "}\n";
+        const fs::path p_mapu = tmp / "map_unit.jots";
+        const fs::path p_mlib = tmp / ("map_unit" + lib_ext);
+        const fs::path p_jmap = tmp / ("map_unit" + lib_ext + ".jotmap");
+        const fs::path p_badbin = tmp / "bad_syscall.bin";
+        write_file_str(p_mapu, map_src);
+
+        auto [rmb, omb] = quote_run_cmd(jotbuild_bin.string(), {p_mapu.string(), "--format", lib_fmt, "-o", p_mlib.string(), "--emit-map"});
+        check(rmb == 0 && fs::exists(p_jmap), "jotbuild map_unit --emit-map failed: " + omb);
+
+        // Raw machine code starting with `syscall; ret` at pc=0 -> TCB rejects at pc=0, attributed via --map
+        {
+            std::ofstream bf(p_badbin, std::ios::binary);
+            const uint8_t bad_code[4] = {0x0F, 0x05, 0xC3, 0x90};
+            bf.write(reinterpret_cast<const char*>(bad_code), sizeof(bad_code));
+        }
+        auto [rmt, omt] = quote_run_cmd(jothybrid_bin.string(),
+                                        {p_mapu.string(), "--code", p_badbin.string(), "--map", p_jmap.string(), "--no-cache"});
+        check(rmt != 0 && omt.contains("REJECTED ") && omt.contains("map_unit.jots:") && omt.contains(" in map_unit)"),
+              "jothybrid --map text PC attribution missing: " + omt);
+
+        auto [rmj, omj] = quote_run_cmd(jothybrid_bin.string(),
+                                        {p_mapu.string(), "--code", p_badbin.string(), "--map", p_jmap.string(), "--no-cache", "--json"});
+        check(rmj != 0 && omj.contains("\"pc\":0") && omj.contains("\"fn\":\"map_unit\"") && omj.contains("\"file\":\"") &&
+                  omj.contains("map_unit.jots") && omj.contains("\"line\":"),
+              "jothybrid --map JSON PC attribution missing: " + omj);
+
+        // Stage 0 `jot verify --map` accepts valid JOT-MAP/1
+        auto [rs0m, os0m] = quote_run_cmd(jot_s0.string(), {"verify", p_mapu.string(), "--map", p_jmap.string(), "--json"});
+        check(rs0m == 0 && os0m.contains("\"verdict\":\"VERIFIED\""), "Stage 0 jot verify --map failed: " + os0m);
+        passed += 4;
+    }
+
+    // 3. P-2: @cap.grant(ffi) dynamic native library FFI + use-after-close rejection + UNTRUSTED FFI BOUNDARY reporting.
+    {
+        // Build a genuine OS shared library (.dll / .so) directly with jot (zero C compiler required!)
+        // exporting `uint64_t jot_ffi_const(void)` -> 169
+        const std::string target_src =
+            "@unit ffi_const\n"
+            "@cap.grant(none)\n"
+            "@axiom spec() -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n"
+            "  axiom.grounding(dim: result -> scalar)\n"
+            "  ensures result == 169\n"
+            "}\n"
+            "@topology topo() {\n"
+            "  core.pin(pcore, efficiency_class > 0)\n"
+            "}\n"
+            "@wave pipe<W=1>() verifies_algebraic(spec) {\n"
+            "  %r:u64 = const.u64(169)\n"
+            "  wave.return(%r)\n"
+            "}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in() out(result=>rax) preserve(win64_nonvolatile)\n"
+            "  code.dsb_align(64)\n"
+            "  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n"
+            "}\n";
+        const std::string lib_name = std::string("ffi_const") + lib_ext;
+        const fs::path p_tgt = tmp / "ffi_const.jots";
+        const fs::path p_tlib = tmp / lib_name;
+        write_file_str(p_tgt, target_src);
+        auto [rtb, otb] = quote_run_cmd(jot_s0.string(), {"build", p_tgt.string(), "--format", lib_fmt, "-o", p_tlib.string()});
+        check(rtb == 0 && fs::exists(p_tlib), "jot build ffi_const shared lib failed: " + otb);
+
+        // Build FFI caller unit using @cap.grant(ffi, stdio)
+        const std::string caller_src =
+            "@unit ffi_caller\n"
+            "@cap.grant(ffi, stdio)\n"
+            "@const bytes LIB_PATH = utf8(\"" + lib_name + "\")\n"
+            "@const bytes SYM_NAME = utf8(\"jot_ffi_const\")\n"
+            "@const bytes MSG_OK = utf8(\"FFI_OK:169\\n\")\n"
+            "@const bytes MSG_BAD = utf8(\"FFI_BAD\\n\")\n"
+            "@axiom spec(Out:region_mut<u64, 1>) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n"
+            "  axiom.grounding(dim: Out -> scalar)\n"
+            "  req proof.align(Out, 8)\n"
+            "  ensures writes(Out)\n"
+            "}\n"
+            "@topology topo(Out) {\n"
+            "  tier.residency(Out, l1_stream)\n"
+            "}\n"
+            "@wave pipe<W=1>(Out) verifies_algebraic(spec) {\n"
+            "  %k0:u64 = const.u64(0)\n"
+            "  %kfail:u64 = const.u64(18446744073709551615)\n"
+            "  %lib:u64 = cap.ffi_open(LIB_PATH, " + std::to_string(lib_name.size()) + ")\n"
+            "  %l_ok:bool = cmp.ne(%lib, %kfail)\n"
+            "  wave.if (%l_ok) -> (%rc:u64) {\n"
+            "    %sym:u64 = cap.ffi_sym(%lib, SYM_NAME, 13)\n"
+            "    %s_ok:bool = cmp.ne(%sym, %kfail)\n"
+            "    wave.if (%s_ok) -> (%rc2:u64) {\n"
+            "      %val:u64 = cap.ffi_call_u64(%sym, 7, 13, 100, 42)\n"
+            "      %cl:u64 = cap.ffi_close(%lib)\n"
+            "      %after:u64 = cap.ffi_call_u64(%sym, 1, 2, 3, 4)\n"
+            "      %v_ok:bool = cmp.eq(%val, 169)\n"
+            "      %c_ok:bool = cmp.eq(%cl, 0)\n"
+            "      %a_ok:bool = cmp.eq(%after, %kfail)\n"
+            "      %ok1:bool = bit.and(%v_ok, %c_ok)\n"
+            "      %ok_all:bool = bit.and(%ok1, %a_ok)\n"
+            "      wave.if (%ok_all) {\n"
+            "        %w1:u64 = cap.stdio_write(MSG_OK, 11)\n"
+            "      }\n"
+            "      wave.else {\n"
+            "        %w2:u64 = cap.stdio_write(MSG_BAD, 8)\n"
+            "      }\n"
+            "      %k1:u64 = const.u64(1)\n"
+            "      %r_ok:u64 = select.scalar(%ok_all, %k0, %k1)\n"
+            "      wave.yield(%r_ok)\n"
+            "    }\n"
+            "    wave.else {\n"
+            "      %cl2:u64 = cap.ffi_close(%lib)\n"
+            "      %k2:u64 = const.u64(2)\n"
+            "      wave.yield(%k2)\n"
+            "    }\n"
+            "    wave.yield(%rc2)\n"
+            "  }\n"
+            "  wave.else {\n"
+            "    %k3:u64 = const.u64(3)\n"
+            "    wave.yield(%k3)\n"
+            "  }\n"
+            "  store.scalar(Out, 0, %rc)\n"
+            "  wave.return(%rc)\n"
+            "}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(Out=>rcx, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=512)\n"
+            "  code.dsb_align(64)\n"
+            "  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n"
+            "}\n";
+        const fs::path p_caller = tmp / "ffi_caller.jots";
+        write_file_str(p_caller, caller_src);
+
+        // 3a. Stage 0 verify (text + JSON) reports UNTRUSTED FFI BOUNDARY
+        auto [rv0t, ov0t] = quote_run_cmd(jot_s0.string(), {"verify", p_caller.string(), "--no-cache"});
+        check(rv0t == 0 && ov0t.contains("RESULT: VERIFIED") && ov0t.contains("UNTRUSTED FFI BOUNDARY"),
+              "Stage 0 verify ffi_caller text failed: " + ov0t);
+        auto [rv0j, ov0j] = quote_run_cmd(jot_s0.string(), {"verify", p_caller.string(), "--no-cache", "--json"});
+        check(rv0j == 0 && ov0j.contains("\"verdict\":\"VERIFIED\"") && ov0j.contains("\"trust_boundary\":\"untrusted_ffi\""),
+              "Stage 0 verify ffi_caller JSON failed: " + ov0j);
+
+        // 3b. Pure jotverify (text + JSON) reports UNTRUSTED FFI BOUNDARY
+        auto [rpvt, opvt] = quote_run_cmd(jotverify_bin.string(), {p_caller.string()});
+        check(rpvt == 0 && opvt.contains("VERIFIED ") && opvt.contains("UNTRUSTED FFI BOUNDARY"),
+              "Pure jotverify ffi_caller text failed: " + opvt);
+        auto [rpvj, opvj] = quote_run_cmd(jotverify_bin.string(), {p_caller.string(), "--json"});
+        check(rpvj == 0 && opvj.contains("\"verdict\":\"VERIFIED\"") && opvj.contains("\"trust_boundary\":\"untrusted_ffi\""),
+              "Pure jotverify ffi_caller JSON failed: " + opvj);
+
+        // 3c. Pure unified `jot verify` (and jothybrid) verifies ffi_caller and reports UNTRUSTED FFI BOUNDARY
+        auto [rpuv, opuv] = quote_run_cmd(jot_bin.string(), {"verify", p_caller.string(), "--no-cache", "--tools-dir", tdir});
+        check(rpuv == 0 && opuv.contains("VERIFIED ") && opuv.contains("UNTRUSTED FFI BOUNDARY"),
+              "Pure jot verify ffi_caller failed: " + opuv);
+
+        // 3d. Stage 0 live execution (`jot run`) loads OS shared library (Win32 LoadLibraryA / Linux dlopen), calls jot_ffi_const()==169, closes & verifies use-after-close triggers cap.bad_handle
+        auto [rr0, or0] = quote_run_cmd(jot_s0.string(),
+                                        {"run", p_caller.string(), "--sandbox", tmp.string(), "--allow", "ffi,stdio"});
+        check((rr0 == 0 || rr0 == 6) && or0.contains("FFI_OK:169") && or0.contains("[result]    0") && or0.contains("cap.bad_handle"),
+              "Stage 0 jot run live FFI failed (rc=" + std::to_string(rr0) + "): " + or0);
+
+#ifdef _WIN32
+        // 3e. Windows standalone zero-libc pe-exe built by pure-`.jots` jotbuild runs live LoadLibraryA/GetProcAddress/FreeLibrary with ZERO C++ host!
+        const fs::path p_exe = tmp / "ffi_caller.exe";
+        auto [rpe, ope] = quote_run_cmd(jotbuild_bin.string(), {p_caller.string(), "--format", "pe-exe", "-o", p_exe.string()});
+        check(rpe == 0 && fs::exists(p_exe), "Pure jotbuild pe-exe ffi_caller failed: " + ope);
+        auto [rhy, ohy] = quote_run_cmd(jothybrid_bin.string(), {p_caller.string(), "--binary", p_exe.string(), "--no-cache", "--json"});
+        check(rhy == 0 && ohy.contains("\"verdict\":\"VERIFIED\"") && ohy.contains("\"trust_boundary\":\"untrusted_ffi\""),
+              "Pure jothybrid ffi_caller.exe JSON failed: " + ohy);
+        const fs::path orig_cwd = fs::current_path();
+        fs::current_path(tmp);
+        auto [rx, ox] = quote_run_cmd(p_exe.string(), {});
+        fs::current_path(orig_cwd);
+        check(rx == 0 && ox.contains("FFI_OK:169"), "Standalone pure-jots ffi_caller.exe live DLL FFI failed (rc=" + std::to_string(rx) + "): " + ox);
+        passed += 3;
+#endif
+        passed += 6;
+    }
+
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    std::printf("    [v0.4.8] Stage B2: T-1(modular jothybrid, --step-limit, .jotmap PC attr) & P-2(@cap.grant(ffi) live DLL/SO + trust boundary) (%u passed, 0 failed)\n", passed);
 }
 
 }  // namespace
@@ -4965,6 +5291,9 @@ void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(104, "v0.4.7 Stage B1: Pure-.jots mmap/atomic AOT, Bundled stdlib (-I/std/), Unified Arity/Diagnostics, Symbolic urem & Loop-Free/Dead-Cap", [] {
         test_phase_7_32_v047();
+    });
+    suite(105, "v0.4.8 Stage B2: Modular jothybrid (--fn/--step-limit/.jotmap PC Attribution) & Dynamic FFI (@cap.grant(ffi) + Trust Boundary)", [] {
+        test_phase_7_33_v048();
     });
 }
 

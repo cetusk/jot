@@ -6,6 +6,25 @@
 
 ---
 
+## [v0.4.8] - 2026-12-29 — Stage B2: モジュラー `jothybrid`（`--fn`/`--step-limit`/`.jotmap` PC 帰属）＆ 動的ネイティブライブラリ FFI（`@cap.grant(ffi)`）
+
+`v0.4.8` では Stage B2 の大規模検証スケーラビリティ・ネイティブ相互運用マイルストーン（**`T-1`・`P-2`**）を Stage 0（`src/`）および純 `.jots` 自己ホストツール群（`tools/`）の双方で実装・検証しました。
+
+### 主な変更点
+
+- **モジュラー検証・ステップ上限指定・`.jotmap` PC 帰属（`T-1`）**:
+  - Stage 0（`src/jot_cli.hpp`, `src/jot_main.cpp`, `src/jot_hybrid_verify.hpp`）、純 `.jots` `tools/jothybrid.jots`、`tools/hybrid/{tier1_emu,tier3_cfg}.jots`、および統一ドライバー `tools/jot.jots` に、`--fn <name>`（TCB・Tier 2 SMT・Tier 3 CFG 検証を維持したまま関数単位でモジュラー検証し、未知関数は `modular.unknown_fn` で拒否）、`--step-limit <N>`（Tier 1 ステップ予算の上書き）、`--map <file.jotmap>`（および `<binary>.jotmap` 自動検出）を追加。
+  - 純 `.jots` `jothybrid` が `JOT-MAP/1` バイナリマップを復号し、機械語 PC 診断へ `(<file>:<line> in <fn>)`（テキスト）および `"fn"`/`"file"`/`"line"`（JSON）のソース帰属を自動付与。
+  - 統一 `jot verify` が中間バイナリと同時に `.jotmap` を生成し、PC 診断のソース行帰属を既定で有効化。
+- **動的ネイティブライブラリ FFI（`@cap.grant(ffi)`）＆ 信頼境界の明示（`P-2`）**:
+  - `cap.ffi_open`, `cap.ffi_sym`, `cap.ffi_call_u64`, `cap.ffi_close`（`CapOpId 103..106`, `kCapFfi`）を Stage 0（`src/jot_ir.hpp`, `src/jot_cap_io.hpp`, `src/jot_hybrid_verify.hpp`, `src/jot_aot_exe_runtime.hpp`）および純 `.jots` ツール群（`tools/build/`, `tools/verify/`, `tools/hybrid/`）へ一貫実装。世代番号付きハンドル管理・`ffi_close` 時の派生シンボル自動無効化（クローズ後呼び出しを `cap.bad_handle` で拒否）・サンドボックス相対パス検査・再入ガードを完備。
+  - Stage 0 `jot run` で Windows（`LoadLibraryA`/`GetProcAddress`/`FreeLibrary`）および Linux（`dlopen`/`dlsym`/`dlclose`）の実機実行に対応。さらにスタンドアロンゼロ libc `pe-exe`（`DISPATCH_EXT2_WIN` / `emit_dispatch_v048`）でもライブ DLL 呼び出しを実装（静的ゼロ libc `elf-exe` はフェイルクローズ `kErrFfiDenied`）。
+  - 全検証器（`jot verify`, `jotverify`, `jothybrid`）で `@cap.grant(ffi)` 付与ユニットに対し `[trust] UNTRUSTED FFI BOUNDARY`（テキスト）および `"trust_boundary":"untrusted_ffi"`（JSON）を明示出力。
+- **敵対的 Suite 105（全 105 スイート）**:
+  - Stage 0・純 `.jots` 双方で `T-1`・`P-2`（ライブ `.dll`/`.so` ロード＆クローズ後拒否含む）を検証する **Suite 105**（Windows 20 項目 / Linux 17 項目）を追加。Windows MSVC（`/W4 /WX` 警告 0）・Linux GCC 14.3（`-Wall -Wextra -Werror` 警告 0）・Stage 1 不動点（`pe-exe: f0993d0b...`, `elf-exe: b4d20445...`）・14 スイート `bootstrap_pure.{ps1,sh}` 全 PASS を確認。
+
+---
+
 ## [v0.4.7] - 2026-12-29 — Stage B1: 純 `.jots` `mmap`/`atomic` AOT・標準ライブラリ同梱（`-I`/`std/`）・引数個数/数値診断統一・シンボル `urem` 補題＆ループ無し/未使用関数対応
 
 `v0.4.7` では Stage B1 の開発体験・自己完結性マイルストーン（**`P-1(mmap)`・`P-3`・`T-2`・`T-3`・`T-4`**）を Stage 0 および純 `.jots` 自己ホストツール群の双方で実装・検証しました。

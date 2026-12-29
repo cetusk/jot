@@ -150,6 +150,7 @@ struct ExeConfig {
     uint64_t ext_ops_v016 = 0;               // v0.1.6: bit k - 77 set: the unit uses CapOpId k (77..82: mmap + atomic)
     uint64_t ext_ops_v033 = 0;               // v0.3.3: bit k - 94 set: the unit uses CapOpId k (94..101: standalone io_ring)
     uint64_t ext_ops_v038 = 0;               // v0.3.8: bit k - 72 set: the unit uses CapOpId k (72..76: standalone win/audio)
+    uint64_t ext_ops_v048 = 0;               // v0.4.8: bit k - 103 set: the unit uses CapOpId k (103..106: dynamic FFI)
     uint64_t hal_ops_v024 = 0;               // v0.2.4: bit 0 = kOpHalBlkRw, bit 1 = kOpHalFbBlit (zero impact on earlier kernels)
     uint64_t max_io_ops = kMaxIoOps;         // ExeConst quotas (jot build --max-io-ops / --max-io-mb; UINT64_MAX: unlimited)
     uint64_t max_io_bytes = kMaxIoBytes;
@@ -176,6 +177,7 @@ struct ExeConfig {
     uint32_t ro_v016 = 0;                  // v0.1.6: .rodata offset of its ExeConstV016 (ext_ops_v016 != 0)
     uint32_t ro_v033 = 0;                  // v0.3.3: .rodata offset of its ExeConstV033 (ext_ops_v033 != 0)
     uint32_t ro_v038 = 0;                  // v0.3.8: .rodata offset of its ExeConstV038 (ext_ops_v038 != 0)
+    uint32_t ro_v048 = 0;                  // v0.4.8: .rodata offset of its ExeConstV048 (ext_ops_v048 != 0)
     // Phase 4.5 §3: cap.parallel_for runs on a persistent worker pool (PoolState after ExtState, kWinImportsPool). Phase 4.5B:
     // the Stage 1 DISPATCH_EXT_* blobs carry the same pool (stage1_ext_config), so every extended Stage 1 image has it too.
     bool persistent_pool = true;
@@ -602,6 +604,48 @@ inline constexpr uint64_t allowed_v038_ops(uint32_t granted_caps) noexcept {
 }
 static_assert(allowed_v038_ops(kCapWin) == 0x1Fu && allowed_v038_ops(kCapStdio) == 0u);
 
+// ---- v0.4.8: standalone zero-libc dynamic FFI cap.ffi_{open,sym,call_u64,close} (103..106), emit_dispatch_v048 -------------
+inline constexpr uint32_t kV048LibSlots = 16;
+inline constexpr uint32_t kV048SymSlots = 64;
+struct V048Lib {
+    uint64_t live;    // +0   0 = free, 1 = occupied
+    uint64_t closes;  // +8   generation = closes + 1
+    uint64_t hmod;    // +16  Win32 HMODULE
+    uint64_t pad;     // +24
+};
+static_assert(sizeof(V048Lib) == 32);
+struct V048Sym {
+    uint64_t live;      // +0   0 = free, 1 = occupied
+    uint64_t closes;    // +8   generation = closes + 1
+    uint64_t fn;        // +16  resolved C ABI function pointer
+    uint64_t lib_slot;  // +24  1..kV048LibSlots
+    uint64_t lib_gen;   // +32  lib generation when resolved
+    uint64_t pad[3];    // +40..+63
+};
+static_assert(sizeof(V048Sym) == 64);
+struct V048State {
+    V048Lib libs[kV048LibSlots];  // 512 B
+    V048Sym syms[kV048SymSlots];  // 4096 B
+    uint64_t free_lib_fn;         // cached kernel32!FreeLibrary
+    uint64_t args[6];             // 48 B
+    uint8_t path[4104];           // NUL-terminated library path (<= 4095 B)
+    uint8_t sym[264];             // NUL-terminated symbol name (<= 256 B)
+};
+static_assert(std::is_standard_layout_v<V048State> && sizeof(V048State) % 8 == 0);
+struct ExeConstV048 {
+    uint64_t allowed_ops = 0;  // bit k - 103 set: image uses CapOpId k (103..106) and kCapFfi granted
+    uint64_t reserved = 0;
+};
+static_assert(sizeof(ExeConstV048) == 16);
+inline constexpr uint64_t allowed_v048_ops(uint32_t granted_caps) noexcept {
+    uint64_t m = 0;
+    for (uint32_t op = kOpFfiOpen; op <= kOpFfiClose; ++op) {
+        if ((required_cap_bit(op) & granted_caps) != 0) m |= uint64_t(1) << (op - kOpFfiOpen);
+    }
+    return m;
+}
+static_assert(allowed_v048_ops(kCapFfi) == 0x0Fu && allowed_v048_ops(kCapStdio) == 0u);
+
 // ---- Phase 4.5 §3: the persistent cap.parallel_for pool (an extended image with cfg.persistent_pool) ----------------------
 // PoolState follows ExtState (64-byte aligned). The workspace (kParallelMaxThreads blocks of kParallelBlockBytes, mapped once)
 // keeps one block per worker: the Phase 4.4B fields {entry, begin, end, In, Out, extra, &ctx, result, tid, mxcsr} plus
@@ -635,7 +679,7 @@ inline constexpr uint32_t kFutexWaitPrivate = 128, kFutexWakePrivate = 129;
 // (Windows --sandbox) NtState | (Phase 4.10C: operations 64..71) HiState
 struct Layout {
     uint32_t state_at = kStateAt, tokens_at = kTokensAt, ext_at = 0, bytes = 0, pool_at = 0, nt_at = 0, hi_at = 0, v016_at = 0,
-             v033_at = 0, v038_at = 0;
+             v033_at = 0, v038_at = 0, v048_at = 0;
 };
 // `wide` (Phase 4.4.5): a parameter index >= 7 lives in the KernelCtxExt tail (ctx + 320 + 8k), so CapRuntimeState moves past
 // it exactly as in an extended image; a non-extended unit with <= 7 parameters keeps the 320-byte layout byte for byte.
@@ -689,6 +733,10 @@ inline Layout exe_layout(Os os, const ExeConfig& cfg) noexcept {
     if (cfg.ext_ops_v038 != 0) {
         L.v038_at = (L.bytes + 63u) & ~63u;
         L.bytes = L.v038_at + uint32_t(sizeof(V038State));
+    }
+    if (cfg.ext_ops_v048 != 0) {
+        L.v048_at = (L.bytes + 63u) & ~63u;
+        L.bytes = L.v048_at + uint32_t(sizeof(V048State));
     }
     return L;
 }
@@ -10979,6 +11027,406 @@ inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         a.bytes(std::string_view("StretchDIBits\0", 14));
     }
 }
+
+// =====================================================================================================================
+// v0.4.8: standalone zero-libc dynamic FFI dispatcher for cap.ffi_{open,sym,call_u64,close} (103..106)
+// Windows pe-exe: live kernel32!LoadLibraryA / GetProcAddress / FreeLibrary + direct Win64 C ABI call.
+// Linux static zero-libc elf-exe: clean fail-closed kErrFfiDenied (use Stage 0 `jot run` for Linux dlopen).
+// Placed in front of emit_dispatch_v038 ONLY when cfg.ext_ops_v048 != 0 (zero byte impact on non-FFI binaries).
+// =====================================================================================================================
+inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label next_disp) {
+    static constexpr Reg kSaved[8] = {rbx, rbp, rsi, rdi, r12, r13, r14, r15};
+    static constexpr int32_t kFrame = 136;
+    const Layout L = exe_layout(os, cfg);
+    const LayoutScope scope(L);
+    const bool win = os == Os::Windows;
+    const auto has = [&](uint32_t op) { return ((cfg.ext_ops_v048 >> (op - kOpFfiOpen)) & 1u) != 0; };
+    const auto fs = [&](size_t field, int index = -1, int scale = 8) { return M{rbx, int32_t(L.v048_at + field), index, scale}; };
+    const auto xs = [&](size_t field, int index = -1, int scale = 1) { return M{rbx, int32_t(L.ext_at + field), index, scale}; };
+    const auto at = [](Reg r, size_t field) { return M{r, int32_t(field)}; };
+    using S = V048State;
+    using Lib = V048Lib;
+    using SymE = V048Sym;
+    const auto cmp_j = [&](Reg r, int32_t v, CC c, Asm::Label to) {
+        a.alu(Alu::Cmp, r, v);
+        a.jcc(c, to);
+    };
+    const auto zero_j = [&](Reg r, Asm::Label to) {
+        a.test(r, r);
+        a.jcc(CC::E, to);
+    };
+    const auto false_j = [&](Asm::Label to) {
+        a.test32(rax, rax);
+        a.jcc(CC::E, to);
+    };
+
+    std::array<Asm::Label, kCapErrKindCount> fail_k{};
+    std::array<bool, kCapErrKindCount> fail_used{};
+    const auto fail_as = [&](uint32_t kind) {
+        if (!fail_used[kind]) fail_k[kind] = a.label();
+        fail_used[kind] = true;
+        return fail_k[kind];
+    };
+    const Asm::Label done = a.label(), leave = a.label(), record = a.label(), out = a.label(),
+                     bounds = a.label(), find_lib = a.label(), find_sym = a.label();
+    const Asm::Label invalid = fail_as(kErrInvalidArg);
+    const Asm::Label bad_handle = fail_as(kErrBadHandle);
+    const Asm::Label ffi_denied = fail_as(kErrFfiDenied);
+
+    // ---- entry: ecx = op id, rdx = &KernelCtx -----------------------------------------------------------------------
+    a.lea(rax, M{rcx, -int32_t(kOpFfiOpen)});
+    a.mov32(rax, rax);
+    cmp_j(rax, int32_t(kOpFfiClose - kOpFfiOpen), CC::A, next_disp);
+    for (Reg r : kSaved) a.push(r);
+    a.alu(Alu::Sub, rsp, kFrame);
+    a.lea(rbx, Sym::Data, kCtxAt);
+    a.mov32(rbp, rax);
+
+    // 1. Validate KernelCtx & shadow region bounds
+    const Asm::Label bad_context = fail_as(kErrBadContext);
+    a.alu(Alu::Cmp, rdx, rbx);
+    a.jcc(CC::NE, bad_context);
+    a.lea(rax, st(0));
+    a.alu(Alu::Cmp, rax, M{rbx, kCapCtxAt});
+    a.jcc(CC::NE, bad_context);
+    a.load32(rax, M{rbx, kCountAt});
+    a.alu(Alu::Cmp, rax, st(offsetof(CapRuntimeState, region_count)));
+    a.jcc(CC::NE, bad_context);
+    {
+        a.imm(rcx, 0);
+        const Asm::Label loop = a.here();
+        a.load(rax, M{rbx, kBoundsAt, rcx, 8});
+        a.alu(Alu::Cmp, rax, st(offsetof(CapRuntimeState, shadow), rcx));
+        a.jcc(CC::NE, bad_context);
+        a.inc(rcx);
+        cmp_j(rcx, int32_t(3 * abi::kKernelCtxMaxRegions), CC::B, loop);
+    }
+
+    // 2. Permission check (ExeConstV048::allowed_ops)
+    a.lea(r11, Sym::Ro, cfg.ro_v048);
+    a.bt(at(r11, offsetof(ExeConstV048, allowed_ops)), rbp);
+    a.jcc(CC::AE, fail_as(kErrPermissionDenied));
+
+    // 3. Operation quota
+    a.lea(r11, Sym::Ro, cfg.ro_const);
+    a.load(rax, st(offsetof(CapRuntimeState, io_ops)));
+    a.alu(Alu::Cmp, rax, at(r11, offsetof(ExeConst, max_io_ops)));
+    a.jcc(CC::AE, fail_as(kErrQuotaExceeded));
+    a.inc(rax);
+    a.store(st(offsetof(CapRuntimeState, io_ops)), rax);
+    if (win) a.clear_teb_last_error();
+
+    // Snapshot all 6 capability arguments into V048State::args[0..5]
+    for (size_t k = 0; k < 6; ++k) {
+        a.load(rax, M{rbx, abi::cap_arg_offset(k)});
+        a.store(fs(offsetof(S, args) + 8 * k), rax);
+    }
+
+    if (!win) {
+        // Static zero-libc Linux ELF has no dynamic linker; fail closed cleanly.
+        a.jmp(ffi_denied);
+    } else {
+        std::array<Asm::Label, kOpFfiClose - kOpFfiOpen + 1> op{};
+        for (uint32_t k = kOpFfiOpen; k <= kOpFfiClose; ++k) {
+            op[k - kOpFfiOpen] = a.label();
+            if (has(k)) cmp_j(rbp, int32_t(k - kOpFfiOpen), CC::E, op[k - kOpFfiOpen]);
+        }
+        a.jmp(fail_as(kErrPermissionDenied));
+
+        const auto check_buf = [&](Reg p, Reg n, bool writable) {
+            a.mov(rdi, p);
+            a.mov(rsi, n);
+            a.imm(rdx, writable ? 1 : 0);
+            a.call(bounds);
+            false_j(fail_as(kErrBufferBounds));
+        };
+
+        // ===================================================================== cap.ffi_open (103)
+        // args: (Path, path_len) -> lib_handle
+        if (has(kOpFfiOpen)) {
+            a.bind(op[0]);
+            a.load(r12, fs(offsetof(S, args) + 0));
+            a.load(r13, fs(offsetof(S, args) + 8));
+            zero_j(r13, invalid);
+            cmp_j(r13, int32_t(kProcPathMax), CC::A, invalid);
+            check_buf(r12, r13, false);
+            // Copy path, reject embedded NUL
+            {
+                const Asm::Label cloop = a.label(), cdone = a.label();
+                a.imm(rcx, 0);
+                a.bind(cloop);
+                a.alu(Alu::Cmp, rcx, r13);
+                a.jcc(CC::AE, cdone);
+                a.load8(rax, M{r12, 0, rcx, 1});
+                zero_j(rax, invalid);
+                a.store8(fs(offsetof(S, path), rcx, 1), rax);
+                a.inc(rcx);
+                a.jmp(cloop);
+                a.bind(cdone);
+                a.imm(rax, 0);
+                a.store8(fs(offsetof(S, path), rcx, 1), rax);
+            }
+            // Find free V048Lib slot
+            const Asm::Label slot_ok = a.label(), slot_loop = a.label();
+            a.imm(rcx, 0);
+            a.lea(rsi, fs(offsetof(S, libs)));
+            a.bind(slot_loop);
+            a.load(rax, at(rsi, offsetof(Lib, live)));
+            zero_j(rax, slot_ok);
+            a.alu(Alu::Add, rsi, int32_t(sizeof(Lib)));
+            a.inc(rcx);
+            cmp_j(rcx, int32_t(kV048LibSlots), CC::B, slot_loop);
+            a.jmp(fail_as(kErrQuotaExceeded));
+
+            a.bind(slot_ok);
+            a.mov(r14, rsi);  // &V048Lib
+            a.mov(r15, rcx);  // slot idx 0..15
+            a.lea(rcx, fs(offsetof(S, path)));
+            a.call_iat(kLoadLibraryA);
+            zero_j(rax, ffi_denied);
+            a.store_imm(at(r14, offsetof(Lib, live)), 1);
+            a.store(at(r14, offsetof(Lib, hmod)), rax);
+            a.load(rax, at(r14, offsetof(Lib, closes)));
+            a.inc(rax);
+            a.shl(rax, kCapHandleGenShift);
+            a.inc(r15);
+            a.alu(Alu::Or, rax, r15);
+            a.jmp(leave);
+        }
+
+        // ===================================================================== cap.ffi_sym (104)
+        // args: (lib_handle, Sym, sym_len) -> sym_handle
+        if (has(kOpFfiSym)) {
+            a.bind(op[1]);
+            a.load(r12, fs(offsetof(S, args) + 8));   // Sym ptr
+            a.load(r13, fs(offsetof(S, args) + 16));  // sym_len
+            zero_j(r13, invalid);
+            cmp_j(r13, int32_t(kFfiSymNameMax), CC::A, invalid);
+            check_buf(r12, r13, false);
+            a.load(rdi, fs(offsetof(S, args) + 0));
+            a.call(find_lib);
+            zero_j(rax, bad_handle);
+            a.mov(r14, rax);  // &V048Lib
+            // Copy symbol name, reject embedded NUL
+            {
+                const Asm::Label cloop = a.label(), cdone = a.label();
+                a.imm(rcx, 0);
+                a.bind(cloop);
+                a.alu(Alu::Cmp, rcx, r13);
+                a.jcc(CC::AE, cdone);
+                a.load8(rax, M{r12, 0, rcx, 1});
+                zero_j(rax, invalid);
+                a.store8(fs(offsetof(S, sym), rcx, 1), rax);
+                a.inc(rcx);
+                a.jmp(cloop);
+                a.bind(cdone);
+                a.imm(rax, 0);
+                a.store8(fs(offsetof(S, sym), rcx, 1), rax);
+            }
+            // Find free V048Sym slot
+            const Asm::Label slot_ok = a.label(), slot_loop = a.label();
+            a.imm(rcx, 0);
+            a.lea(rsi, fs(offsetof(S, syms)));
+            a.bind(slot_loop);
+            a.load(rax, at(rsi, offsetof(SymE, live)));
+            zero_j(rax, slot_ok);
+            a.alu(Alu::Add, rsi, int32_t(sizeof(SymE)));
+            a.inc(rcx);
+            cmp_j(rcx, int32_t(kV048SymSlots), CC::B, slot_loop);
+            a.jmp(fail_as(kErrQuotaExceeded));
+
+            a.bind(slot_ok);
+            a.mov(r12, rsi);  // &V048Sym
+            a.mov(r15, rcx);  // sym slot idx 0..63
+            a.load(rcx, at(r14, offsetof(Lib, hmod)));
+            a.lea(rdx, fs(offsetof(S, sym)));
+            a.call_iat(kGetProcAddress);
+            zero_j(rax, ffi_denied);
+            a.store_imm(at(r12, offsetof(SymE, live)), 1);
+            a.store(at(r12, offsetof(SymE, fn)), rax);
+            // Store lib_slot (1..16) and lib_gen (closes + 1)
+            a.load(rcx, fs(offsetof(S, args) + 0));
+            a.alu(Alu::And, rcx, 0xFFFF);
+            a.store(at(r12, offsetof(SymE, lib_slot)), rcx);
+            a.load(rcx, at(r14, offsetof(Lib, closes)));
+            a.inc(rcx);
+            a.store(at(r12, offsetof(SymE, lib_gen)), rcx);
+            // Return sym_handle
+            a.load(rax, at(r12, offsetof(SymE, closes)));
+            a.inc(rax);
+            a.shl(rax, kCapHandleGenShift);
+            a.inc(r15);
+            a.alu(Alu::Or, rax, r15);
+            a.jmp(leave);
+        }
+
+        // ===================================================================== cap.ffi_call_u64 (105)
+        // args: (sym_handle, a0, a1, a2, a3) -> u64
+        if (has(kOpFfiCallU64)) {
+            a.bind(op[2]);
+            a.load(rdi, fs(offsetof(S, args) + 0));
+            a.call(find_sym);
+            zero_j(rax, bad_handle);
+            a.mov(r14, rax);  // &V048Sym
+            // Verify parent lib is still live with matching generation
+            a.load(rcx, at(r14, offsetof(SymE, lib_slot)));
+            a.lea(rdx, M{rcx, -1});
+            cmp_j(rdx, int32_t(kV048LibSlots), CC::AE, bad_handle);
+            a.shl(rdx, 5);  // sizeof(V048Lib) == 32
+            a.lea(rsi, fs(offsetof(S, libs)));
+            a.alu(Alu::Add, rsi, rdx);
+            a.load(rcx, at(rsi, offsetof(Lib, live)));
+            zero_j(rcx, bad_handle);
+            a.load(rcx, at(rsi, offsetof(Lib, closes)));
+            a.inc(rcx);
+            a.alu(Alu::Cmp, rcx, at(r14, offsetof(SymE, lib_gen)));
+            a.jcc(CC::NE, bad_handle);
+            // Call fn(a0, a1, a2, a3) under Win64 C ABI (rsp is 16B-aligned with 136 B frame >= 32 B shadow)
+            a.load(rcx, fs(offsetof(S, args) + 8));
+            a.load(rdx, fs(offsetof(S, args) + 16));
+            a.load(r8, fs(offsetof(S, args) + 24));
+            a.load(r9, fs(offsetof(S, args) + 32));
+            a.call_mem(at(r14, offsetof(SymE, fn)));
+            a.jmp(leave);
+        }
+
+        // ===================================================================== cap.ffi_close (106)
+        // args: (lib_handle) -> 0
+        if (has(kOpFfiClose)) {
+            a.bind(op[3]);
+            const Asm::Label have_fl = a.label(), skip_fl = a.label(), inv_loop = a.label(), inv_next = a.label(),
+                             dll_k = a.label(), fn_fl = a.label();
+            a.load(rdi, fs(offsetof(S, args) + 0));
+            a.call(find_lib);
+            zero_j(rax, bad_handle);
+            a.mov(r14, rax);  // &V048Lib
+            a.load(r12, fs(offsetof(S, args) + 0));
+            a.alu(Alu::And, r12, 0xFFFF);  // lslot (1..16)
+            a.load(r13, at(r14, offsetof(Lib, closes)));
+            a.inc(r13);                    // closing_gen
+            // Invalidate all V048Sym referencing (r12, r13)
+            a.imm(rcx, 0);
+            a.lea(rsi, fs(offsetof(S, syms)));
+            a.bind(inv_loop);
+            a.load(rax, at(rsi, offsetof(SymE, live)));
+            zero_j(rax, inv_next);
+            a.alu(Alu::Cmp, r12, at(rsi, offsetof(SymE, lib_slot)));
+            a.jcc(CC::NE, inv_next);
+            a.alu(Alu::Cmp, r13, at(rsi, offsetof(SymE, lib_gen)));
+            a.jcc(CC::NE, inv_next);
+            a.store_imm(at(rsi, offsetof(SymE, live)), 0);
+            a.store_imm(at(rsi, offsetof(SymE, fn)), 0);
+            a.load(rax, at(rsi, offsetof(SymE, closes)));
+            a.inc(rax);
+            a.store(at(rsi, offsetof(SymE, closes)), rax);
+            a.bind(inv_next);
+            a.alu(Alu::Add, rsi, int32_t(sizeof(SymE)));
+            a.inc(rcx);
+            cmp_j(rcx, int32_t(kV048SymSlots), CC::B, inv_loop);
+
+            // Lazily resolve kernel32!FreeLibrary
+            a.load(rax, fs(offsetof(S, free_lib_fn)));
+            a.test(rax, rax);
+            a.jcc(CC::NE, have_fl);
+            a.lea(rcx, dll_k);
+            a.call_iat(kLoadLibraryA);
+            zero_j(rax, skip_fl);
+            a.mov(rcx, rax);
+            a.lea(rdx, fn_fl);
+            a.call_iat(kGetProcAddress);
+            zero_j(rax, skip_fl);
+            a.store(fs(offsetof(S, free_lib_fn)), rax);
+            a.bind(have_fl);
+            a.load(rcx, at(r14, offsetof(Lib, hmod)));
+            a.call_mem(fs(offsetof(S, free_lib_fn)));
+            a.bind(skip_fl);
+            a.store_imm(at(r14, offsetof(Lib, hmod)), 0);
+            a.store_imm(at(r14, offsetof(Lib, live)), 0);
+            a.load(rax, at(r14, offsetof(Lib, closes)));
+            a.inc(rax);
+            a.store(at(r14, offsetof(Lib, closes)), rax);
+            a.jmp(done);
+            a.bind(dll_k);
+            a.bytes(std::string_view("kernel32.dll\0", 13));
+            a.bind(fn_fl);
+            a.bytes(std::string_view("FreeLibrary\0", 12));
+        }
+    }
+
+    // ---- exit paths & helpers ---------------------------------------------------------------------------------------
+    a.bind(done);
+    a.imm(rax, 0);
+    a.bind(leave);
+    a.imm(rcx, 0);
+    a.jmp(out);
+    for (uint32_t k = 0; k < kCapErrKindCount; ++k) {
+        if (!fail_used[k]) continue;
+        a.bind(fail_k[k]);
+        a.imm(rcx, cap_err_pack(k, 0));
+        a.jmp(record);
+    }
+    a.bind(record);
+    a.imm(rax, UINT64_MAX);
+    a.bind(out);
+    a.store(xs(offsetof(ExtState, last_error)), rcx);
+    a.alu(Alu::Add, rsp, kFrame);
+    for (size_t i = std::size(kSaved); i-- > 0;) a.pop(kSaved[i]);
+    a.ret();
+
+    emit_bounds(a, cfg, bounds, kFrame);
+
+    // find_lib(rdi = handle) -> rax = &V048Lib or 0
+    a.bind(find_lib);
+    {
+        const Asm::Label none = a.label();
+        a.mov(rax, rdi);
+        a.alu(Alu::And, rax, 0xFFFF);
+        a.lea(rcx, M{rax, -1});
+        cmp_j(rcx, int32_t(kV048LibSlots), CC::AE, none);
+        a.shl(rcx, 5);  // sizeof(V048Lib) == 32
+        a.lea(rsi, fs(offsetof(S, libs)));
+        a.alu(Alu::Add, rsi, rcx);
+        a.load(rcx, M{rsi, 0});
+        zero_j(rcx, none);
+        a.load(rcx, M{rsi, 8});
+        a.inc(rcx);
+        a.shl(rcx, kCapHandleGenShift);
+        a.alu(Alu::Or, rcx, rax);
+        a.alu(Alu::Cmp, rcx, rdi);
+        a.jcc(CC::NE, none);
+        a.mov(rax, rsi);
+        a.ret();
+        a.bind(none);
+        a.imm(rax, 0);
+        a.ret();
+    }
+
+    // find_sym(rdi = handle) -> rax = &V048Sym or 0
+    a.bind(find_sym);
+    {
+        const Asm::Label none = a.label();
+        a.mov(rax, rdi);
+        a.alu(Alu::And, rax, 0xFFFF);
+        a.lea(rcx, M{rax, -1});
+        cmp_j(rcx, int32_t(kV048SymSlots), CC::AE, none);
+        a.shl(rcx, 6);  // sizeof(V048Sym) == 64
+        a.lea(rsi, fs(offsetof(S, syms)));
+        a.alu(Alu::Add, rsi, rcx);
+        a.load(rcx, M{rsi, 0});
+        zero_j(rcx, none);
+        a.load(rcx, M{rsi, 8});
+        a.inc(rcx);
+        a.shl(rcx, kCapHandleGenShift);
+        a.alu(Alu::Or, rcx, rax);
+        a.alu(Alu::Cmp, rcx, rdi);
+        a.jcc(CC::NE, none);
+        a.mov(rax, rsi);
+        a.ret();
+        a.bind(none);
+        a.imm(rax, 0);
+        a.ret();
+    }
+}
 #endif  // JOT_GENESIS_ONLY: operations 64..71
 
 // ---- the whole .text: _start | __jot_cap_dispatch | 64-byte aligned verified body -------------------------------------------
@@ -11004,6 +11452,12 @@ inline ExeText build_text(Os os, const ExeConfig& cfg, std::span<const uint8_t> 
         a.bind(dispatch);
         T.dispatch_off = a.b.size();
 #ifndef JOT_GENESIS_ONLY
+        if (cfg.ext_ops_v048 != 0) {  // v0.4.8: standalone zero-libc dynamic FFI (103..106)
+            const Asm::Label next = a.label();
+            emit_dispatch_v048(a, os, cfg, next);
+            a.align(16);
+            a.bind(next);
+        }
         if (cfg.ext_ops_v038 != 0) {  // v0.3.8: standalone zero-libc cap.win_* (72..76: Win32 GDI / Linux FB & Audio)
             const Asm::Label next = a.label();
             emit_dispatch_v038(a, os, cfg, next);

@@ -332,14 +332,15 @@ struct DiagAttrCtx {
     std::filesystem::path entry;
     const CompiledKernel* kernel = nullptr;  // x86-64: a finding at a pc takes the source line of the provenance entry there
     const std::vector<FunctionSpan>* spans = nullptr;  //   and the @fn whose span holds it
+    const aot::JotMap* map = nullptr;                  // v0.4.8 (T-1): optional external JOT-MAP/1 PC attribution table
 };
 inline DiagAttrCtx g_diag_ctx;
 struct DiagAttribution {
     DiagAttrCtx prev;
     DiagAttribution(const UnitIR& ir, const std::filesystem::path& entry, const CompiledKernel* kernel = nullptr,
-                    const std::vector<FunctionSpan>* spans = nullptr)
+                    const std::vector<FunctionSpan>* spans = nullptr, const aot::JotMap* map = nullptr)
         : prev(g_diag_ctx) {
-        g_diag_ctx = DiagAttrCtx{&ir, entry, kernel, spans};
+        g_diag_ctx = DiagAttrCtx{&ir, entry, kernel, spans, map};
     }
     ~DiagAttribution() { g_diag_ctx = prev; }
     DiagAttribution(const DiagAttribution&) = delete;
@@ -386,6 +387,27 @@ inline Diagnostic attributed(const Diagnostic& d) {
         if (best != nullptr && best->src_line != 0) {
             x.line = best->src_line;
             x.file = best->src_file_id < k->src_files.size() ? k->src_files[best->src_file_id] : std::string();
+        }
+    }
+    if (const aot::JotMap* mp = g_diag_ctx.map; mp != nullptr && x.pc >= 0 && (x.line == 0 || x.fn.empty())) {
+        if (x.fn.empty()) {
+            for (const aot::JotMapFn& f : mp->fns) {
+                if (uint64_t(x.pc) >= f.offset && uint64_t(x.pc) - f.offset < f.size && f.name != kCapGateSpanName) {
+                    x.fn = f.name;
+                    break;
+                }
+            }
+        }
+        if (x.line == 0) {
+            const aot::JotMapRow* best = nullptr;
+            for (const aot::JotMapRow& r : mp->rows) {
+                if (r.pc > uint64_t(x.pc)) break;
+                if (r.line != 0 || best == nullptr || best->line == 0) best = &r;
+            }
+            if (best != nullptr && best->line != 0) {
+                x.line = best->line;
+                x.file = best->file_id < mp->files.size() ? mp->files[best->file_id] : std::string();
+            }
         }
     }
     if (g_diag_ctx.ir != nullptr && x.line == 0) {
@@ -1035,6 +1057,7 @@ inline std::string pipeline_json(const Pipeline& P, const HybridRun* H = nullptr
         .add("provenance_count", jnum(uint64_t(P.kernel.provenance.size())))
         .add("provenance_matches_tcb", jbool(P.provenance_ok))
         .add("mnemonic_agreement", jnum(uint64_t(P.mnemonic_agree)))
+        .add("trust_boundary", jstr((P.irc.contract.granted_caps & kCapFfi) != 0 ? "untrusted_ffi" : "certified"))
         .add("diagnostics_count", jnum(uint64_t(diags.size())))
         .add("diagnostics", diagnostics_json(diags));
     if (P.cert.rt.any()) {  // Phase 4.1A (absent for every other unit)

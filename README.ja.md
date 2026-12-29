@@ -202,7 +202,8 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 | `parallel` | `cap.parallel_for`, `cap.atomic_add`, `cap.atomic_cas` | ○ / ○ | ○ | ○ | — |
 | `win` | `cap.win_{open,present,poll_event,close,audio_write}`（Win32 GDI / Linux FB・音声 / ヘッドレス） | ○ / ○ | ○ | ○ | — |
 | `mmap` | `cap.mmap_{open_ro,size,read,close}`（ゼロコピー読取専用マッピング） | ○ / ○ | ○ | ○ | — |
-| `proc`, `exec`, `ffi` | 子プロセス起動・署名検証済みコード読込・ホスト FFI | ○ / ○ | ○ | ○ | — |
+| `proc`, `exec` | 子プロセス起動・署名検証済みコード読込 | ○ / ○ | ○ | ○ | — |
+| `ffi` | `cap.ffi_{open,sym,call_u64,close}`＋ホスト FFI（`UNTRUSTED FFI BOUNDARY` 明示） | ○ / ○（`LoadLibraryA` / `dlopen`） | ○（`LoadLibraryA`） | フェイルクローズ（静的ゼロ libc） | — |
 | `watchdog` | 協調デッドライン監視（`cap.watchdog_poll`） | ○ / ○ | ○ | ○ | ○ |
 | `serial`, `irq`, `mmio` | フリースタンディング HAL（`cap.hal_*`, VirtIO DMA, PS/2, VBE LFB） | — | — | — | ○ |
 | `gpu` | GPU PTX / Vulkan コンピュート（`--arch ptx` / `--arch spirv`） | ○ / ○ | PTX/SPIR-V コンパイル（`jotc_ptx` / `jotc_spirv`） | PTX/SPIR-V コンパイル（`jotc_ptx` / `jotc_spirv`） | — |

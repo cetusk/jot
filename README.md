@@ -202,7 +202,8 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 | `parallel` | `cap.parallel_for`, `cap.atomic_add`, `cap.atomic_cas` | Yes / Yes | Yes | Yes | — |
 | `win` | `cap.win_{open,present,poll_event,close,audio_write}` (Win32 GDI / Linux FB & Audio / headless) | Yes / Yes | Yes | Yes | — |
 | `mmap` | `cap.mmap_{open_ro,size,read,close}` (zero-copy read-only mappings) | Yes / Yes | Yes | Yes | — |
-| `proc`, `exec`, `ffi` | Child processes, sealed code loading, host FFI slots | Yes / Yes | Yes | Yes | — |
+| `proc`, `exec` | Child processes, sealed code loading | Yes / Yes | Yes | Yes | — |
+| `ffi` | `cap.ffi_{open,sym,call_u64,close}` + host FFI slots (marks `UNTRUSTED FFI BOUNDARY`) | Yes / Yes (`LoadLibraryA` / `dlopen`) | Yes (`LoadLibraryA`) | Fail-closed (static zero-libc) | — |
 | `watchdog` | Cooperative deadline polling (`cap.watchdog_poll`) | Yes / Yes | Yes | Yes | Yes |
 | `serial`, `irq`, `mmio` | Freestanding HAL (`cap.hal_*`, VirtIO DMA, PS/2, VBE LFB) | — | — | — | Yes |
 | `gpu` | Host GPU PTX / Vulkan compute dispatch (`--arch ptx` / `--arch spirv`) | Yes / Yes | PTX/SPIR-V compile (`jotc_ptx` / `jotc_spirv`) | PTX/SPIR-V compile (`jotc_ptx` / `jotc_spirv`) | — |

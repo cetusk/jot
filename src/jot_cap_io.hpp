@@ -54,6 +54,7 @@
 #pragma comment(lib, "ws2_32.lib")
 #else
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
@@ -454,6 +455,19 @@ struct CapResources {
     std::array<cap_detail::GpuBuffer, kGpuBufSlots> gpu_bufs{};
     // v0.2.8: zero-libc kernel async I/O rings (Linux io_uring / Windows IOCP)
     std::array<cap_detail::IoRingSlot, cap_detail::kIoRingSlots> io_rings{};
+    // v0.4.8: dynamic native library FFI handles (@cap.grant(ffi))
+    struct FfiLib {
+        void* h = nullptr;
+        uint64_t gen = 1;
+    };
+    struct FfiSym {
+        FfiFn fn = nullptr;
+        uint32_t lib_slot = 0;
+        uint64_t lib_gen = 0;
+        uint64_t gen = 1;
+    };
+    std::array<FfiLib, kFfiLibSlots> ffi_libs{};
+    std::array<FfiSym, kFfiSymSlots> ffi_syms{};
     uint64_t gpu_bytes = 0;
     uint64_t alloc_bytes = 0;  // committed bytes (whole pages) over every live arena
     CapResources() {
@@ -502,6 +516,23 @@ struct CapResources {
         for (cap_detail::MmapView& mm : mmaps) mm.close();
         for (cap_detail::GpuBuffer& g : gpu_bufs) g.free_slot();
         for (cap_detail::IoRingSlot& r : io_rings) r.close();
+        for (FfiSym& s : ffi_syms) {
+            s.fn = nullptr;
+            s.lib_slot = 0;
+            s.lib_gen = 0;
+            ++s.gen;
+        }
+        for (FfiLib& l : ffi_libs) {
+            if (l.h != nullptr) {
+#ifdef _WIN32
+                FreeLibrary(static_cast<HMODULE>(l.h));
+#else
+                ::dlclose(l.h);
+#endif
+                l.h = nullptr;
+                ++l.gen;
+            }
+        }
         gpu_bytes = 0;
         alloc_bytes = 0;
     }
@@ -2394,6 +2425,108 @@ inline uint64_t dispatch_hi(CapContext& c, uint32_t op_id, const std::array<uint
                 ++c.telemetry.io_ring_ops;
                 ++c.telemetry.io_ring_fixed_ops;
                 return 1;
+            }
+            // ---- v0.4.8: dynamic native library FFI (@cap.grant(ffi), explicit untrusted boundary) -----------------
+            case kOpFfiOpen: {  // (Path, path_len) -> lib_handle
+                if (a[1] == 0 || a[1] > kProcPathMax) return fail(c, "cap.bad_path");
+                if (!in_bounds(c, a[0], a[1], false)) return fail(c, "cap.buffer_bounds");
+                std::string path(reinterpret_cast<const char*>(uintptr_t(a[0])), size_t(a[1]));
+                if (path.find('\0') != std::string::npos) return fail(c, "cap.bad_path");
+                CapResources& R = res();
+                std::string open_path = path;
+                if (!P.fs_sandbox_root.empty()) {
+                    const std::filesystem::path rel(path);
+                    if (rel.is_absolute()) return fail(c, "cap.sandbox_denied");
+                    for (const auto& comp : rel) {
+                        if (comp == "..") return fail(c, "cap.sandbox_denied");
+                    }
+                    const std::filesystem::path cand = P.fs_sandbox_root / rel;
+                    std::error_code ec;
+                    if (std::filesystem::exists(cand, ec)) open_path = cand.string();
+                }
+                size_t free_i = kFfiLibSlots;
+                for (size_t i = 0; i < kFfiLibSlots; ++i) {
+                    if (R.ffi_libs[i].h == nullptr) {
+                        free_i = i;
+                        break;
+                    }
+                }
+                if (free_i == kFfiLibSlots) return fail(c, "cap.handles_exhausted");
+                void* h = nullptr;
+#ifdef _WIN32
+                h = static_cast<void*>(LoadLibraryA(open_path.c_str()));
+#else
+                h = ::dlopen(open_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+#endif
+                if (h == nullptr) return fail(c, "cap.ffi_denied");
+                R.ffi_libs[free_i].h = h;
+                return cap_handle(R.ffi_libs[free_i].gen, uint64_t(free_i + 1));
+            }
+            case kOpFfiSym: {  // (lib_handle, Sym, sym_len) -> sym_handle
+                if (a[2] == 0 || a[2] > kFfiSymNameMax) return fail(c, "cap.invalid_arg");
+                if (!in_bounds(c, a[1], a[2], false)) return fail(c, "cap.buffer_bounds");
+                const uint64_t lslot = cap_handle_slot(a[0]);
+                CapResources::FfiLib* lib =
+                    c.res && lslot >= 1 && lslot <= kFfiLibSlots ? &c.res->ffi_libs[size_t(lslot - 1)] : nullptr;
+                if (lib == nullptr || lib->h == nullptr || a[0] != cap_handle(lib->gen, lslot)) return fail(c, "cap.bad_handle");
+                std::string name(reinterpret_cast<const char*>(uintptr_t(a[1])), size_t(a[2]));
+                if (name.find('\0') != std::string::npos) return fail(c, "cap.invalid_arg");
+                size_t free_i = kFfiSymSlots;
+                for (size_t i = 0; i < kFfiSymSlots; ++i) {
+                    if (c.res->ffi_syms[i].fn == nullptr) {
+                        free_i = i;
+                        break;
+                    }
+                }
+                if (free_i == kFfiSymSlots) return fail(c, "cap.handles_exhausted");
+                FfiFn fn = nullptr;
+#ifdef _WIN32
+                FARPROC p = GetProcAddress(static_cast<HMODULE>(lib->h), name.c_str());
+                std::memcpy(&fn, &p, sizeof(fn));
+#else
+                void* p = ::dlsym(lib->h, name.c_str());
+                std::memcpy(&fn, &p, sizeof(fn));
+#endif
+                if (fn == nullptr) return fail(c, "cap.ffi_denied");
+                auto& s = c.res->ffi_syms[free_i];
+                s.fn = fn;
+                s.lib_slot = uint32_t(lslot);
+                s.lib_gen = lib->gen;
+                return cap_handle(s.gen, uint64_t(free_i + 1));
+            }
+            case kOpFfiCallU64: {  // (sym_handle, a0, a1, a2, a3) -> u64
+                const uint64_t sslot = cap_handle_slot(a[0]);
+                CapResources::FfiSym* sym =
+                    c.res && sslot >= 1 && sslot <= kFfiSymSlots ? &c.res->ffi_syms[size_t(sslot - 1)] : nullptr;
+                if (sym == nullptr || sym->fn == nullptr || a[0] != cap_handle(sym->gen, sslot)) return fail(c, "cap.bad_handle");
+                if (sym->lib_slot < 1 || sym->lib_slot > kFfiLibSlots) return fail(c, "cap.bad_handle");
+                const CapResources::FfiLib& lib = c.res->ffi_libs[size_t(sym->lib_slot - 1)];
+                if (lib.h == nullptr || lib.gen != sym->lib_gen) return fail(c, "cap.bad_handle");
+                const FfiScope closed;
+                return sym->fn(a[1], a[2], a[3], a[4]);
+            }
+            case kOpFfiClose: {  // (lib_handle) -> 0
+                const uint64_t lslot = cap_handle_slot(a[0]);
+                CapResources::FfiLib* lib =
+                    c.res && lslot >= 1 && lslot <= kFfiLibSlots ? &c.res->ffi_libs[size_t(lslot - 1)] : nullptr;
+                if (lib == nullptr || lib->h == nullptr || a[0] != cap_handle(lib->gen, lslot)) return fail(c, "cap.bad_handle");
+                const uint64_t closing_gen = lib->gen;
+                for (CapResources::FfiSym& s : c.res->ffi_syms) {
+                    if (s.fn != nullptr && s.lib_slot == uint32_t(lslot) && s.lib_gen == closing_gen) {
+                        s.fn = nullptr;
+                        s.lib_slot = 0;
+                        s.lib_gen = 0;
+                        ++s.gen;
+                    }
+                }
+#ifdef _WIN32
+                FreeLibrary(static_cast<HMODULE>(lib->h));
+#else
+                ::dlclose(lib->h);
+#endif
+                lib->h = nullptr;
+                ++lib->gen;
+                return 0;
             }
             default: return fail(c, "cap.permission_denied");
         }

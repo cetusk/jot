@@ -1731,6 +1731,11 @@ enum CapOpId : uint32_t {
     kOpIoRingSubmitFixedWrite = 101,
     // ---- v0.3.9: bare-metal PS/2 i8042 + COM1 non-blocking hardware input polling ----
     kOpHalInputPoll = 102,
+    // ---- v0.4.8: dynamic native library FFI (@cap.grant(ffi), explicit untrusted boundary) ----
+    kOpFfiOpen = 103,
+    kOpFfiSym = 104,
+    kOpFfiCallU64 = 105,
+    kOpFfiClose = 106,
 };
 // The Phase 2.4 / S2 range (the standalone S1 permission mask and the Stage 1 runtime are defined over it) ...
 inline constexpr uint32_t kCapOpMin = kOpStdioWrite;
@@ -1744,9 +1749,9 @@ inline constexpr uint32_t kCapOpHalMin = kOpHalSerialWrite;
 inline constexpr uint32_t kCapOpHalLast = kOpHalHalt;
 inline constexpr uint32_t kCapOpHiMin = kOpProcSpawn;
 inline constexpr uint32_t kCapOpAotHiLast = kOpExecFree;  // last hi op supported by standalone zero-linker pe-exe/elf-exe
-inline constexpr uint32_t kCapOpLast = kOpHalInputPoll;
+inline constexpr uint32_t kCapOpLast = kOpFfiClose;
 static_assert(kCapOpHostedLast == 54 && kCapOpHalMin == kCapOpHostedLast + 1 && kCapOpHalLast == 63 && kCapOpHiMin == 64 &&
-              kCapOpAotHiLast == 71 && kCapOpLast == 102);
+              kCapOpAotHiLast == 71 && kCapOpLast == 106);
 inline constexpr bool cap_op_is_hal(uint32_t op) noexcept {
     return (op >= kCapOpHalMin && op <= kCapOpHalLast) || op == kOpHalRing3Exec ||
            op == kOpHalBlkRw || op == kOpHalFbBlit || op == kOpHalNetTx || op == kOpHalNetRx ||
@@ -1909,6 +1914,11 @@ inline constexpr CapOpInfo kCapOps[] = {
     {kOpIoRingSubmitFixedWrite, "io_ring_submit_fixed_write", kCapFsWrite, "uuuuuu"},
     // v0.3.9: bare-metal PS/2 i8042 + COM1 non-blocking hardware input poll
     {kOpHalInputPoll, "hal_input_poll", kCapIrq, ""},
+    // v0.4.8: dynamic native library FFI (@cap.grant(ffi), explicit untrusted boundary)
+    {kOpFfiOpen, "ffi_open", kCapFfi, "Ru"},
+    {kOpFfiSym, "ffi_sym", kCapFfi, "uRu"},
+    {kOpFfiCallU64, "ffi_call_u64", kCapFfi, "uuuuu"},
+    {kOpFfiClose, "ffi_close", kCapFfi, "u"},
 };
 static_assert([] {
     uint32_t id = kCapOpMin;
@@ -2095,6 +2105,9 @@ inline constexpr uint64_t kGpuMaxBufBytes = 64ULL << 20;
 inline constexpr uint64_t kGpuMaxTotalBytes = 256ULL << 20;
 inline constexpr uint64_t kGpuMaxPtxBytes = 1ULL << 20;
 inline constexpr uint64_t kGpuMaxArgs = 16;
+inline constexpr uint64_t kFfiLibSlots = 16;
+inline constexpr uint64_t kFfiSymSlots = 64;
+inline constexpr uint64_t kFfiSymNameMax = 256;
 inline constexpr uint64_t kProcPathMax = 4095;       // cap.proc_spawn: bytes of Exe
 inline constexpr uint64_t kProcPackMax = 28672;      // ... of ArgvPack and of EnvPack
 inline constexpr uint64_t kProcArgsMax = 255;        // ... argv[1..] / environment entries

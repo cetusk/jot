@@ -962,7 +962,10 @@
   }
   %t53:u64 = load.scalar<u64>(W, 742)
   %t55:u64 = load.scalar<u64>(W, 440)
-  %c57:bool = call.direct(hf_6, %t53, 0, %t55, 0)
+  %c57_0:bool = call.direct(hf_6, %t53, 0, %t55, 0)
+  %fn_m3:u64 = load.scalar<u64>(W, 902)
+  %c57_nm:bool = cmp.eq(%fn_m3, 0)
+  %c57:bool = bit.and(%c57_0, %c57_nm)
   wave.if (%c57) {
     %t58:u64 = load.scalar<u64>(W, 457)
     call.direct(hx_diag1, W, E, 3, 12115, 13, %t58, 12128, 65)
