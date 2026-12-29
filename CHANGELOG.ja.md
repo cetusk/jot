@@ -6,6 +6,31 @@
 
 ---
 
+## [v0.4.7] - 2026-12-29 — Stage B1: 純 `.jots` `mmap`/`atomic` AOT・標準ライブラリ同梱（`-I`/`std/`）・引数個数/数値診断統一・シンボル `urem` 補題＆ループ無し/未使用関数対応
+
+`v0.4.7` では Stage B1 の開発体験・自己完結性マイルストーン（**`P-1(mmap)`・`P-3`・`T-2`・`T-3`・`T-4`**）を Stage 0 および純 `.jots` 自己ホストツール群の双方で実装・検証しました。
+
+### 主な変更点
+
+- **純 `.jots` スタンドアロン `cap.mmap_*`・`cap.atomic_*` AOT ＆ 対応表整備（`P-1`）**:
+  - `tools/build/{lexer,parser,codegen_x64,emit_exe,jb}.jots` に `mmap` 権限、`cap.mmap_{open_ro,size,read,close}`（`77..80`）、`cap.atomic_{add,cas}`（`81..82`）、および統合 `DISPATCH_EXT2_{WIN,LINUX}`（`v038`＋`v033`＋`v016`、`ExeConstV016`・64 バイト NOP 末尾整列）を実装。
+  - `tools/verify/vlib.jots` の `atomic_add`/`atomic_cas` 権限ビット誤り（`kCapParallel`）を修正し、`README.md` / `README.ja.md` に Stage 0 / Stage 1・OS 別ケイパビリティ対応表を追加。
+- **リリース配布物の自己完結化とライブラリ探索パス（`P-3`）**:
+  - `.github/workflows/release.yml` を更新し、Linux / Windows リリースアーカイブへ `lib/*.jots` と `skills/jot/SKILL.md` を同梱。
+  - `-I <dir>` / `-I<dir>`、`JOT_LIB_PATH`（Windows `;` / Linux `:`）、実行ファイル相対 `lib/` 探索、および `@import "std/<mod>[.jots]"` 正規化を Stage 0（`src/jot_ir.hpp`, `src/jot_main.cpp`）と純 `.jots` ツール群（`jotverify`, `jothybrid`, `jotbuild`, `jot`）へ一貫実装。
+- **組み込み演算の引数個数検査統一と数値付き診断（`T-2`）**:
+  - Stage 0（`src/jot_tcb.hpp`）および純 `.jots` `tools/verify/{vlib,verify_ir}.jots` に組み込みスカラー演算の引数個数検査（`ir.op_arity`）を追加。
+  - `tools/build/emit_exe.jots` の certifier 失敗診断を強化し、`stack=<実測> B > limit=<上限> B`（原因関数番号付き）および `wcet=<実測> > budget=<予算>` を出力。`tools/jotbuild.jots` で詳細診断を既定有効化し、`tools/jot.jots`（`jo_artifact`）で `ERROR 8` が後続フォーマットの `ERROR 6` に上書きされないよう修正。
+- **一般シンボル `urem.checked` SMT 補題（`T-3`）**:
+  - 定数・シンボル除数双方に対する健全契約（`d != 0 => res < d; d == 0 => res == fb`）を Stage 0（`src/jot_hybrid_verify.hpp` `SymWalk`, `src/jot_tcb.hpp` `IndexFacts`）と純 `.jots` `tools/verify/sat_smt.jots`（`se_div`）へ実装し、シンボル除数 `urem.checked(%i, D, 0) < D` を `0 deferred` で自動証明。
+- **ループ無し純粋 `@wave` ユニット＆未使用 `@fn` ケイパビリティ対応（`T-4`）**:
+  - Stage 0・純 `.jots` `verify_ir` の双方で、ループを含まない直線的 `@wave` ユニットを正常受理（ループが存在する場合のみループ証人を必須化）。
+  - 純 `.jots` `tools/hybrid/tier1_emu.jots`（`t1_bind`）が全 IR 関数本体の `cap.*` を走査するよう修正し、`@import` ライブラリの未使用 `@fn` による `bind.used_caps` 誤拒否を解消。
+- **敵対的 Suite 104（全 104 スイート）**:
+  - Stage 0・純 `.jots` 双方で全 5 項目を検証する **Suite 104**（20 項目）を追加。Windows MSVC（`/W4 /WX` 警告 0）・Linux GCC 14.3（`-Wall -Wextra -Werror` 警告 0）・Stage 1 不動点（`pe-exe: f0993d0b...`, `elf-exe: b4d20445...`）・14 スイート `bootstrap_pure.{ps1,sh}` 全 PASS を確認。
+
+---
+
 ## [v0.4.6] - 2026-12-29 — Stage A: P0 検証器健全性確立（`S-1`〜`S-5`）・未証明 0 件既定拒否＆統合検証ゲート
 
 `v0.4.6` ではフィードバック最優先事項（P0 検証器健全性 **`S-1`〜`S-5`**）を Stage 0（`src/jot_tcb.hpp`）および純 `.jots` 自己ホストツール群（`tools/jotverify.jots`, `tools/jothybrid.jots`, `tools/jot.jots`）の双方で完全解消し、「`VERIFIED`（終了コード 0）ならば宣言リージョン範囲外アクセス・未検証/偽 `ensures`・未証明 `deferred`・検証すり抜けビルドのいずれも発生しない」体制を確立しました。

@@ -173,12 +173,12 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 | `src/` | 最小 C++ ジェネシス種（`jot_genesis_main.cpp`）および Stage 0 C++23 リファレンス処理系・TCB・ランタイム |
 | `stage1/` | 純粋 `.jots` 自己ホスト最適化コンパイラ `jotc`（9 モジュール）および独立検証器 `JOT-S1-CERT/1` |
 | `tools/` | 純粋 `.jots` ツール群 19 本（`jotfmt`, `jotview`, `jotbuild`, `jotverify`, `jothybrid`, `jotc_arm64`, `jotc_rv64`, `jotc_ptx`, `jotc_spirv`, `jotc_wasm`, `jotlink`, `jotopt`, `jotmigrate`, `jotrun`, `jotmorph`, `jotos`, `jotbridge`, `jottest`, `jot`） |
-| `lib/` | 純粋 `.jots` `@import` 標準ライブラリ 26 モジュール（`tls13`, `x509`, `net_baremetal`, `utf8`, `btree`, `vfont`, `tick`, `text2d` 含む） |
+| `lib/` | 純粋 `.jots` `@import` 標準ライブラリ 29 モジュール（`tls13`, `x509`, `net_baremetal`, `utf8`, `btree`, `vfont`, `tick`, `text2d`, `regex`, `csv_toml`, `https_client` 含む；リリース配布物に同梱し `@import "std/..."`・`-I <dir>`・`JOT_LIB_PATH` で解決可能） |
 | `kernels/` | 検証済み HPC・AI・ハードリアルタイム・GPU PTX/SPIR-V（`gpu_custom_relu_fma_f32` 含む）・動的再構成・マイクロカーネル用カーネル群（33 本、`os_ring3_virtio.jots` 含む） |
 | `os/` & `web/` | ブラウザ版 `jot OS` の純粋 `.jots` カーネル・自律最適化器・Web Shield およびモジュラーゼロ CDN フロントエンド |
-| `examples/` | ゼロ libc 実行アプリ（`app_standalone_desktop`, `cli_async_io_ring_fixed` 含む）・TLS 1.3 PKI HTTPS クライアント・B-Tree/ベクタフォント＆Bounded-Tick アプリ・ベアメタル QEMU マイクロカーネル（`jot_os_kernel`〜`v9`） |
+| `examples/` | ゼロ libc 実行アプリ（`app_standalone_desktop`, `app_standalone_bf16_mmap`, `cli_async_io_ring_fixed` 含む）・TLS 1.3 PKI HTTPS クライアント・B-Tree/ベクタフォント＆Bounded-Tick アプリ・ベアメタル QEMU マイクロカーネル（`jot_os_kernel`〜`v10`） |
 | `stdlib/` | C++ ホスト連携向け検証済みコンテナ・アルゴリズム（`Vec`, `RingBuf`, `HashMap`, Sort, UTF-8） |
-| `tests/` | モジュラー 3-TU 並列敵対的検証スイート（`jot_adversarial_tests.cpp` + `jot_tests_phase5.cpp` + `jot_tests_phase7.cpp` + `jot_test_helpers.hpp`, 98 スイート + `--review` 全検査） |
+| `tests/` | モジュラー 3-TU 並列敵対的検証スイート（`jot_adversarial_tests.cpp` + `jot_tests_phase5.cpp` + `jot_tests_phase7.cpp` + `jot_test_helpers.hpp`, 104 スイート + `--review` 全検査） |
 | `scripts/` | Windows / Linux ビルド、3 段ブートストラップ、脱 C++ ブートストラップ、Wasm OS ビルド、衛生検査 |
 | `docs/` | 設計書・ベンチマーク総括レポート・フェーズ別仕様・図版アセット |
 
@@ -192,6 +192,20 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 - **GPU 混合精度・Tensor Core**：`JOT-PTX-CERT/1` およびワープエミュレータは IEEE-754 FP16/BF16、Ampere+ `cp.async`、Tensor Core `mma.sync.aligned.m16n8k16.row.col.f32.{f16,bf16}` を検証・実行可能（実機 NVIDIA RTX 4070 Ti SUPER Tensor Core とビット一致検証済み）ですが、高水準 `.jots` からの自動 Tensor Core ローワリングは今後の拡張領域です。
 - **ネットワーク・非同期 I/O**：ゼロ libc の TCP/UDP、ノンブロッキング `cap.net_poll`（`poll`/`WSAPoll`）、HTTP/1.1、純粋 `.jots` 製 RFC 7748 X25519 + フル RFC 8446 TLS 1.3 クライアント（`TLS_CHACHA20_POLY1305_SHA256`）、純粋 `.jots` **RFC 5280 X.509 v3 PKI ルート CA 証明書チェーン完全検証**（`examples/cli_tls13_pki_client.jots`）、**ベアメタル `jot OS v7`（`examples/jot_os_kernel_v7.jots`, `57,504 B`, `proof.zero_alloc()`）による実機 QEMU VirtIO-net DMA → ARP → RFC 793 TCP → RFC 8446 TLS 1.3 → OpenSSL 3 HTTPS 200 OK 通信**、および **固定バッファ ゼロコピー登録対応カーネル非同期 I/O リング（`cap.io_ring_*`）**（Linux 生システムコール `425`/`426`/`427` `IORING_REGISTER_BUFFERS` + `IORING_OP_{READ,WRITE}_FIXED` ＆ Windows **`IOCP`** 事前ピン留めスロット、`examples/cli_async_io_ring_fixed.jots` ＆ `jot bench --io-ring` で実機検証済み）を備えています。カーネル SQPOLL スレッド常駐ポーリングは今後の拡張余地です。
 - **対応アーキテクチャ**：ゼロ LLVM ネイティブ出力は **x86-64 AVX2**・**ARM64 NEON**・**RISC-V 64（`RV64GC + RVV 1.0`、`JOT-RV64-CERT/1` ＆ `EM_RISCV` ELF64）**・**NVIDIA PTX**・**Vulkan SPIR-V 1.3**・**WebAssembly 1.0** の **6 アーキテクチャ**に対応しています。
+
+### Stage 0 / Stage 1・OS 別対応ケイパビリティ一覧
+
+| ケイパビリティ | 主な操作 | Stage 0 Win / Linux | 純 `.jots` `jotbuild` Win (`pe-exe`) | 純 `.jots` `jotbuild` Linux (`elf-exe`) | ベアメタル (`elf-kernel`) |
+|---|---|---|---|---|---|
+| `none` | 純粋計算（システムコール・ゲートなし） | ○ / ○ | ○ | ○ | ○ |
+| `stdio`, `fs_read`, `fs_write`, `clock`, `args`, `env`, `alloc`, `net`, `random`, `tty` | 基本・拡張ホスト I/O ＆ `cap.io_ring_*`（`IOCP` / `io_uring`） | ○ / ○ | ○ | ○ | — |
+| `parallel` | `cap.parallel_for`, `cap.atomic_add`, `cap.atomic_cas` | ○ / ○ | ○ | ○ | — |
+| `win` | `cap.win_{open,present,poll_event,close,audio_write}`（Win32 GDI / Linux FB・音声 / ヘッドレス） | ○ / ○ | ○ | ○ | — |
+| `mmap` | `cap.mmap_{open_ro,size,read,close}`（ゼロコピー読取専用マッピング） | ○ / ○ | ○ | ○ | — |
+| `proc`, `exec`, `ffi` | 子プロセス起動・署名検証済みコード読込・ホスト FFI | ○ / ○ | ○ | ○ | — |
+| `watchdog` | 協調デッドライン監視（`cap.watchdog_poll`） | ○ / ○ | ○ | ○ | ○ |
+| `serial`, `irq`, `mmio` | フリースタンディング HAL（`cap.hal_*`, VirtIO DMA, PS/2, VBE LFB） | — | — | — | ○ |
+| `gpu` | GPU PTX / Vulkan コンピュート（`--arch ptx` / `--arch spirv`） | ○ / ○ | PTX/SPIR-V コンパイル（`jotc_ptx` / `jotc_spirv`） | PTX/SPIR-V コンパイル（`jotc_ptx` / `jotc_spirv`） | — |
 
 ---
 

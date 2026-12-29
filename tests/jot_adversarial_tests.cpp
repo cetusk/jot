@@ -22022,7 +22022,7 @@ void modules(const Run& q,const fs::path& web) {
     };
     for (const std::string name:{"jotc_wasm","jotverify","jot_os_browser"}) {
         const bool kernel=name=="jot_os_browser";
-        verify(name,kernel ? "16384" : "23",kernel);
+        verify(name,kernel ? "16384" : (name=="jotverify" ? "87" : "23"),kernel);
         const auto file=name+".wasm";
         std::printf("[4.11] %s SHA-256 %s\n",file.c_str(),digest(file25(web/file)).c_str());
     }

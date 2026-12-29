@@ -173,12 +173,12 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 | `src/` | Minimal C++ genesis seed (`jot_genesis_main.cpp`) and Stage 0 C++23 reference compiler, TCBs, and runtimes |
 | `stage1/` | Pure-`.jots` self-hosted optimizing compiler `jotc` (9 modules) and independent verifier `JOT-S1-CERT/1` |
 | `tools/` | 19 pure-`.jots` tools (`jotfmt`, `jotview`, `jotbuild`, `jotverify`, `jothybrid`, `jotc_arm64`, `jotc_rv64`, `jotc_ptx`, `jotc_spirv`, `jotc_wasm`, `jotlink`, `jotopt`, `jotmigrate`, `jotrun`, `jotmorph`, `jotos`, `jotbridge`, `jottest`, `jot`) |
-| `lib/` | 26 pure-`.jots` `@import` standard library modules (incl. `tls13`, `x509`, `net_baremetal`, `utf8`, `btree`, `vfont`, `tick`, `text2d`) |
+| `lib/` | 29 pure-`.jots` `@import` standard library modules (incl. `tls13`, `x509`, `net_baremetal`, `utf8`, `btree`, `vfont`, `tick`, `text2d`, `regex`, `csv_toml`, `https_client`; bundled in release archives and resolvable via `@import "std/..."`, `-I <dir>`, `JOT_LIB_PATH`) |
 | `kernels/` | 33 verified HPC, AI, hard real-time, GPU PTX/SPIR-V (incl. `gpu_custom_relu_fma_f32`), live-morphing, and microkernel kernels (`os_ring3_virtio.jots`) |
 | `os/` & `web/` | Pure-`.jots` browser `jot OS` kernels, self-optimizer, Web Shield, and modular zero-CDN desktop frontend |
-| `examples/` | Standalone zero-libc CLI & native GUI/audio apps (`app_standalone_desktop`, `cli_async_io_ring_fixed`), TLS 1.3 PKI HTTPS client, B-Tree/Vector-Font & Bounded-Tick apps, and bare-metal QEMU microkernels (`jot_os_kernel`..`v9`) |
+| `examples/` | Standalone zero-libc CLI & native GUI/audio/mmap apps (`app_standalone_desktop`, `app_standalone_bf16_mmap`, `cli_async_io_ring_fixed`), TLS 1.3 PKI HTTPS client, B-Tree/Vector-Font & Bounded-Tick apps, and bare-metal QEMU microkernels (`jot_os_kernel`..`v10`) |
 | `stdlib/` | Verified containers & algorithms for C++ hosts (`Vec`, `RingBuf`, `HashMap`, Sort, UTF-8) |
-| `tests/` | Modular 3-TU parallel adversarial verification suite (`jot_adversarial_tests.cpp` + `jot_tests_phase5.cpp` + `jot_tests_phase7.cpp` + `jot_test_helpers.hpp`, 98 suites + `--review`) |
+| `tests/` | Modular 3-TU parallel adversarial verification suite (`jot_adversarial_tests.cpp` + `jot_tests_phase5.cpp` + `jot_tests_phase7.cpp` + `jot_test_helpers.hpp`, 104 suites + `--review`) |
 | `scripts/` | Dual-OS builds, 3-stage bootstrap, pure zero-C++ bootstrap, Wasm OS build, and hygiene checks |
 | `docs/` | Architecture notes, benchmark report, phase specifications, and visual assets |
 
@@ -192,6 +192,20 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 - **GPU mixed precision & Tensor Cores**: `JOT-PTX-CERT/1` and the warp emulator certify IEEE-754 FP16/BF16, Ampere+ `cp.async`, and Tensor Core `mma.sync.aligned.m16n8k16.row.col.f32.{f16,bf16}` (verified bit-identical on real NVIDIA RTX 4070 Ti SUPER Tensor Core hardware); automatic high-level `.jots` Tensor Core lowering is still an open research area.
 - **Networking & async I/O**: Zero-libc TCP/UDP, non-blocking `cap.net_poll` (`poll`/`WSAPoll`), HTTP/1.1, pure-`.jots` RFC 7748 X25519 + full RFC 8446 TLS 1.3 client handshake (`TLS_CHACHA20_POLY1305_SHA256`), full pure-`.jots` **RFC 5280 X.509 v3 PKI root-CA certificate chain validation** (`examples/cli_tls13_pki_client.jots`), **bare-metal `jot OS v7` (`examples/jot_os_kernel_v7.jots`, `57,504 B`, `proof.zero_alloc()`) live QEMU VirtIO-net DMA → ARP → RFC 793 TCP → RFC 8446 TLS 1.3 → HTTPS 200 OK against OpenSSL 3**, and zero-libc **kernel async I/O rings (`cap.io_ring_*`)** with **registered fixed-buffer zero-copy I/O** backed directly by Linux **`io_uring`** (raw syscalls `425`/`426`/`427` `IORING_REGISTER_BUFFERS` + `IORING_OP_{READ,WRITE}_FIXED`, zero `liburing`) and Windows **`IOCP`** (`CreateIoCompletionPort` + `ReOpenFile(..., FILE_FLAG_OVERLAPPED)` + pre-pinned slots, verified in `examples/cli_async_io_ring_fixed.jots` & `jot bench --io-ring`) are all implemented; kernel SQPOLL polling threads remain a future optimization.
 - **Target coverage**: Native zero-LLVM emission now covers **6 architectures**—**x86-64 AVX2**, **ARM64 NEON**, **RISC-V 64 (`RV64GC + RVV 1.0`, `JOT-RV64-CERT/1` + `EM_RISCV` ELF64)**, **NVIDIA PTX**, **Vulkan SPIR-V 1.3**, and **WebAssembly 1.0**.
+
+### Stage 0 / Stage 1 OS Capability Matrix
+
+| Capability Token | Operations | Stage 0 Win / Linux | Pure-`.jots` `jotbuild` Win (`pe-exe`) | Pure-`.jots` `jotbuild` Linux (`elf-exe`) | Bare-Metal (`elf-kernel`) |
+|---|---|---|---|---|---|
+| `none` | Pure compute (no syscalls / no gate) | Yes / Yes | Yes | Yes | Yes |
+| `stdio`, `fs_read`, `fs_write`, `clock`, `args`, `env`, `alloc`, `net`, `random`, `tty` | Core & extended hosted I/O + `cap.io_ring_*` (`IOCP` / `io_uring`) | Yes / Yes | Yes | Yes | — |
+| `parallel` | `cap.parallel_for`, `cap.atomic_add`, `cap.atomic_cas` | Yes / Yes | Yes | Yes | — |
+| `win` | `cap.win_{open,present,poll_event,close,audio_write}` (Win32 GDI / Linux FB & Audio / headless) | Yes / Yes | Yes | Yes | — |
+| `mmap` | `cap.mmap_{open_ro,size,read,close}` (zero-copy read-only mappings) | Yes / Yes | Yes | Yes | — |
+| `proc`, `exec`, `ffi` | Child processes, sealed code loading, host FFI slots | Yes / Yes | Yes | Yes | — |
+| `watchdog` | Cooperative deadline polling (`cap.watchdog_poll`) | Yes / Yes | Yes | Yes | Yes |
+| `serial`, `irq`, `mmio` | Freestanding HAL (`cap.hal_*`, VirtIO DMA, PS/2, VBE LFB) | — | — | — | Yes |
+| `gpu` | Host GPU PTX / Vulkan compute dispatch (`--arch ptx` / `--arch spirv`) | Yes / Yes | PTX/SPIR-V compile (`jotc_ptx` / `jotc_spirv`) | PTX/SPIR-V compile (`jotc_ptx` / `jotc_spirv`) | — |
 
 ---
 

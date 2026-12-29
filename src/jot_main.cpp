@@ -2595,12 +2595,14 @@ std::filesystem::path find_examples() {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 0 && argv && argv[0]) jot::set_jot_exe_dir(argv[0]);
+    jot::import_search_dirs().clear();
     std::vector<std::string> args;
     bool json = false;
     CacheOptions copt;
     bool bad_opt = false;
     {
-        // Phase 4.7.5B: the global flags --json / --no-cache / --cache-dir / --cache-max-bytes are taken out of the command line,
+        // Phase 4.7.5B: the global flags --json / --no-cache / --cache-dir / --cache-max-bytes / -I <dir> are taken out of the command line,
         // but never when they are the value of a `jot run` option (--arg --json passes "--json" to the program)
         static constexpr std::string_view kRunValueOpts[] = {"--arg",     "--env",        "--env-pass",   "--file",       "--stdin-file",
                                                              "--record",  "--replay",     "--set",        "--allow",      "--sandbox",
@@ -2617,6 +2619,14 @@ int main(int argc, char** argv) {
                 json = true;
             } else if (a == "--no-cache") {
                 copt.enabled = false;
+            } else if (a == "-I" || a == "--include") {
+                if (i + 1 >= raw.size() || raw[i + 1].empty()) {
+                    bad_opt = true;
+                    break;
+                }
+                jot::import_search_dirs().push_back(std::filesystem::path(raw[++i]));
+            } else if (a.size() > 2 && a[0] == '-' && a[1] == 'I') {
+                jot::import_search_dirs().push_back(std::filesystem::path(a.substr(2)));
             } else if (a == "--cache-dir" || a == "--cache-max-bytes") {
                 if (i + 1 >= raw.size()) {
                     bad_opt = true;

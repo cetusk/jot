@@ -3587,6 +3587,26 @@
       }
     }
   }
+  wave.else {
+    %r_srem:u64 = call.direct(vl_heq_t, H, W, oo, on, 239, 12)
+    %c_srem:bool = cmp.eq(%r_srem, 1)
+    wave.if (%c_srem) {
+      %t_sd:u64 = load.scalar<u64>(W, 364)
+      %t_sx:u64 = load.scalar<u64>(W, 363)
+      %t_sfb:u64 = load.scalar<u64>(W, 365)
+      %k_stag:u64 = const.u64(360287970189639680)
+      %t_smix:u64 = bit.shl(%t_sd, 16)
+      %t_smix2:u64 = bit.xor(%t_smix, %t_sx)
+      %t_skey:u64 = bit.or(%k_stag, %t_smix2)
+      %r_sop:u64 = call.direct(se_opaque, H, W, X, %t_skey, oo, on, 64, 0)
+      %r_s0:u64 = call.direct(sb_const, W, X, 0)
+      %r_dpos:u64 = call.direct(sb_ult, W, X, %r_s0, %t_sd)
+      %r_slt:u64 = call.direct(sb_ult, W, X, %r_sop, %t_sd)
+      %r_sin:u64 = call.direct(sb_ite, W, X, %r_slt, %r_sop, %r_s0)
+      %r_sres:u64 = call.direct(sb_ite, W, X, %r_dpos, %r_sin, %t_sfb)
+      store.scalar(W, 384, %r_sres)
+    }
+  }
   %t19:u64 = load.scalar<u64>(W, 384)
   wave.return(%t19)
 }

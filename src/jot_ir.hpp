@@ -709,7 +709,24 @@ inline constexpr size_t kImportMaxFiles = 256;     // distinct imported files of
 inline constexpr size_t kImportMaxLocalFiles = 64; // of them, files imported by a path that does not start with "lib/"
 inline constexpr size_t kImportLibAncestors = 4;   // "lib/..." fallback: the entry file's directory and 4 ancestors
 
-// The path of a canonical @import header ("rel/path.jots", with its quotes), or why it is refused.
+// v0.4.7 (P-3): process-wide -I <dir> search paths and executable directory (used for bundled lib/ & std/... imports).
+inline std::vector<std::filesystem::path>& import_search_dirs() {
+    static std::vector<std::filesystem::path> dirs;
+    return dirs;
+}
+inline std::filesystem::path& jot_exe_dir_storage() {
+    static std::filesystem::path dir;
+    return dir;
+}
+inline void set_jot_exe_dir(std::string_view argv0) {
+    if (argv0.empty()) return;
+    std::error_code ec;
+    const auto p = std::filesystem::weakly_canonical(std::filesystem::path(argv0), ec);
+    if (!ec && p.has_parent_path()) jot_exe_dir_storage() = p.parent_path();
+}
+
+// The path of a canonical @import header ("rel/path.jots" or "std/<mod>", with its quotes), or why it is refused.
+// v0.4.7 (P-3): "@import \"std/<name>\"" and "@import \"std/<name>.jots\"" normalize to "lib/<name>.jots".
 inline std::expected<std::string, std::string> parse_import_path(std::string_view header) {
     auto bad = [](std::string_view why) { return std::unexpected(std::format("ir.import_bad_path: {}", why)); };
     if (header.size() < 2 || header.front() != '"' || header.back() != '"') return bad("expected @import \"<rel/path.jots>\"");
@@ -726,6 +743,15 @@ inline std::expected<std::string, std::string> parse_import_path(std::string_vie
         if (comp.empty()) return bad("empty path component");
         if (comp == "..") return bad("'..' path component");
         at = next + 1;
+    }
+    if (p.starts_with("std/")) {
+        const std::string_view rest = p.substr(4);
+        if (rest.empty()) return bad("the path must name a .jots file");
+        if (rest.ends_with(".jots")) {
+            if (rest.size() == 5 || rest[rest.size() - 6] == '/') return bad("the path must name a .jots file");
+            return std::string("lib/") + std::string(rest);
+        }
+        return std::string("lib/") + std::string(rest) + ".jots";
     }
     if (!p.ends_with(".jots") || p.size() == 5 || p[p.size() - 6] == '/') return bad("the path must name a .jots file");
     return std::string(p);
@@ -814,6 +840,67 @@ struct ImportLoader {
                     }
                     if (!anc.has_parent_path() || anc.parent_path() == anc) break;
                     anc = anc.parent_path();
+                }
+            }
+            if (ec) {
+                // v0.4.7 (P-3): search -I <dir>, JOT_LIB_PATH env var, and bundled <exe_dir>{,/..}
+                auto try_root = [&](const fs::path& base) -> bool {
+                    if (base.empty()) return false;
+                    std::error_code e2;
+                    auto try_cand = [&](const fs::path& cand) -> bool {
+                        if (fs::is_regular_file(cand, e2) && !e2) {
+                            file = fs::canonical(cand, e2);
+                            if (!e2) {
+                                ec.clear();
+                                return true;
+                            }
+                        }
+                        return false;
+                    };
+                    if (try_cand(base / fs::path(*rel))) return true;
+                    if (rel->starts_with("lib/") && try_cand(base / fs::path(rel->substr(4)))) return true;
+                    return false;
+                };
+                bool hit = false;
+                for (const fs::path& d_inc : import_search_dirs()) {
+                    if (try_root(d_inc)) {
+                        hit = true;
+                        break;
+                    }
+                }
+                if (!hit) {
+                    std::string env_str;
+#ifdef _WIN32
+                    char* env_buf = nullptr;
+                    size_t env_sz = 0;
+                    if (_dupenv_s(&env_buf, &env_sz, "JOT_LIB_PATH") == 0 && env_buf) {
+                        env_str.assign(env_buf);
+                        std::free(env_buf);
+                    }
+                    constexpr char kSep = ';';
+#else
+                    if (const char* env_lp = std::getenv("JOT_LIB_PATH"); env_lp && *env_lp) env_str.assign(env_lp);
+                    constexpr char kSep = ':';
+#endif
+                    if (!env_str.empty()) {
+                        const std::string_view sv(env_str);
+                        for (size_t pos = 0; pos <= sv.size();) {
+                            const size_t nxt = std::min(sv.find(kSep, pos), sv.size());
+                            const std::string_view part = sv.substr(pos, nxt - pos);
+                            if (!part.empty() && try_root(fs::path(part))) {
+                                hit = true;
+                                break;
+                            }
+                            if (nxt == sv.size()) break;
+                            pos = nxt + 1;
+                        }
+                    }
+                }
+                if (!hit && rel->starts_with("lib/")) {
+                    const fs::path& ed = jot_exe_dir_storage();
+                    if (!ed.empty()) {
+                        if (!try_root(ed) && ed.has_parent_path()) try_root(ed.parent_path());
+                    }
                 }
             }
             if (ec) return fail_at(d, std::format("ir.import_not_found: {}: cannot resolve @import {}", from, d.header));

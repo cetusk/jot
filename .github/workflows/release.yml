@@ -35,7 +35,9 @@ jobs:
         run: bash scripts/build_os_web.sh --tools-dir dist/jot-linux-x86_64 --out-dir dist/jot-os-web
       - name: Package artifacts
         run: |
-          mkdir -p artifacts
+          mkdir -p artifacts dist/jot-linux-x86_64/lib dist/jot-linux-x86_64/skills/jot
+          cp -r lib/*.jots dist/jot-linux-x86_64/lib/
+          cp skills/jot/SKILL.md dist/jot-linux-x86_64/skills/jot/SKILL.md
           tar -C dist -czf artifacts/jot-linux-x86_64.tar.gz jot-linux-x86_64
           tar -C dist -czf artifacts/jot-os-web.tar.gz jot-os-web
       - uses: actions/upload-artifact@v4
@@ -55,7 +57,9 @@ jobs:
       - name: Package Windows bundle
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force artifacts | Out-Null
+          New-Item -ItemType Directory -Force artifacts, dist\jot-windows-x86_64\lib, dist\jot-windows-x86_64\skills\jot | Out-Null
+          Copy-Item lib\*.jots dist\jot-windows-x86_64\lib\ -Force
+          Copy-Item skills\jot\SKILL.md dist\jot-windows-x86_64\skills\jot\SKILL.md -Force
           Compress-Archive -Path dist\jot-windows-x86_64 -DestinationPath artifacts\jot-windows-x86_64.zip -Force
       - uses: actions/upload-artifact@v4
         with:

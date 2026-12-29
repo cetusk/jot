@@ -4539,6 +4539,355 @@ void test_phase_7_31_v046() {
     std::printf("    [v0.4.6] P0 Soundness S-1..S-5 (Stage 0 + Pure jotverify/jothybrid/jot build: %u passed, 0 failed)\n", passed);
 }
 
+void test_phase_7_32_v047() {
+    namespace fs = std::filesystem;
+    using namespace jot;
+    const fs::path root = repo_root();
+    PureToolsCache& pt = PureToolsCache::get();
+    const fs::path& jotverify_bin = pt.ensure_tool("jotverify");
+    const fs::path& jothybrid_bin = pt.ensure_tool("jothybrid");
+    const fs::path& jotbuild_bin = pt.ensure_tool("jotbuild");
+    const fs::path& jot_bin = pt.ensure_unified_jot();
+    const fs::path tmp = fs::temp_directory_path() / "jot_suite104_v047";
+    {
+        std::error_code ec;
+        fs::remove_all(tmp, ec);
+        fs::create_directories(tmp, ec);
+    }
+    const std::string tdir = jot_bin.parent_path().string();
+#ifdef _WIN32
+    const char* exe_fmt = "pe-exe";
+    const char* lib_fmt = "dll";
+    const char* exe_ext = ".exe";
+    const char* lib_ext = ".dll";
+#else
+    const char* exe_fmt = "elf-exe";
+    const char* lib_fmt = "elf-so";
+    const char* exe_ext = "";
+    const char* lib_ext = ".so";
+#endif
+    unsigned passed = 0;
+
+    auto write_file_str = [&](const fs::path& p, const std::string& s) {
+        std::error_code ec;
+        fs::create_directories(p.parent_path(), ec);
+        std::ofstream(p, std::ios::binary) << s;
+    };
+
+    // 1. P-1(mmap): Pure-.jots jotbuild compiles a standalone cap.mmap_* + cap.atomic_* executable and runs it live in sandbox.
+    {
+        const fs::path sbox = tmp / "sbox";
+        write_file_str(sbox / "data.bin", "JOTMMAP_OK_12345");
+        const std::string mmap_src =
+            "@const bytes FNAME = utf8(\"data.bin\")\n"
+            "@const bytes ESC = utf8(\"../escape.bin\")\n"
+            "@unit mmap_s104\n"
+            "@cap.grant(stdio, fs_read, mmap, parallel)\n"
+            "@axiom spec(B:region_mut<u8, 64>, A:region_mut<u64, 8>) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n"
+            "  axiom.grounding(dim: B -> scalar)\n"
+            "  req proof.align(B, 8)\n"
+            "  req proof.align(A, 8)\n"
+            "  req region.disjoint(B, A)\n"
+            "  ensures writes(B, A)\n"
+            "}\n"
+            "@topology topo(B, A) {\n  tier.residency(B, l1_stream)\n}\n"
+            "@wave pipe<W=1>(B, A) verifies_algebraic(spec) {\n"
+            "  %h_bad:u64 = cap.mmap_open_ro(ESC, 13)\n"
+            "  %h:u64 = cap.mmap_open_ro(FNAME, 8)\n"
+            "  %sz:u64 = cap.mmap_size(%h)\n"
+            "  %nr:u64 = cap.mmap_read(%h, 0, B, 16)\n"
+            "  %cl:u64 = cap.mmap_close(%h)\n"
+            "  store.scalar(A, 0, 10)\n"
+            "  %old1:u64 = cap.atomic_add(A, 0, 32)\n"
+            "  %old2:u64 = cap.atomic_cas(A, 0, 42, 99)\n"
+            "  %cur:u64 = load.scalar<u64>(A, 0)\n"
+            "  %b0:u8 = load.scalar<u8>(B, 0)\n"
+            "  %b0u:u64 = cast.zext<u64>(%b0)\n"
+            "  %bad_ok:bool = cmp.eq(%h_bad, 18446744073709551615)\n"
+            "  %sz_ok:bool = cmp.eq(%sz, 16)\n"
+            "  %nr_ok:bool = cmp.eq(%nr, 16)\n"
+            "  %cl_ok:bool = cmp.eq(%cl, 0)\n"
+            "  %a1_ok:bool = cmp.eq(%old1, 10)\n"
+            "  %a2_ok:bool = cmp.eq(%old2, 42)\n"
+            "  %a3_ok:bool = cmp.eq(%cur, 99)\n"
+            "  %j_ok:bool = cmp.eq(%b0u, 74)\n"
+            "  %ok1:bool = bit.and(%bad_ok, %sz_ok)\n"
+            "  %ok2:bool = bit.and(%nr_ok, %cl_ok)\n"
+            "  %ok3:bool = bit.and(%a1_ok, %a2_ok)\n"
+            "  %ok4:bool = bit.and(%a3_ok, %j_ok)\n"
+            "  %ok12:bool = bit.and(%ok1, %ok2)\n"
+            "  %ok34:bool = bit.and(%ok3, %ok4)\n"
+            "  %all:bool = bit.and(%ok12, %ok34)\n"
+            "  %rc:u64 = select.scalar(%all, 0, 1)\n"
+            "  wave.return(%rc)\n"
+            "}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(B=>rcx, A=>rdx, ctx=>r9) out(result=>rax) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=512)\n"
+            "  code.dsb_align(64)\n"
+            "  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n"
+            "}\n";
+        const fs::path mp = tmp / "mmap_s104.jots";
+        const fs::path mexe = tmp / (std::string("mmap_s104") + exe_ext);
+        write_file_str(mp, mmap_src);
+        auto [rv, ov] = quote_run_cmd(jotverify_bin.string(), {mp.string()});
+        check(rv == 0 && ov.contains("VERIFIED "), "P-1(mmap) pure jotverify failed: " + ov);
+        auto [rb, ob] = quote_run_cmd(jotbuild_bin.string(),
+            {mp.string(), "--format", exe_fmt, "--sandbox", sbox.string(), "-o", mexe.string()});
+        check(rb == 0 && fs::exists(mexe), "P-1(mmap) pure jotbuild failed: " + ob);
+        const fs::path orig_cwd = fs::current_path();
+        fs::current_path(sbox);
+        auto [rx, ox] = quote_run_cmd(mexe.string(), {});
+        fs::current_path(orig_cwd);
+        check(rx == 0, "P-1(mmap) live standalone execution failed (rc=" + std::to_string(rx) + "): " + ox);
+        passed += 3;
+    }
+
+    // 2. P-3: @import "std/..." + -I <dir> resolution in Stage 0 and pure-.jots toolchain (jotverify, jotbuild, jot).
+    {
+        const fs::path inc_dir = tmp / "ext_inc";
+        write_file_str(inc_dir / "my_inc.jots",
+            "@fn inc_add(x:u64) -> u64 {\n"
+            "  proof.stack_bound(64)\n"
+            "  %r:u64 = iadd(x, 7)\n"
+            "  wave.return(%r)\n"
+            "}\n");
+        const std::string p3_src =
+            "@module P3Demo\n"
+            "@import \"std/math\"\n"
+            "@import \"my_inc.jots\"\n"
+            "@unit p3_demo\n"
+            "@cap.grant(none)\n"
+            "@axiom spec(N:u64, Out:region_mut<u64, N>) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n"
+            "  axiom.grounding(dim: N -> scalar)\n"
+            "  req proof.align(Out, 8)\n"
+            "  req proof.size(N <= 64)\n"
+            "  ensures writes(Out)\n"
+            "}\n"
+            "@topology topo(N, Out) {\n  tier.residency(Out, l1_stream)\n}\n"
+            "@wave pipe<W=1>(N, Out) verifies_algebraic(spec) {\n"
+            "  %v:u64 = call.direct(inc_add, N)\n"
+            "  wave.return(%v)\n"
+            "}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(N=>rcx, Out=>rdx, ctx=>r9) out(result=>rax) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=512)\n"
+            "  abi.call_graph(max_depth=4, max_stack_bytes=1024, acyclic=true)\n"
+            "  code.dsb_align(64)\n"
+            "  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n"
+            "}\n";
+        const fs::path p3_file = tmp / "outside_proj" / "p3_demo.jots";
+        const fs::path p3_art = tmp / (std::string("p3_demo") + lib_ext);
+        write_file_str(p3_file, p3_src);
+
+        // Stage 0 import resolution with -I
+        {
+            const auto saved = jot::import_search_dirs();
+            jot::import_search_dirs().push_back(inc_dir);
+            jot::import_search_dirs().push_back(root);
+            auto loaded = load_jots_with_imports(p3_file);
+            jot::import_search_dirs() = saved;
+            check(loaded.has_value(), "Stage 0 P-3 load_jots_with_imports(-I + std/math) failed");
+            auto vr = verify_ir(*loaded);
+            check(vr.ok, "Stage 0 P-3 verify_ir failed");
+        }
+        // Pure jotverify + jotbuild + unified jot with -I
+        auto [rv, ov] = quote_run_cmd(jotverify_bin.string(), {"-I", inc_dir.string(), "-I", root.string(), p3_file.string()});
+        check(rv == 0 && ov.contains("VERIFIED "), "P-3 pure jotverify -I failed: " + ov);
+        auto [rb, ob] = quote_run_cmd(jotbuild_bin.string(),
+            {"-I", inc_dir.string(), "-I", root.string(), p3_file.string(), "--format", lib_fmt, "-o", p3_art.string()});
+        check(rb == 0 && fs::exists(p3_art), "P-3 pure jotbuild -I failed: " + ob);
+        auto [rh, oh] = quote_run_cmd(jothybrid_bin.string(),
+            {"-I", inc_dir.string(), "-I", root.string(), p3_file.string(), "--binary", p3_art.string(), "--no-cache"});
+        check(rh == 0 && oh.contains("VERIFIED "), "P-3 pure jothybrid -I failed: " + oh);
+        auto [rj, oj] = quote_run_cmd(jot_bin.string(),
+            {"verify", p3_file.string(), "-I", inc_dir.string(), "-I", root.string(), "--no-cache", "--tools-dir", tdir});
+        check(rj == 0 && oj.contains("VERIFIED "), "P-3 unified pure jot verify -I failed: " + oj);
+        passed += 5;
+    }
+
+    // 3. T-2: Op arity unification (ir.op_arity) + rich numeric stack_bound & wcet_cycles diagnostics.
+    {
+        const std::string bad_arity =
+            "@unit urem2\n@cap.grant(none)\n"
+            "@axiom spec(N:u64, A:region_mut<u64, 7>) -> void {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n  axiom.grounding(dim: N -> scalar)\n  req proof.align(A, 8)\n  req proof.size(N <= 64)\n  ensures writes(A)\n}\n"
+            "@topology topo(N, A) {\n  tier.residency(A, l1_stream)\n}\n"
+            "@wave pipe<W=1>(N, A) verifies_algebraic(spec) {\n"
+            "  %k:u64 = urem.checked(N, 7)\n"
+            "  store.scalar(A, 0, %k)\n"
+            "  wave.return_void\n}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(N=>rcx, A=>rdx) out(result=>rax) preserve(win64_nonvolatile)\n"
+            "  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n";
+        auto p0 = parse_jots(bad_arity);
+        check(p0.has_value(), "parse bad_arity");
+        auto v0 = verify_ir(*p0);
+        check(!v0.ok && std::any_of(v0.diagnostics.begin(), v0.diagnostics.end(),
+              [](const auto& d) { return d.code == "ir.op_arity"; }),
+              "Stage 0 T-2 failed to emit ir.op_arity");
+        const fs::path p_ar = tmp / "urem2.jots";
+        write_file_str(p_ar, bad_arity);
+        auto [ra, oa] = quote_run_cmd(jotverify_bin.string(), {p_ar.string()});
+        check(ra == 1 && oa.contains("ir.op_arity"), "Pure jotverify T-2 failed to emit ir.op_arity: " + oa);
+
+        // Tight stack_bound(16) -> rich stack=<actual> B > limit=16 B diagnostic (and not masked by ERROR 6 in `jot verify`)
+        const std::string tight_stack =
+            "@module Stack16\n@unit stack16\n@cap.grant(none)\n"
+            "@axiom spec(N:u64, A:region_mut<u64, 8>) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n  axiom.grounding(dim: N -> scalar)\n  req proof.align(A, 8)\n  req proof.size(N <= 64)\n  ensures writes(A)\n}\n"
+            "@topology topo(N, A) {\n  tier.residency(A, l1_stream)\n}\n"
+            "@fn leaf(a:u64, b:u64) -> u64 {\n"
+            "  proof.stack_bound(128)\n"
+            "  %z:u64 = const.u64(0)\n"
+            "  wave.while iter(%i = %z, %s = a) -> (%ie, %se) {\n"
+            "    proof.terminates(max_steps = 8)\n"
+            "    %go:bool = cmp.lt(%i, 2)\n"
+            "    wave.cond(%go)\n"
+            "    %ns:u64 = iadd(%s, b)\n"
+            "    %ni:u64 = iadd(%i, 1)\n"
+            "    wave.yield(%ni, %ns)\n"
+            "  }\n"
+            "  %r:u64 = iadd(%se, %ie)\n  wave.return(%r)\n}\n"
+            "@fn deep(x:u64, y:u64, z:u64, w:u64) -> u64 {\n"
+            "  proof.stack_bound(16)\n"
+            "  %buf:local_mut<u64, 8> = local.buf<u64, 8>()\n"
+            "  store.scalar(%buf, 0, x)\n"
+            "  %x0:u64 = load.scalar<u64>(%buf, 0)\n"
+            "  %u:u64 = call.direct(leaf, %x0, y)\n"
+            "  %v:u64 = call.direct(leaf, z, w)\n"
+            "  %r:u64 = iadd(%u, %v)\n  wave.return(%r)\n}\n"
+            "@wave pipe<W=1>(N, A) verifies_algebraic(spec) {\n"
+            "  %r:u64 = call.direct(deep, N, 2, 3, 4)\n  wave.return(%r)\n}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(N=>rcx, A=>rdx) out(result=>rax) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=512)\n"
+            "  abi.call_graph(max_depth=4, max_stack_bytes=16, acyclic=true)\n"
+            "  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n";
+        const fs::path p_st = tmp / "stack16.jots";
+        write_file_str(p_st, tight_stack);
+        auto [rs, os] = quote_run_cmd(jotbuild_bin.string(),
+            {p_st.string(), "--format", lib_fmt, "-o", (tmp / (std::string("stack16") + lib_ext)).string()});
+        check(rs != 0 && os.contains("stack=") && os.contains("> limit=16 B"),
+              "T-2 jotbuild tight stack_bound missing numeric diagnostic: " + os);
+        auto [rsj, osj] = quote_run_cmd(jot_bin.string(), {"verify", p_st.string(), "--no-cache", "--tools-dir", tdir});
+        check(rsj != 0 && osj.contains("stack=") && osj.contains("> limit=16 B"),
+              "T-2 unified jot verify lost stack_bound diagnostic: " + osj);
+
+        // Tight wcet_cycles(1) -> rich wcet=<actual> > budget=1 diagnostic
+        const std::string tight_wcet =
+            "@unit wcet1\n@cap.grant(none)\n"
+            "@axiom spec(N:u64, A:region_mut<u64, 8>) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n  axiom.grounding(dim: N -> scalar)\n  req proof.align(A, 8)\n  req proof.size(N <= 8)\n"
+            "  req proof.zero_alloc()\n  req proof.wcet_cycles(1)\n  ensures writes(A)\n}\n"
+            "@topology topo(N, A) {\n  tier.residency(A, l1_stream)\n}\n"
+            "@wave pipe<W=1>(N, A) verifies_algebraic(spec) {\n"
+            "  %z:u64 = const.u64(0)\n"
+            "  wave.for %i = 0 to N step 1 iter(%s = %z) -> (%t) {\n"
+            "    proof.terminates(steps = N)\n    proof.affine_bounds(%i < N)\n"
+            "    %n:u64 = iadd(%s, %i)\n    wave.yield(%n)\n  }\n  wave.return(%t)\n}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(N=>rcx, A=>rdx) out(result=>rax) preserve(win64_nonvolatile)\n"
+            "  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n";
+        const fs::path p_wc = tmp / "wcet1.jots";
+        write_file_str(p_wc, tight_wcet);
+        auto [rw, ow] = quote_run_cmd(jotbuild_bin.string(),
+            {p_wc.string(), "--format", lib_fmt, "-o", (tmp / (std::string("wcet1") + lib_ext)).string()});
+        check(rw != 0 && ow.contains("wcet=") && ow.contains("> budget=1"),
+              "T-2 jotbuild tight wcet_cycles missing numeric diagnostic: " + ow);
+        auto [rwj, owj] = quote_run_cmd(jot_bin.string(), {"verify", p_wc.string(), "--no-cache", "--tools-dir", tdir});
+        check(rwj != 0 && owj.contains("wcet=") && owj.contains("> budget=1"),
+              "T-2 unified jot verify lost wcet_cycles diagnostic: " + owj);
+        passed += 6;
+    }
+
+    // 4. T-3: General symbolic urem.checked(%x, D, 0) < D (with req proof.size(D >= 1)) proved with 0 deferred.
+    {
+        const std::string sym_urem =
+            "@unit urem_sym\n@cap.grant(none)\n"
+            "@axiom spec(N:u64, D:u64, A:region_mut<u64, D>) -> void {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n  axiom.grounding(dim: N -> scalar)\n"
+            "  req proof.align(A, 8)\n  req proof.size(N <= 1024)\n  req proof.size(D >= 1)\n  req proof.size(D <= 1024)\n"
+            "  ensures writes(A)\n}\n"
+            "@topology topo(N, D, A) {\n  tier.residency(A, l1_stream)\n}\n"
+            "@wave pipe<W=1>(N, D, A) verifies_algebraic(spec) {\n"
+            "  wave.for %i = 0 to N step 1 {\n"
+            "    proof.terminates(steps = N)\n    proof.affine_bounds(%i < N)\n"
+            "    %idx:u64 = urem.checked(%i, D, 0)\n"
+            "    proof.bounds(%idx < D)\n"
+            "    store.scalar(A, %idx, %i)\n  }\n  wave.return_void\n}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(N=>rcx, D=>rdx, A=>r8) out(result=>rax) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=512)\n"
+            "  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n";
+        auto pu = parse_jots(sym_urem);
+        check(pu.has_value(), "parse sym_urem");
+        check(verify_ir(*pu).ok, "Stage 0 T-3 symbolic urem.checked verify_ir failed");
+        const fs::path p_su = tmp / "urem_sym.jots";
+        write_file_str(p_su, sym_urem);
+        auto [ru, ou] = quote_run_cmd(jotverify_bin.string(), {p_su.string()});
+        check(ru == 0 && ou.contains("VERIFIED ") && ou.contains("0 deferred"),
+              "Pure jotverify T-3 symbolic urem.checked failed: " + ou);
+        passed += 2;
+    }
+
+    // 5. T-4: Loop-free pure @wave unit + unused @fn containing cap.stdio_write pass Stage 0 and pure toolchain.
+    {
+        const std::string loop_free =
+            "@unit o_noproof\n@cap.grant(none)\n"
+            "@axiom spec(A:u64, B:u64, Out:region_mut<u64, 4>) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n  axiom.grounding(dim: A -> scalar)\n  req proof.align(Out, 8)\n  ensures writes(Out)\n}\n"
+            "@topology topo(A, B, Out) {\n  tier.residency(Out, l1_stream)\n}\n"
+            "@wave pipe<W=1>(A, B, Out) verifies_algebraic(spec) {\n"
+            "  %s:u64 = iadd(A, B)\n  store.scalar(Out, 0, %s)\n  wave.return(%s)\n}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(A=>rcx, B=>rdx, Out=>r8) out(result=>rax) preserve(win64_nonvolatile)\n"
+            "  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n";
+        auto plf = parse_jots(loop_free);
+        check(plf.has_value() && verify_ir(*plf).ok, "Stage 0 T-4 loop-free unit verify_ir failed");
+        const fs::path p_lf = tmp / "o_noproof.jots";
+        write_file_str(p_lf, loop_free);
+        auto [rlf, olf] = quote_run_cmd(jot_bin.string(), {"verify", p_lf.string(), "--no-cache", "--tools-dir", tdir});
+        check(rlf == 0 && olf.contains("VERIFIED "), "Pure jot verify T-4 loop-free unit failed: " + olf);
+
+        const std::string dead_cap =
+            "@module DeadCap\n@unit p_deadcap\n@cap.grant(stdio)\n"
+            "@axiom spec(Out:region_mut<u8, 16>) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n  axiom.grounding(dim: Out -> scalar)\n  req proof.align(Out, 8)\n  ensures writes(Out)\n}\n"
+            "@topology topo(Out) {\n  tier.residency(Out, l1_stream)\n}\n"
+            "@fn unused_writer(B:region<u8, 16>) -> u64 {\n"
+            "  proof.stack_bound(256)\n  %w:u64 = cap.stdio_write(B, 4)\n  wave.return(%w)\n}\n"
+            "@wave pipe<W=1>(Out) verifies_algebraic(spec) {\n"
+            "  %r:u64 = const.u64(0)\n  wave.return(%r)\n}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(Out=>rcx, ctx=>r9) out(result=>rax) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=512)\n"
+            "  abi.call_graph(max_depth=4, max_stack_bytes=1024, acyclic=true)\n"
+            "  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n";
+        auto pdc = parse_jots(dead_cap);
+        check(pdc.has_value() && verify_ir(*pdc).ok, "Stage 0 T-4 dead_cap verify_ir failed");
+        const fs::path p_dc = tmp / "p_deadcap.jots";
+        write_file_str(p_dc, dead_cap);
+        auto [rdc, odc] = quote_run_cmd(jot_bin.string(), {"verify", p_dc.string(), "--no-cache", "--tools-dir", tdir});
+        check(rdc == 0 && odc.contains("VERIFIED "), "Pure jot verify T-4 dead_cap failed (bind.used_caps?): " + odc);
+        passed += 4;
+    }
+
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    std::printf("    [v0.4.7] Stage B1: P-1(mmap), P-3(-I/std), T-2(arity/diag), T-3(sym urem), T-4(loop-free/dead-cap) (%u passed, 0 failed)\n", passed);
+}
+
 }  // namespace
 
 void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -4613,6 +4962,9 @@ void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(103, "v0.4.6 Stage A P0 Verification Soundness S-1..S-5 (Bounds, Ensures, Zero-Deferred Default & Build/Hybrid Gate)", [] {
         test_phase_7_31_v046();
+    });
+    suite(104, "v0.4.7 Stage B1: Pure-.jots mmap/atomic AOT, Bundled stdlib (-I/std/), Unified Arity/Diagnostics, Symbolic urem & Loop-Free/Dead-Cap", [] {
+        test_phase_7_32_v047();
     });
 }
 

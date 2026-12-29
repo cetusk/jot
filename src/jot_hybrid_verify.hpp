@@ -19343,6 +19343,15 @@ private:
                 return put(bvs(q));
             }
         }
+        if (op == "urem.checked" && a.size() == 3 && T == "u64") {  // T-3: d != 0 => res < d; d == 0 => res == fb
+            auto db = B(1), fb = B(2);
+            if (db && fb) {
+                const bv::BV q = fresh(d.lhs, T);
+                path_.push_back(S.g.or_(S.eq(*db, c64(0)), S.ult(q, *db)));
+                path_.push_back(S.g.or_(S.ne(*db, c64(0)), S.eq(q, *fb)));
+                return put(bvs(q));
+            }
+        }
         put(typed_fresh(d.lhs, T));  // imul / checked division / fp: an unconstrained value of the right width
     }
 };

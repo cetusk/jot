@@ -15,6 +15,7 @@
   store.scalar(Work, 200576, 0)
   store.scalar(Work, 201700, 0)
   store.scalar(Work, 201701, 0)
+  store.scalar(Work, 210944, 0)
   wave.for %k = 0 to 2048 step 1 unroll(1) {
     proof.terminates(steps = 2048)
     proof.affine_bounds(%k < 2048)
@@ -127,14 +128,180 @@
   %t17:u64 = bit.and(%w0, 255)
   %t18:bool = cmp.eq(%t17, 45)
   %dash:bool = bit.and(%t16, %t18)
+  %is_i2:bool = cmp.eq(len, 2)
+  %is_i_w:bool = cmp.eq(%w0, 18733)
+  %is_I:bool = bit.and(%is_i2, %is_i_w)
+  %k18:u64 = const.u64(18)
+  %k_2b:u64 = select.scalar(%is_I, %k18, %k_2)
   %t19:bool = cmp.ne(%q, 0)
   %t20:u64 = iadd(20, %q)
-  %k1_1:u64 = select.scalar(%t19, %t20, %k_2)
+  %k1_1:u64 = select.scalar(%t19, %t20, %k_2b)
   %t21:bool = cmp.eq(%k1_1, 0)
   %t22:bool = bit.and(%t21, %dash)
   %k99:u64 = const.u64(99)
   %ret:u64 = select.scalar(%t22, %k99, %k1_1)
   wave.return(%ret)
+}
+@fn jb_add_inc(Work:region_mut<u64, 524288>, Path:region_mut<u8, 4096>, off:u64, len:u64) -> void {
+  proof.stack_bound(320)
+  %n:u64 = load.scalar<u64>(Work, 220000)
+  %c1:bool = cmp.lt(%n, 8)
+  %c2:bool = cmp.gt(len, 0)
+  %c3:bool = cmp.le(len, 500)
+  %c12:bool = bit.and(%c1, %c2)
+  %ok:bool = bit.and(%c12, %c3)
+  wave.if (%ok) {
+    %n64:u64 = bit.shl(%n, 6)
+    %base:u64 = iadd(220016, %n64)
+    %k0:u64 = const.u64(0)
+    wave.while iter(%i = %k0) -> (%i_end) {
+      proof.terminates(max_steps = 512)
+      %go:bool = cmp.lt(%i, len)
+      wave.cond(%go)
+      %p:u64 = iadd(off, %i)
+      %c:u64 = call.direct(path_get, Path, %p)
+      call.direct(jb_putb, Work, %base, %i, %c)
+      %ni:u64 = iadd(%i, 1)
+      wave.yield(%ni)
+    }
+    %lat:u64 = iadd(220001, %n)
+    call.direct(st, Work, %lat, len)
+    %nn:u64 = iadd(%n, 1)
+    store.scalar(Work, 220000, %nn)
+  }
+  wave.return_void
+}
+@fn jb_add_inc_env(Work:region_mut<u64, 524288>, Path:region_mut<u8, 4096>, len:u64) -> void {
+  proof.stack_bound(448)
+  %k0:u64 = const.u64(0)
+  wave.while iter(%i = %k0, %st = %k0) -> (%iE, %stE) {
+    proof.terminates(max_steps = 4097)
+    %go:bool = cmp.le(%i, len)
+    wave.cond(%go)
+    %at_end:bool = cmp.eq(%i, len)
+    wave.if (%at_end) -> (%sep:bool) {
+      %tr:bool = const.bool(true)
+      wave.yield(%tr)
+    }
+    wave.else {
+      %c:u64 = call.direct(path_get, Path, %i)
+      %s1:bool = cmp.eq(%c, 59)
+      %s2:bool = cmp.eq(%c, 58)
+      %rel:u64 = isub(%i, %st)
+      %is_d:bool = cmp.eq(%rel, 1)
+      %nxt:u64 = iadd(%i, 1)
+      %lt:bool = cmp.lt(%nxt, len)
+      %nc:u64 = call.direct(path_get, Path, %nxt)
+      %ns1:bool = cmp.eq(%nc, 47)
+      %ns2:bool = cmp.eq(%nc, 92)
+      %nsl:bool = bit.or(%ns1, %ns2)
+      %d0:bool = bit.and(%is_d, %lt)
+      %drv:bool = bit.and(%d0, %nsl)
+      %ndrv:bool = bit.xor(%drv, 1)
+      %s2ok:bool = bit.and(%s2, %ndrv)
+      %sp:bool = bit.or(%s1, %s2ok)
+      wave.yield(%sp)
+    }
+    wave.if (%sep) -> (%nst:u64) {
+      %pl:u64 = isub(%i, %st)
+      call.direct(jb_add_inc, Work, Path, %st, %pl)
+      %sn:u64 = iadd(%i, 1)
+      wave.yield(%sn)
+    }
+    wave.else {
+      wave.yield(%st)
+    }
+    %ni:u64 = iadd(%i, 1)
+    wave.yield(%ni, %nst)
+  }
+  wave.return_void
+}
+@fn jb_inc_path(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Path:region_mut<u8, 4096>, f:u64, k:u64, strip4:u64) -> u64 {
+  proof.stack_bound(448)
+  %n:u64 = load.scalar<u64>(Work, 220000)
+  %ok_k:bool = cmp.lt(k, %n)
+  %k0:u64 = const.u64(0)
+  wave.if (%ok_k) -> (%out_len:u64) {
+    %lat:u64 = iadd(220001, k)
+    %dlen:u64 = call.direct(ld, Work, %lat)
+    %k64:u64 = bit.shl(k, 6)
+    %dbase:u64 = iadd(220016, %k64)
+    %f3:u64 = bit.shl(f, 3)
+    %flen_at:u64 = iadd(86276, %f3)
+    %flen:u64 = call.direct(ld, Work, %flen_at)
+    %fm:u64 = bit.and(f, 511)
+    %dir_at:u64 = iadd(220528, %fm)
+    %skip0_r:u64 = call.direct(ld, Work, %dir_at)
+    %skip_ok:bool = cmp.lt(%skip0_r, %flen)
+    %skip0:u64 = select.scalar(%skip_ok, %skip0_r, %k0)
+    %f10:u64 = bit.shl(f, 10)
+    %fbase:u64 = iadd(3928064, %f10)
+    %rstart0:u64 = iadd(%fbase, %skip0)
+    %rlen0:u64 = isub(%flen, %skip0)
+    %is_lib:bool = call.direct(lib_rel, Src, %rstart0)
+    %do_s4:bool = cmp.ne(strip4, 0)
+    %s4_ok:bool = bit.and(%do_s4, %is_lib)
+    %gt4:bool = cmp.gt(%rlen0, 4)
+    %s4:bool = bit.and(%s4_ok, %gt4)
+    %k4:u64 = const.u64(4)
+    %extra:u64 = select.scalar(%s4, %k4, %k0)
+    %rstart:u64 = iadd(%rstart0, %extra)
+    %rlen:u64 = isub(%rlen0, %extra)
+    %tot0:u64 = iadd(%dlen, %rlen)
+    %tot1:u64 = iadd(%tot0, 1)
+    %fits:bool = cmp.lt(%tot1, 4095)
+    %want_run:bool = bit.or(%s4, %ok_k)
+    %skip_empty:bool = cmp.eq(strip4, 0)
+    %allow:bool = bit.or(%skip_empty, %s4)
+    %go_all:bool = bit.and(%fits, %allow)
+    %go_final:bool = bit.and(%go_all, %want_run)
+    wave.if (%go_final) -> (%res_l:u64) {
+      wave.while iter(%i = %k0) -> (%iE) {
+        proof.terminates(max_steps = 512)
+        %gi:bool = cmp.lt(%i, %dlen)
+        wave.cond(%gi)
+        %ch:u64 = call.direct(jb_getb, Work, %dbase, %i)
+        call.direct(path_set, Path, %i, %ch)
+        %ni:u64 = iadd(%i, 1)
+        wave.yield(%ni)
+      }
+      %last_i:u64 = isub(%dlen, 1)
+      %last_c:u64 = call.direct(jb_getb, Work, %dbase, %last_i)
+      %ns1:bool = cmp.ne(%last_c, 47)
+      %ns2:bool = cmp.ne(%last_c, 92)
+      %add_sl:bool = bit.and(%ns1, %ns2)
+      wave.if (%add_sl) -> (%pos0:u64) {
+        %k47:u64 = const.u64(47)
+        call.direct(path_set, Path, %dlen, %k47)
+        %d1:u64 = iadd(%dlen, 1)
+        wave.yield(%d1)
+      }
+      wave.else {
+        wave.yield(%dlen)
+      }
+      wave.while iter(%j = %k0) -> (%jE) {
+        proof.terminates(max_steps = 4096)
+        %gj:bool = cmp.lt(%j, %rlen)
+        wave.cond(%gj)
+        %sp:u64 = iadd(%rstart, %j)
+        %sc:u64 = call.direct(byte_at, Src, %sp)
+        %dp:u64 = iadd(%pos0, %j)
+        call.direct(path_set, Path, %dp, %sc)
+        %nj:u64 = iadd(%j, 1)
+        wave.yield(%nj)
+      }
+      %final:u64 = iadd(%pos0, %rlen)
+      wave.yield(%final)
+    }
+    wave.else {
+      wave.yield(%k0)
+    }
+    wave.yield(%res_l)
+  }
+  wave.else {
+    wave.yield(%k0)
+  }
+  wave.return(%out_len)
 }
 @fn jb_bad(Work:region_mut<u64, 524288>, msg:u64, why:u64) -> void {
   proof.stack_bound(64)
@@ -406,15 +573,29 @@
           }
         }
         wave.else {
-          %t7:bool = cmp.eq(len, 0)
-          %c_6:bool = bit.or(%t7, %dash2)
-          wave.if (%c_6) {
-            %k3:u64 = const.u64(3)
-            %t8:u64 = iadd(%f, 1)
-            call.direct(jb_bad, Work, %k3, %t8)
+          %c_inc:bool = cmp.eq(%p, 18)
+          wave.if (%c_inc) {
+            %t7_i:bool = cmp.eq(len, 0)
+            wave.if (%t7_i) {
+              %k3_i:u64 = const.u64(3)
+              %t8_i:u64 = iadd(%f, 1)
+              call.direct(jb_bad, Work, %k3_i, %t8_i)
+            }
+            wave.else {
+              call.direct(jb_add_inc, Work, Path, %k0, len)
+            }
           }
           wave.else {
-            call.direct(jb_slot, Work, %p, %i, %f)
+            %t7:bool = cmp.eq(len, 0)
+            %c_6:bool = bit.or(%t7, %dash2)
+            wave.if (%c_6) {
+              %k3:u64 = const.u64(3)
+              %t8:u64 = iadd(%f, 1)
+              call.direct(jb_bad, Work, %k3, %t8)
+            }
+            wave.else {
+              call.direct(jb_slot, Work, %p, %i, %f)
+            }
           }
         }
       }
@@ -470,9 +651,25 @@
             store.scalar(Work, 200042, i)
           }
           wave.else {
-            %k4:u64 = const.u64(4)
-            %t5:u64 = iadd(i, 1)
-            call.direct(jb_bad, Work, %k4, %t5)
+            %c_ia0:bool = cmp.gt(len, 2)
+            %k0_ia:u64 = const.u64(0)
+            %k1_ia:u64 = const.u64(1)
+            %ia_b0:u64 = call.direct(path_get, Path, %k0_ia)
+            %ia_b1:u64 = call.direct(path_get, Path, %k1_ia)
+            %ia_d:bool = cmp.eq(%ia_b0, 45)
+            %ia_I:bool = cmp.eq(%ia_b1, 73)
+            %ia_p:bool = bit.and(%ia_d, %ia_I)
+            %ia_ok:bool = bit.and(%c_ia0, %ia_p)
+            wave.if (%ia_ok) {
+              %k2_ia:u64 = const.u64(2)
+              %ia_l:u64 = isub(len, 2)
+              call.direct(jb_add_inc, Work, Path, %k2_ia, %ia_l)
+            }
+            wave.else {
+              %k4:u64 = const.u64(4)
+              %t5:u64 = iadd(i, 1)
+              call.direct(jb_bad, Work, %k4, %t5)
+            }
           }
         }
       }
@@ -625,7 +822,7 @@
   %caps:u64 = load.scalar<u64>(Work, 32)
   %t1:u64 = load.scalar<u64>(Work, 200051)
   %ker:bool = cmp.ne(%t1, 0)
-  %t2:u64 = bit.and(%caps, 466911)
+  %t2:u64 = bit.and(%caps, 991199)
   %t3:u64 = load.scalar<u64>(Work, 120799)
   %t4:u64 = bit.and(%t3, 36028797018963456)
   %t5:u64 = bit.or(%t2, %t4)
@@ -702,6 +899,20 @@
   call.direct(put_8, Work, Out, %k0)
   wave.return_void
 }
+@fn jb_ext2_v16(s:u64) -> u64 {
+  proof.stack_bound(64)
+  %k0:u64 = const.u64(0)
+  %m:u64 = bit.and(s, 524288)
+  %b_1:bool = cmp.ne(%m, 0)
+  %k15:u64 = const.u64(15)
+  %y:u64 = select.scalar(%b_1, %k15, %k0)
+  %p:u64 = bit.and(s, 512)
+  %b_2:bool = cmp.ne(%p, 0)
+  %k48:u64 = const.u64(48)
+  %q:u64 = select.scalar(%b_2, %k48, %k0)
+  %ret:u64 = bit.or(%y, %q)
+  wave.return(%ret)
+}
 @fn jb_ext2_ro(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
   proof.stack_bound(448)
   %f:u64 = load.scalar<u64>(Work, 200060)
@@ -721,6 +932,8 @@
     call.direct(jb_ext2_put2, Work, Out, %x)
     %z:u64 = call.direct(jb_ext2_v33, %s)
     call.direct(jb_ext2_put2, Work, Out, %z)
+    %v16:u64 = call.direct(jb_ext2_v16, %s)
+    call.direct(jb_ext2_put2, Work, Out, %v16)
   }
   wave.return_void
 }
@@ -734,6 +947,10 @@
     %fmt:u64 = load.scalar<u64>(Work, 33)
     %id:u64 = iadd(18, %fmt)
     call.direct(emit_blob, Work, Out, %id)
+    %e2_end:u64 = load.scalar<u64>(Work, 6)
+    %e2_al:u64 = call.direct(align_up_64, %e2_end)
+    %k144_e2:u64 = const.u64(144)
+    call.direct(pad_to, Work, Out, %e2_al, %k144_e2)
   }
   wave.return_void
 }

@@ -6,6 +6,31 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.4.7] - 2026-12-29 — Stage B1: Pure-`.jots` `mmap`/`atomic` AOT, Bundled Stdlib (`-I`/`std/`), Unified Arity/Diagnostics, Symbolic `urem` & Loop-Free/Dead-Cap Units
+
+`v0.4.7` delivers the Stage B1 developer-experience and self-contained toolchain milestones (**`P-1(mmap)`**, **`P-3`**, **`T-2`**, **`T-3`**, **`T-4`**) across both Stage 0 and the pure-`.jots` self-hosted toolchain.
+
+### Highlights
+
+- **Pure-`.jots` Standalone `cap.mmap_*` + `cap.atomic_*` AOT & Capability Matrix (`P-1`)**:
+  - Extended `tools/build/{lexer,parser,codegen_x64,emit_exe,jb}.jots` with `mmap` capability parsing, `cap.mmap_{open_ro,size,read,close}` (`77..80`), `cap.atomic_{add,cas}` (`81..82`), and unified `DISPATCH_EXT2_{WIN,LINUX}` (`v038` + `v033` + `v016` with `ExeConstV016` + 64-byte NOP tail alignment).
+  - Fixed `atomic_add`/`atomic_cas` capability bit (`kCapParallel`) in `tools/verify/vlib.jots` and added a full Stage 0 / Stage 1 OS capability matrix to `README.md` / `README.ja.md`.
+- **Self-Contained Releases & Module Resolution (`P-3`)**:
+  - Updated `.github/workflows/release.yml` to bundle `lib/*.jots` and `skills/jot/SKILL.md` directly inside Linux and Windows release archives.
+  - Added repeatable `-I <dir>` / `-I<dir>`, `JOT_LIB_PATH` (`;` on Windows, `:` on Linux), executable-relative `lib/` lookup, and `@import "std/<mod>[.jots]"` normalization across Stage 0 (`src/jot_ir.hpp`, `src/jot_main.cpp`) and pure-`.jots` tools (`tools/common/jotir.jots`, `tools/jotverify.jots`, `tools/jothybrid.jots`, `tools/build/{imports,jb}.jots`, `tools/jotbuild.jots`, `tools/jot.jots`).
+- **Frontend Op Arity Unification & Rich Numeric Diagnostics (`T-2`)**:
+  - Added unified scalar operation arity checks (`ir.op_arity`) to both Stage 0 (`src/jot_tcb.hpp`) and pure-`.jots` `tools/verify/{vlib,verify_ir}.jots`.
+  - Enriched `tools/build/emit_exe.jots` certifier failures to report exact `stack=<actual> B > limit=<limit> B` (with offending `fn` id) and `wcet=<actual> > budget=<budget>`, enabled detailed diagnostics by default in `tools/jotbuild.jots`, and fixed `tools/jot.jots` (`jo_artifact`) so `ERROR 8` certifier errors are never overwritten by `pe-exe`/`elf-kernel` fallback.
+- **General Symbolic `urem.checked` SMT Lemma (`T-3`)**:
+  - Added the sound contract `d != 0 => res < d; d == 0 => res == fb` for both constant and symbolic divisors in Stage 0 (`src/jot_hybrid_verify.hpp` `SymWalk`, `src/jot_tcb.hpp` `IndexFacts` with `axiom_positive_params`) and pure-`.jots` `tools/verify/sat_smt.jots` (`se_div`), proving symbolic `urem.checked(%i, D, 0) < D` with `0 deferred`.
+- **Loop-Free Pure `@wave` Units & Unused-`@fn` Capability Handling (`T-4`)**:
+  - Allowed loop-free non-empty straight-line `@wave` units in both Stage 0 (`src/jot_tcb.hpp`) and pure-`.jots` `tools/verify/verify_ir.jots` (requiring loop witnesses only when loops exist).
+  - Updated pure-`.jots` `tools/hybrid/tier1_emu.jots` (`t1_bind`) to scan all parsed IR function bodies for granted `cap.*` ops, eliminating false `bind.used_caps` rejections when unused `@fn`s remain from `@import` libraries.
+- **Adversarial Suite 104 (`kTotalSuites = 104`)**:
+  - Added **Suite 104** (`tests/jot_tests_phase7.cpp`, 20 checks across Stage 0 and pure-`.jots` tools), verified on Windows MSVC (`/W4 /WX`, 0 warnings) and Linux GCC 14.3 (`-Wall -Wextra -Werror`, 0 warnings) with bit-identical Stage 1 fixed points (`pe-exe: f0993d0b...`, `elf-exe: b4d20445...`) and 14-suite zero-C++ `bootstrap_pure.{ps1,sh}`.
+
+---
+
 ## [v0.4.6] - 2026-12-29 — Stage A: P0 Verification Soundness (`S-1`–`S-5`), Strict 0-Deferred Default & Unified Verification Gate
 
 `v0.4.6` closes all five P0 verification soundness gaps (`S-1` through `S-5`) across both Stage 0 (`src/jot_tcb.hpp`) and the pure-`.jots` self-hosted toolchain (`tools/jotverify.jots`, `tools/jothybrid.jots`, `tools/jot.jots`), ensuring that `VERIFIED` (exit `0`) guarantees no unproven dynamic or out-of-bounds constant region access, no unvalidated/refuted `ensures` postconditions, no silent deferred SMT obligations, and no unverified bypass through `jothybrid` or `jot build`.

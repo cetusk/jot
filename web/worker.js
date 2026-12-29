@@ -6,6 +6,7 @@ const U64_MAX = (1n << 64n) - 1n;
 const APP_EXTENT = 65536;       // bytes of State and of Fb in the sealed app ABI
 const OS_CAPS = 1 << 14;        // jot_os_browser is granted irq (the 60 Hz PIT) and nothing else
 const ALL_TOOL_CAPS = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 4);  // stdio, fs_read, fs_write, args
+const VERIFY_TOOL_CAPS = ALL_TOOL_CAPS | (1 << 6);                // + env (JOT_LIB_PATH; browser returns not-found)
 const enc = new TextEncoder(), dec = new TextDecoder();
 
 let compiler = null;            // WebAssembly.Module of jotc_wasm.wasm
@@ -30,6 +31,7 @@ function runTool(module, args, files) {
       case 4: files.set(dec.decode(view(a, b)), view(c, d).slice()); return d;             // fs_write
       case 6: return Number(a) < args.length ? fill(enc.encode(args[Number(a)]), b, c) : U64_MAX;   // args_copy
       case 7: return BigInt(args.length);                                                  // args_count
+      case 10: return U64_MAX;                                                             // env_get (none in browser)
       default: throw new Error('capability op ' + op + ' is not provided');
     }
   };
@@ -132,7 +134,7 @@ async function boot(base) {
   };
   admit('jotc_wasm.wasm', root.bytes, { caps: ALL_TOOL_CAPS });
   const [pv, os, opt, desk] = await modBytesP;
-  admit('jotverify.wasm', pv, { caps: ALL_TOOL_CAPS });
+  admit('jotverify.wasm', pv, { caps: VERIFY_TOOL_CAPS });
   admit('jot_os_browser.wasm', os, { caps: OS_CAPS, zeroAlloc: true });
   admit('jot_os_opt.wasm', opt, { caps: 0, zeroAlloc: true });
   admit('jot_os_desk.wasm', desk, { caps: OS_CAPS, zeroAlloc: true });

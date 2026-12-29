@@ -1440,9 +1440,37 @@ struct IndexFact {
         return false;
     }
 };
+inline std::set<std::string> axiom_positive_params(const UnitIR& ir) {
+    std::set<std::string> pos;
+    const Directive* ax = ir.find("axiom");
+    if (!ax) return pos;
+    for (const Stmt& s : ax->body) {
+        if (!starts_with(s.head, "req ")) continue;
+        const auto c = parse_call(trim(std::string_view(s.head).substr(4)));
+        if (!c || c->args.size() != 1) continue;
+        if (c->name == "proof.pow2") {
+            const std::string_view p = trim(c->args[0]);
+            if (is_ident(p, false)) pos.insert(std::string(p));
+        } else if (c->name == "proof.size") {
+            const std::string_view e = trim(c->args[0]);
+            if (const size_t ge = e.find(">="); ge != std::string_view::npos) {
+                const std::string_view lhs = trim(e.substr(0, ge));
+                const auto rhs = parse_uint(trim(e.substr(ge + 2)));
+                if (is_ident(lhs, false) && rhs && *rhs >= 1) pos.insert(std::string(lhs));
+            } else if (const size_t gt = e.find('>'); gt != std::string_view::npos && (gt + 1 >= e.size() || e[gt + 1] != '=')) {
+                const std::string_view lhs = trim(e.substr(0, gt));
+                const auto rhs = parse_uint(trim(e.substr(gt + 1)));
+                if (is_ident(lhs, false) && rhs) pos.insert(std::string(lhs));
+            }
+        }
+    }
+    return pos;
+}
+
 class IndexFacts {
 public:
-    explicit IndexFacts(const std::vector<IrContract::IrParamSpec>& params) : params_(params) {
+    explicit IndexFacts(const std::vector<IrContract::IrParamSpec>& params, std::set<std::string> pos_params = {})
+        : params_(params), pos_params_(std::move(pos_params)) {
         for (const auto& p : params) {
             if (!p.is_region) types_[p.name] = p.type_text;
         }
@@ -1467,6 +1495,7 @@ private:
     using Defs = std::map<std::string, Def, std::less<>>;
     using Facts = std::vector<IndexFact>;
     const std::vector<IrContract::IrParamSpec>& params_;
+    std::set<std::string> pos_params_;
     SsaTypes types_;
 
     static bool is_u64(const SsaTypes& T, std::string_view n) {
@@ -1837,13 +1866,20 @@ private:
                     }
                 }
             } else if (c->name == "urem.checked" && c->args.size() == 3) {
-                if (const auto dv = value(D, c->args[1]); dv && *dv > 0) {
-                    const std::string_view fb = trim(c->args[2]);
+                const std::string_view ds = trim(c->args[1]);
+                const std::string_view fb = trim(c->args[2]);
+                if (const auto dv = value(D, ds); dv && *dv > 0) {
                     const auto fv = value(D, fb);
                     const bool fb_ok = (fv && *fv < *dv) || std::any_of(F.begin(), F.end(), [&](const IndexFact& fx) {
                         return fx.name == fb && fx.off == 0 && fx.lit && *fx.lit <= *dv;
                     });
                     if (fb_ok) made.push_back(IndexFact{name, 0, std::to_string(*dv), dv, true});
+                } else if (is_u64(T, ds) && pos_params_.count(std::string(ds)) != 0) {
+                    const auto fv = value(D, fb);
+                    const bool fb_ok = (fv && *fv == 0) || std::any_of(F.begin(), F.end(), [&](const IndexFact& fx) {
+                        return fx.name == fb && fx.off == 0 && fx.covers(ds);
+                    });
+                    if (fb_ok) made.push_back(IndexFact{name, 0, std::string(ds), std::nullopt, true});
                 }
             } else if (c->name == "udiv.checked" && c->args.size() == 3) {
                 if (const auto dv = value(D, c->args[1]); dv && *dv >= 1) {
@@ -2133,7 +2169,7 @@ inline bool check_elem_index(const UnitIR& ir, const TypeRegistry& types, Diag&&
                 params.push_back(std::move(ps));
             }
         }
-        IndexFacts(params).walk(d.body, [&](const Stmt& s, const std::vector<IndexFact>& facts) {
+        IndexFacts(params, axiom_positive_params(ir)).walk(d.body, [&](const Stmt& s, const std::vector<IndexFact>& facts) {
             const std::string_view h = s.head;
             if (const size_t lb = h.find(" = local.buf<"); lb != std::string_view::npos && starts_with(h, "%")) {
                 const std::string_view lhs = h.substr(0, lb);
@@ -2264,7 +2300,7 @@ inline bool check_scalar_guards(const UnitIR& ir, Diag&& diag) {
         };
         const auto enter = [&] { scopes.push_back(scopes.back()); };
         const auto leave = [&] { scopes.pop_back(); };
-        IndexFacts(params).walk(d.body, [&](const Stmt& s, const std::vector<IndexFact>& facts) {
+        IndexFacts(params, axiom_positive_params(ir)).walk(d.body, [&](const Stmt& s, const std::vector<IndexFact>& facts) {
             auto& [compared, plus, konst, vtype, tiled_affine] = scopes.back();
             const std::string_view h = s.head;
             if (const size_t lb = h.find(" = local.buf<"); lb != std::string_view::npos && starts_with(h, "%")) {
@@ -3382,6 +3418,33 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                     ++res.contract.terminates;
                 }
             }
+            // T-2: unify core scalar operation arity checks in the IR frontend so jotverify and jotbuild agree.
+            if (starts_with(h, "%")) {
+                const size_t eq = h.find(" = ");
+                if (eq != std::string_view::npos) {
+                    if (const auto oc = parse_call(trim(h.substr(eq + 3)), true)) {
+                        const std::string_view op = oc->name;
+                        size_t want = 0;
+                        if (op == "udiv.checked" || op == "urem.checked" || op == "sdiv.checked" || op == "srem.checked" ||
+                            op == "select.scalar" || op == "ffma") {
+                            want = 3;
+                        } else if (op == "iadd" || op == "isub" || op == "imul" || op == "imul.hi_u64" || op == "imul.hi_i64" ||
+                                   op == "bit.and" || op == "bit.or" || op == "bit.xor" || op == "bit.shl" || op == "bit.shr" ||
+                                   op == "bit.sar" || op == "bit.rol" || op == "bit.ror" || op == "cmp.eq" || op == "cmp.ne" ||
+                                   op == "cmp.lt" || op == "cmp.le" || op == "cmp.gt" || op == "cmp.ge" || op == "fadd" ||
+                                   op == "fsub" || op == "fmul" || op == "fdiv" || op == "fmin" || op == "fmax") {
+                            want = 2;
+                        } else if (op == "bit.not" || op == "bit.ctz" || op == "bit.clz" || op == "bit.popcnt" ||
+                                   op == "bit.bswap" || op == "ineg" || op == "fsqrt" || op == "fabs" || op == "fneg" ||
+                                   op == "fround" || op == "ffloor" || op == "fceil" || op == "ftrunc") {
+                            want = 1;
+                        }
+                        if (want != 0 && oc->args.size() != want) {
+                            add("ir.op_arity", where, std::format("{} expects {} argument(s), got {}", op, want, oc->args.size()));
+                        }
+                    }
+                }
+            }
             // Phase 2.4: cap.<op>(...) needs its capability in @cap.grant(...) (ir.cap_ungranted).
             for (const CapOpUse& u : find_cap_ops(h)) {
                 const auto sig = cap_op_signature(u.name);
@@ -3503,9 +3566,11 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
         check_byte_ops(w->body, res.contract.params, "@wave", add);
         check_const_ops(w->body, res.contract.const_pool.get(), res.contract.params, "@wave", add);
         const IrContract& c = res.contract;
-        if (c.wave_loops == 0 && c.while_loops == 0) add("ir.wave_loop_missing", "@wave", "no wave.loop / wave.for found");
-        if (c.affine_bounds == 0 && (c.wave_loops > 0 || c.while_loops == 0)) add("ir.affine_missing", "@wave", "no proof.affine_bounds witness");
-        if (c.terminates == 0) add("ir.terminates_missing", "@wave", "no proof.terminates witness");
+        // T-4: loop-free pure @wave bodies are valid straight-line units; loop witnesses are required only when loops exist.
+        const bool has_loops = c.wave_loops > 0 || c.while_loops > 0;
+        if (w->body.empty()) add("ir.wave_loop_missing", "@wave", "empty @wave body");
+        if (c.wave_loops > 0 && c.affine_bounds == 0) add("ir.affine_missing", "@wave", "no proof.affine_bounds witness");
+        if (has_loops && c.terminates == 0) add("ir.terminates_missing", "@wave", "no proof.terminates witness");
     }
 
     // ---- Phase 2.2: @fn <name>(params) -> RetType { proof.stack_bound(B) ... } ------------

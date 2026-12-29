@@ -56,8 +56,8 @@ try {
         Write-Host "[web] tools/jotc_wasm.jots -> jotc_wasm.exe (by $stage1)"
         Invoke-Tool $stage1 @('tools/jotc_wasm.jots', $Jotc, 'pe-exe') 'BUILT '
     }
-    # Capabilities: 23 is stdio, fs_read, fs_write and args; 16384 is irq, the 60 Hz timer of the kernel; 0 is pure zero-cap.
-    foreach ($u in @('tools/jotc_wasm.jots', '23'), @('tools/jotverify.jots', '23'), @('os/jot_os_browser.jots', '16384', '--zero-alloc'), @('os/jot_os_opt.jots', '0', '--zero-alloc'), @('os/jot_os_desk.jots', '16384', '--zero-alloc'), @('os/jot_browser_shield.jots', '0', '--zero-alloc')) {
+    # Capabilities: 23 is stdio, fs_read, fs_write and args; 87 adds env (JOT_LIB_PATH); 16384 is irq, the 60 Hz timer of the kernel; 0 is pure zero-cap.
+    foreach ($u in @('tools/jotc_wasm.jots', '23'), @('tools/jotverify.jots', '87'), @('os/jot_os_browser.jots', '16384', '--zero-alloc'), @('os/jot_os_opt.jots', '0', '--zero-alloc'), @('os/jot_os_desk.jots', '16384', '--zero-alloc'), @('os/jot_browser_shield.jots', '0', '--zero-alloc')) {
         $name = [IO.Path]::GetFileNameWithoutExtension($u[0]) + '.wasm'
         $file = Join-Path $Tmp $name
         Invoke-Tool $Jotc @($u[0], '-o', $file) 'BUILT '

@@ -9,7 +9,8 @@
 @import "build/jb.jots"
 @import "build/emit_kernel.jots"
 @module jotbuild
-@cap.grant(args, fs_read, fs_write, stdio)
+@cap.grant(args, env, fs_read, fs_write, stdio)
+@const bytes JB_ENV_LP = utf8("JOT_LIB_PATH")
 @unit jotbuild
 @axiom spec(Path:region_mut<u8, 4096>, Src:region_mut<u64, 524288>, Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> u64 {
   fp.mode(strict_ieee, ftz_daz=off)
@@ -49,6 +50,13 @@
 @wave pipe<W=1>(Path, Src, Work, Out) verifies_algebraic(spec) {
   call.direct(prepare, Work, Src)
   call.direct(jb_wipe, Work)
+  %lp_len:u64 = cap.env_get(JB_ENV_LP, 12, Path, 4096)
+  %lp_ok1:bool = cmp.gt(%lp_len, 0)
+  %lp_ok2:bool = cmp.le(%lp_len, 4096)
+  %lp_ok:bool = bit.and(%lp_ok1, %lp_ok2)
+  wave.if (%lp_ok) {
+    call.direct(jb_add_inc_env, Work, Path, %lp_len)
+  }
   %argc:u64 = cap.args_count()
   wave.for %a = 0 to 64 step 1 unroll(1) {
     proof.terminates(steps = 64)
@@ -104,7 +112,8 @@
   %good:bool = cmp.eq(%bad, 0)
   wave.if (%good) -> (%r:u64) {
     %dflag:u64 = load.scalar<u64>(Work, 200021)
-    store.scalar(Work, 2064, %dflag)
+    %dflag1:u64 = bit.or(%dflag, 1)
+    store.scalar(Work, 2064, %dflag1)
     %ii:u64 = load.scalar<u64>(Work, 200013)
     %ii_1:u64 = isub(%ii, 1)
     %inlen:u64 = cap.args_copy(%ii_1, Path, 4096)
@@ -148,7 +157,32 @@
           }
           wave.yield(%lg_2)
         }
-        call.direct(file_loaded, Work, Src, %lg_end)
+        wave.for %itry = 0 to 16 step 1 unroll(1) iter(%ig = %lg_end) -> (%ig_end) {
+          proof.terminates(steps = 16)
+          proof.affine_bounds(%itry < 16)
+          %iones:u64 = const.u64(18446744073709551615)
+          %imiss:bool = cmp.eq(%ig, %iones)
+          wave.if (%imiss) -> (%ig_2:u64) {
+            %ik_idx:u64 = bit.shr(%itry, 1)
+            %is_s4:u64 = bit.and(%itry, 1)
+            %im:u64 = call.direct(jb_inc_path, Work, Src, Path, %file, %ik_idx, %is_s4)
+            %im_1:u64 = bit.and(%im, 4095)
+            %isome:bool = cmp.ne(%im_1, 0)
+            wave.if (%isome) -> (%ig_3:u64) {
+              %ir:u64 = cap.fs_read(Path, %im_1, Src, %room)
+              wave.yield(%ir)
+            }
+            wave.else {
+              wave.yield(%ig)
+            }
+            wave.yield(%ig_3)
+          }
+          wave.else {
+            wave.yield(%ig)
+          }
+          wave.yield(%ig_2)
+        }
+        call.direct(file_loaded, Work, Src, %ig_end)
         call.direct(diag_load, Work, Src, %file)
       }
       call.direct(template_text, Work, Src)
