@@ -6,6 +6,26 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.4.9] - 2026-12-29 — Stage C: Maintainability Sugar (`L-1`), Ergonomics & Spec Clarity (`L-2`), LICM + Practical Stdlib (`linalg`/`strbuf`/`fft`) + Debug Trace (`L-3`)
+
+`v0.4.9` completes Stage C — the final stage of the external real-world migration feedback roadmap (**`L-1`**, **`L-2`**, **`L-3`**) — across both Stage 0 (`src/`) and the pure-`.jots` self-hosted toolchain (`tools/`, `lib/`), without relaxing any Minimal TCB or `JOT-HYBRID/8` obligation.
+
+### Highlights
+
+- **Deterministic Surface Desugarer (`L-1` & `L-2`) — Untrusted Pre-Pass Outside All TCBs**:
+  - Implemented `src/jot_desugar.hpp` (Stage 0, zero-overhead fast bypass for canonical `.jots`, excluded from minimal Genesis seed) and pure-`.jots` `tools/common/desugar.jots` + standalone 21st pure-`.jots` program `tools/jotdesugar.jots` (wired into unified `jot desugar` via `tools/jot.jots` and `tools/run/proclib.jots`).
+  - **`L-1` Maintainability Sugar**: `//` line comments outside string literals, typed scalar constants (`@const u64|i64|u32|i32 NAME = <int>`), `@layout Name { field: offset, ... }` (auto `Name.SIZE`), `@enum Name { A = 0, B, ... }`, `@slice Name = Base[off, len]` (`BASE`/`LEN`/`END`), `@const f32|f64 TBL = [...]` (exact IEEE-754 LE hex table), and element-indexed `const.load<f64>(TBL, idx)` / `const.load<f32>(TBL, idx)` lowered to `const.load<u64|u32>` + `cast.bitcast_*`.
+  - **`L-2` Ergonomics & Spec Clarity**: `%r:T = eval(<infix>)` deterministic recursive-descent precedence lowering (strict left-to-right IEEE-754 for `f32`/`f64`), `%u:u32 = cast.f64_to_u32_trunc(x)` exact saturating 5-op lowering (bit-exact across all 6 backends), direct parameter `wave.switch (param)`, multi-value `wave.case v1, v2 { ... }` (with local SSA `__c<k>` alpha-renaming), `proof.stack_bound(auto)` transitive call-graph bound inference, and explicit `const.load<T>(TBL, idx)` element-index semantics in `skills/jot/SKILL.md`.
+- **Proof-Carrying LICM, 3 New Practical Stdlib Modules & Source-Line Execution Trace (`L-3`)**:
+  - **`L-3a` Proof-Carrying LICM**: Added `apply_licm_pass` (`egraph_licm` candidate) in Stage 0 `src/jot_wave_superopt.hpp` and `jo_licm_hoist` in pure-`.jots` `tools/jotopt.jots` (hoisting pure loop-invariant definitions out of `wave.for`/`wave.while` loops while pinning `JOT-SUPEROPT/1` `axiom_digest`).
+  - **`L-3b` New Practical Stdlib Modules (`lib/`, 29 → 32 modules)**: Added `lib/linalg.jots` (`dot`, `norm2`, `axpy`, `matvec`, `matmul`, `solve2x2`, `solve3x3`), `lib/strbuf.jots` (constant-time branchless bounded string builder with decimal/hex64 formatting), and `lib/fft.jots` (in-place radix-2 Cooley-Tukey FFT/IFFT), all verified with **0 deferred** under pure `jotverify` and `JOT-HYBRID/8`.
+  - **`L-3c` Execution Trace (`--trace-lines`)**: Added `--trace-lines` to `jot run` (`src/jot_main.cpp`) emitting source-attributed function/PC spans in both text (`[trace-lines]`) and JSON (`"trace_lines":[...]`).
+- **Adversarial Suite 106 (`kTotalSuites = 106`)**:
+  - Added **Suite 106** (`tests/jot_tests_phase7.cpp`, 14 checks across Stage 0 and pure-`.jots` `jotdesugar`, `jot desugar`, `jotopt`, `jotverify`, and live execution of `std/linalg` + `std/strbuf` + `std/fft`).
+  - Verified on Windows MSVC (`/W4 /WX`, 0 warnings, **106/106 suites PASS**, `bootstrap_pure.ps1` PASS) and Linux GCC 14.3 (`-Wall -Wextra -Werror`, 0 warnings, **21 pure-`.jots` programs**, `bootstrap_pure.sh` **76/76 PASS**, bit-identical cross-OS Stage 1 fixed points `pe-exe: f0993d0b...` / `elf-exe: b4d20445...`).
+
+---
+
 ## [v0.4.8] - 2026-12-29 — Stage B2: Modular `jothybrid` (`--fn`/`--step-limit`/`.jotmap` PC Attribution) & Dynamic Native Library FFI (`@cap.grant(ffi)`)
 
 `v0.4.8` delivers the Stage B2 scalability and native-interoperability milestones (**`T-1`** and **`P-2`**) across both Stage 0 (`src/`) and the pure-`.jots` self-hosted toolchain (`tools/`).

@@ -186,6 +186,9 @@ Top-level directives appear in canonical order: `@import` → `@module` → `@un
 | `lib/http.jots` | HTTP/1.x request parser, case-insensitive header lookup, response-head writer, strict RFC 4648 Base64 |
 | `lib/kv.jots` | Crash-safe WAL frame codec (`JKV1`, CRC-32), open-addressing key index, WAL replay with torn-tail / mid-stream corruption detection; imports `lib/deflate.jots`, `lib/bytes.jots` |
 | `lib/cli.jots` | Argument helpers: `cli_eq`, `cli_starts_with`, `cli_is_flag`, `cli_find_eq`, strict `cli_parse_u64`; imports `lib/bytes.jots`, `lib/strconv.jots` |
+| `lib/linalg.jots` | Bounded `f64` linear algebra: `linalg_dot_f64`, `linalg_norm2_f64`, `linalg_axpy_f64`, `linalg_matvec_f64`, `linalg_matmul_f64`, `linalg_solve2x2_f64`, `linalg_solve3x3_f64` |
+| `lib/strbuf.jots` | Bounded mutable string/byte builder: `sb_init`, `sb_len`, `sb_push_byte`, `sb_push_slice`, `sb_push_u64`, `sb_push_hex64`, `sb_eq_slice` |
+| `lib/fft.jots` | Pure-`.jots` in-place radix-2 Cooley-Tukey complex FFT / IFFT: `fft_bitrev`, `fft_radix2_f64(Re, Im, n, inv)` (power-of-2 `2..1024`); imports `lib/math.jots` |
 
 ### Phase 4.8A library contracts (`crypto`, `deflate`, `png`, `http`, `kv`, `cli`)
 
@@ -228,3 +231,27 @@ Shared conventions:
 - `kv_replay_wal(Wal, N, wal_len, Idx, IN, MetaOut:region_mut<u64,4>) -> u64` applies frames from offset 0 to an initialized index and returns `valid_end`, the offset after the last frame applied. `MetaOut = [frames applied, status, live keys, valid_end]` with status `0` clean (the log ends exactly at `valid_end`), `1` torn tail (a truncated last frame, or a last frame whose declared end is `wal_len` and whose CRC fails, with no valid frame anywhere behind it), `2` mid-stream corruption (an invalid frame with data behind it, or one whose damaged length hides a later valid frame), `3` index full. Truncate only for status `1`; with status `2` do not write, and do not trust a value either: a later frame may have replaced it. `kv_replay_from(Wal, N, start, frames0, wal_len, Idx, IN, MetaOut)` continues a replay at `start`.
 
 **`lib/cli.jots`**: `cli_eq(Arg, AN, arg_len, Lit, LN, lit_len)` and `cli_starts_with(Arg, AN, arg_len, Prefix, PN, pre_len)` (byte-exact), `cli_is_flag(Arg, AN, arg_len)` (`1` when `arg_len >= 2` and `Arg[0] = '-'`, `--` included), `cli_find_eq(Arg, AN, arg_len)` (index of the first `=`, else `UINT64_MAX`), `cli_parse_u64(Arg, AN, arg_len, OutVal:region_mut<u64,1>) -> u64`: `1` with the value for 1..20 decimal digits that fit in `u64` (leading zeros allowed), else `0` with `OutVal[0] = 0` (no sign, no whitespace, no overflow).
+
+---
+
+## Stage C Surface Syntax, Ergonomics & Spec Clarifications (`v0.4.9`)
+
+All surface-syntax constructs below are lowered deterministically by the untrusted canonicalizer (`src/jot_desugar.hpp` in Stage 0, `tools/common/desugar.jots` in pure-`.jots` tools) into 100% canonical `L0..L3` `.jots` BEFORE verification; existing canonical files take a zero-overhead bypass and every desugared file still passes the exact same Minimal TCB and `JOT-HYBRID/8` checks.
+
+- **Line comments**: `// ...` outside `"..."` string literals is stripped (preserving line numbers).
+- **Compile-time scalar constants**: `@const u64 HEADER_SIZE = 44` (also `i64`, `u32`, `i32`; decimal or `0x` hex). Substituted at whole-identifier boundaries outside strings.
+- **Named layouts, enums, and static sub-region slices**:
+  - `@layout Hdr { magic:0, size:8, flags:16 }` expands `Hdr.magic -> 0`, `Hdr.size -> 8`, `Hdr.flags -> 16`, and auto-generates `Hdr.SIZE -> 24` unless explicitly specified.
+  - `@enum State { IDLE=0, RUN, DONE=10 }` expands `State.IDLE -> 0`, `State.RUN -> 1`, `State.DONE -> 10`.
+  - `@slice Payload = Buf[64, 1024]` expands `Payload.BASE -> 64`, `Payload.LEN -> 1024`, `Payload.END -> 1088` — use this pattern to partition a single region cleanly without exceeding the 8-region ABI limit.
+- **Native `f32` / `f64` constant tables**: `@const f32 COEFF = [1.0, -2.5, 0.25]` and `@const f64 WEIGHTS = [0.5, 3.141592653589793]` lower deterministically to IEEE-754 little-endian `@const bytes <Name> = hex(...)`.
+- **`const.load<T>(TBL, idx)` indexing rule**: `idx` is always an **element index** (byte offset `idx * sizeof(T)`), NOT a raw byte offset. For `@const f64 WEIGHTS = [a, b, c]`, `const.load<f64>(WEIGHTS, 1)` loads `b` (bytes `8..15`), and `const.len(WEIGHTS)` returns the raw byte length (`24`).
+- **Surface infix expressions**: `%y:f64 = eval(a * b + c)` and `%k:u64 = eval((a + b) * c ^ 7)` expand left-to-right with standard operator precedence (`|` < `^` < `&` < `<<`,`>>` < `+`,`-` < `*`,`/` < unary `-` < parens) into canonical SSA temps without reassociating floating-point operations.
+- **Automatic stack bound inference**: `proof.stack_bound(auto)` inside `@fn` computes a conservative 64-byte-aligned transitive stack bound from `local.buf` allocations and `call.direct` callees (still certified against `abi.call_graph(max_stack_bytes=...)`).
+- **`wave.switch` & cast ergonomics**:
+  - Direct parameter switch `wave.switch (p)` (without `%` prefix) is automatically bound to a temporary `%__swN:u64 = iadd(p, 0)`.
+  - Multi-value case arms `wave.case 1, 2, 3 { ... }` expand into canonical single-value `wave.case` arms.
+  - `%u:u32 = cast.f64_to_u32_trunc(%x)` lowers to exact saturating IEEE-754 unsigned 32-bit truncation (`[0, 4294967295]`, NaN -> `0`) across all 6 target architectures.
+- **Debug source-line trace & proof-carrying LICM**:
+  - `jot run unit.jots --trace-lines [--json]` prints `.jotmap`-attributed function/source-line provenance spans alongside execution telemetry.
+  - `jot opt` (`JOT-SUPEROPT/1`) performs proof-carrying Loop-Invariant Code Motion (LICM) + constant folding + CSE + DCE under strict L0 `@axiom` digest pinning.

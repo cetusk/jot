@@ -5,7 +5,7 @@
 @unit jot
 @cap.grant(stdio, fs_read, fs_write, args, env, random, proc)
 @const bytes JO_TEXT = utf8("usage: jot <command> [arguments] [--tools-dir <dir>]      (pure .jots toolchain: every command is a separate .jots program)\n  jot fmt <file.jots> [--json]                     canonical text\n  jot view <file.jots> [--explain] [--format text|md|json] [--json]\n  jot verify <file.jots> [--no-cache] [--cache-dir <dir>] [--cache-max-bytes <N>] [--json]\n                                                   IR proofs (jotverify), machine code (jotbuild), hybrid proof (jothybrid)\n  jot verify <file.jots> --only <fn> | --arch ptx | --arch arm64 | --arch wasm\n  jot hybrid <file.jots> --binary <artifact> [--no-cache] [--json]\n  jot build <file.jots> --format <dll|elf-so|pe-exe|elf-exe|elf-kernel> -o <out> [options]\n  jot build <file.jots> --arch arm64 [--format elf-obj|elf-so|elf-exe] -o <out>\n  jot build <file.jots> --arch ptx [--sm sm_75|sm_80|sm_86|sm_89] -o <out.ptx>\n  jot build <file.jots> --arch wasm -o <out.wasm>  (also --format wasm)\n  jot run <file.jots> [options]                    sandboxed supervised run; --record / --replay JOT-TRACE/1\n  jot morph --bench [--json] | --demo [--port <N>] [--duration-sec <N>]\n  jot test [--suite <name|csv|all>] [--json] [--jotc <path>] [--qemu <path>] [--keep-tmp] [--list]\n                                                   self-tests of the toolchain (jottest), run in the repository root\n  jot os --demo [--port <N>] [--web-dir <dir>]     local server of the browser jot OS (jotos)\n  jot help | version\nthe tools are looked up in --tools-dir, $JOT_TOOLS_DIR, then the directory of this program\njot: cannot start : the arguments exceed 28 KiB\n (cap.last_error , os error ); pass --tools-dir <dir> or set JOT_TOOLS_DIR\n--no-cache|--cache-dir|--cache-max-bytes|--markdown|--no-hybrid|--no-emu|--arch|--output|--sm|--format|--jsonx86_64--md\0-o\0--arch\0gpu.block(--format\0dll\0--format\0pe-exe\0--format\0elf-kernel\0{\"schema\":\"jot.verify/1\",\"toolchain\":\"pure-jots\",\"file\":\"\",\"verdict\":\"VERIFIED|REJECTED|ERROR\",\"exit_code\":,\"jotverify\":null,\"hybrid_verify\":,\"error\":\"jotbuild cannot build machine code for this unit (dll, pe-exe, elf-kernel)\"}\n--json\0cannot create a temporary directoryjot verify: the IR is verified, but jotbuild has no machine code for this unit (dll, pe-exe, elf-kernel): --binary\0--json|--no-cache|--cache-dir|--cache-max-bytescannot remove the temporary directory--json|--no-cache|--cache-dir|--cache-max-bytes|--arch|--onlyx86_64|ptx|arm64|wasm--only\0--verify\0{\"schema\":\"jot.build/1\",\"toolchain\":\"pure-jots\",\"result\":\"BUILT|USAGE|REJECTED,\"output\":\"\",\"error\":\"fmt|view|verify|hybrid|build|run|morph|test|os|help|--help|-h|version|--version--allow|--sandbox|--timeout-ms|--set|--file|--arg|--env|--env-pass|--stdin-file|--max-io-mb|--max-io-ops|--max-alloc-mb|--max-parallel-threads|--ffi|--record|--replay|--cache-dir|--cache-max-bytes|--port|--duration-sec|--kernels-dir|--suite|--jotc|--qemu|--web-dirunknown commandjot 4.11 (pure .jots toolchain: jotfmt jotview jotverify jothybrid jotbuild jotc_ptx jotc_arm64 jotc_wasm jotrun jotmorph jottest jotos; JOT-S1-CERT/1, JOT-S1-HYBRID/1, JOT-WASM-CERT/1, JOT-TRACE/1)\ncannot locate the jot tools: pass --tools-dir <dir> or set JOT_TOOLS_DIR--tools-dir\0")
-@const bytes JO_EXT = utf8("link|opt|rv64|spirv|migrate")
+@const bytes JO_EXT = utf8("link|opt|rv64|spirv|migrate|desugar")
 @const bytes JO_GTEXT = utf8(".jotg@node --format\0-o\0dll\0elf-so\0pe-exe\0elf-exe\0elf-kernel\0.dll.so.exe.elfJOT-GRAPH-BUILD/1 BUILT nodes=--unsafe-skip-verify--allow-deferred\0.jots")
 @const bytes JO_V48 = utf8("--emit-map\0--step-limit--fn--map.jotmap")
 @fn jo_v48_eq(H:region_mut<u8,1048576>, off:u64, n:u64, vo:u64, vn:u64) -> u64 {
@@ -676,7 +676,7 @@
     %hpm:u64 = bit.and(%hp, 1048575)
     %hb:u8 = load.scalar<u8>(H, %hpm)
     %tp:u64 = iadd(to, %i)
-    %tp_ok:bool = cmp.lt(%tp, 27)
+    %tp_ok:bool = cmp.lt(%tp, 35)
     %tps:u64 = select.scalar(%tp_ok, %tp, 0)
     %tb:u8 = const.load<u8>(JO_EXT, %tps)
     %diff:bool = cmp.ne(%hb, %tb)
@@ -2157,10 +2157,13 @@
               %is_lk:u64 = call.direct(jo_ext_eq, H, W, %t13, %t16, 0, 4)
               %is_op:u64 = call.direct(jo_ext_eq, H, W, %t13, %t16, 5, 3)
               %is_mg:u64 = call.direct(jo_ext_eq, H, W, %t13, %t16, 20, 7)
+              %is_ds:u64 = call.direct(jo_ext_eq, H, W, %t13, %t16, 28, 7)
               %ok_lk:bool = cmp.eq(%is_lk, 1)
               %ok_op:bool = cmp.eq(%is_op, 1)
               %ok_mg:bool = cmp.eq(%is_mg, 1)
-              %c_mg:u64 = select.scalar(%ok_mg, 16, %t1)
+              %ok_ds:bool = cmp.eq(%is_ds, 1)
+              %c_ds:u64 = select.scalar(%ok_ds, 17, %t1)
+              %c_mg:u64 = select.scalar(%ok_mg, 16, %c_ds)
               %c_op:u64 = select.scalar(%ok_op, 15, %c_mg)
               %c_lk:u64 = select.scalar(%ok_lk, 14, %c_op)
               store.scalar(W, 219, %c_lk)
@@ -2323,6 +2326,12 @@
           call.direct(jo_pack, H, W, N, 0)
           %t88_mg:u64 = call.direct(jo_run, P, H, W, E, N, 17)
           store.scalar(W, 224, %t88_mg)
+        }
+        %t87_ds:bool = cmp.eq(%t49, 17)
+        wave.if (%t87_ds) {
+          call.direct(jo_pack, H, W, N, 0)
+          %t88_ds:u64 = call.direct(jo_run, P, H, W, E, N, 18)
+          store.scalar(W, 224, %t88_ds)
         }
         %t89:bool = cmp.ge(%t49, 5)
         %t90:bool = cmp.le(%t49, 7)

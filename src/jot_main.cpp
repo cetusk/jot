@@ -1915,12 +1915,17 @@ int cmd_run(const std::vector<std::string>& args_in, bool json, const CacheOptio
     std::vector<std::string> env_pass;        // --env-pass NAME (read from the live environment)
     std::optional<uint64_t> max_io_mb, max_io_ops, max_alloc_mb, max_threads;
     std::vector<std::pair<uint64_t, FfiSlot>> ffis;  // --ffi SLOT=NAME
+    bool trace_lines = false;                        // v0.4.9 (L-3): --trace-lines source-line provenance trace
     for (size_t i = 1; i < args.size(); ++i) {
         const std::string& a = args[i];
         auto next = [&]() -> std::optional<std::string> {
             if (i + 1 >= args.size()) return std::nullopt;
             return args[++i];
         };
+        if (a == "--trace-lines") {
+            trace_lines = true;
+            continue;
+        }
         if (a == "--sandbox" || a == "--timeout-ms" || a == "--allow" || a == "--file" || a == "--arg" || a == "--set" || a == "--stdin-file" ||
             a == "--env" || a == "--env-pass" || a == "--max-io-mb" || a == "--max-io-ops" || a == "--max-alloc-mb" || a == "--ffi" ||
             a == "--max-parallel-threads") {
@@ -2307,46 +2312,83 @@ int cmd_run(const std::vector<std::string>& args_in, bool json, const CacheOptio
             const std::string_view sv(reinterpret_cast<const char*>(bufs[i].p), std::min<size_t>(bufs[i].bytes, 64));
             outs.add(JObj().add("region", jstr(c.params[i].name)).add("bytes", jnum(uint64_t(bufs[i].bytes))).add("head_hex", jstr(bytes_hex(sv))).str());
         }
-        jot_io::println("{}", JObj()
-                                  .add("schema", jstr("jot.run/1"))
-                                  .add("file", jstr(file))
-                                  .add("unit", jstr(P->kernel.unit_name))
-                                  .add("cert_schema", jstr(kCertSchema))
-                                  .add("cert_digest", jstr(to_hex(P->cert.cert_digest)))
-                                  .add("hybrid_schema", jstr(kHybridVerifierSchema.substr(0, kHybridVerifierSchema.find(' '))))
-                                  .add("hybrid_verdict", jstr(H.rep.verdict()))
-                                  .add("granted_caps", jstr(cap_mask_text(c.granted_caps)))
-                                  .add("allowed_caps", jstr(cap_mask_text(*allowed)))
-                                  .add("arguments", jstr(argline))
-                                  .add("result", jstr(result))
-                                  .add("result_is_u64_max", jbool(u64_fail))
-                                  .add("stdout_bytes", jnum(uint64_t(io.stdout_captured.size())))
-                                  .add("stdout_hex", jstr(bytes_hex(io.stdout_captured, 4096)))
-                                  .add("stdout_text", jstr(bytes_text(io.stdout_captured, 4096)))
-                                  .add("stderr_bytes", jnum(uint64_t(io.stderr_captured.size())))
-                                  .add("stderr_text", jstr(bytes_text(io.stderr_captured, 4096)))
-                                  .add("io_ops", jnum(io.io_ops))
-                                  .add("io_bytes", jnum(io.io_bytes))
-                                  .add("last_error", jstr(io.last_error))
-                                  .add("last_error_code", jnum(io.last_error_code))  // Phase 4.7C: cap.last_error() word
-                                  .add("last_error_kind", jstr(cap_err_kind_name(uint32_t(io.last_error_code >> 32))))
-                                  .add("trace", trace ? JObj()
-                                                            .add("mode", jstr(trace->replay ? "replay" : "record"))
-                                                            .add("path", jstr(trace->replay ? replay_path : record_path))
-                                                            .add("calls", jnum(uint64_t(trace->entries.size())))
-                                                            .add("verdict", trace->replay ? jstr(replay_verdict) : std::string("null"))
-                                                            .str()
-                                                      : std::string("null"))
-                                  .add("watchdog", JObj()
-                                                       .add("tripped", jbool(w.tripped))
-                                                       .add("reason", jstr(watchdog_reason_name(w.reason)))
-                                                       .add("elapsed_us", jnum(w.elapsed_us))
-                                                       .add("deadline_ms", jnum(timeout_ms))
-                                                       .str())
-                                  .add("outputs", outs.str())
-                                  .add("exit_code", jnum(code))
-                                  .str());
+        JArr tlines;
+        if (trace_lines) {
+            for (const auto& fn : fmap.fns) {
+                uint32_t first_line = 0;
+                std::string fname = file;
+                for (const auto& row : fmap.rows) {
+                    if (row.pc >= fn.offset && row.pc < fn.offset + fn.size && row.line > 0) {
+                        first_line = row.line;
+                        if (row.file_id < fmap.files.size()) fname = fmap.files[row.file_id];
+                        break;
+                    }
+                }
+                tlines.add(JObj()
+                               .add("fn", jstr(fn.name))
+                               .add("file", jstr(fname))
+                               .add("line", jnum(uint64_t(first_line)))
+                               .add("pc", jnum(uint64_t(fn.offset)))
+                               .add("bytes", jnum(uint64_t(fn.size)))
+                               .str());
+            }
+        }
+        JObj resp;
+        resp.add("schema", jstr("jot.run/1"))
+            .add("file", jstr(file))
+            .add("unit", jstr(P->kernel.unit_name))
+            .add("cert_schema", jstr(kCertSchema))
+            .add("cert_digest", jstr(to_hex(P->cert.cert_digest)))
+            .add("hybrid_schema", jstr(kHybridVerifierSchema.substr(0, kHybridVerifierSchema.find(' '))))
+            .add("hybrid_verdict", jstr(H.rep.verdict()))
+            .add("granted_caps", jstr(cap_mask_text(c.granted_caps)))
+            .add("allowed_caps", jstr(cap_mask_text(*allowed)))
+            .add("arguments", jstr(argline))
+            .add("result", jstr(result))
+            .add("result_is_u64_max", jbool(u64_fail))
+            .add("stdout_bytes", jnum(uint64_t(io.stdout_captured.size())))
+            .add("stdout_hex", jstr(bytes_hex(io.stdout_captured, 4096)))
+            .add("stdout_text", jstr(bytes_text(io.stdout_captured, 4096)))
+            .add("stderr_bytes", jnum(uint64_t(io.stderr_captured.size())))
+            .add("stderr_text", jstr(bytes_text(io.stderr_captured, 4096)))
+            .add("io_ops", jnum(io.io_ops))
+            .add("io_bytes", jnum(io.io_bytes))
+            .add("last_error", jstr(io.last_error))
+            .add("last_error_code", jnum(io.last_error_code))  // Phase 4.7C: cap.last_error() word
+            .add("last_error_kind", jstr(cap_err_kind_name(uint32_t(io.last_error_code >> 32))))
+            .add("trace", trace ? JObj()
+                                      .add("mode", jstr(trace->replay ? "replay" : "record"))
+                                      .add("path", jstr(trace->replay ? replay_path : record_path))
+                                      .add("calls", jnum(uint64_t(trace->entries.size())))
+                                      .add("verdict", trace->replay ? jstr(replay_verdict) : std::string("null"))
+                                      .str()
+                                : std::string("null"))
+            .add("watchdog", JObj()
+                                 .add("tripped", jbool(w.tripped))
+                                 .add("reason", jstr(watchdog_reason_name(w.reason)))
+                                 .add("elapsed_us", jnum(w.elapsed_us))
+                                 .add("deadline_ms", jnum(timeout_ms))
+                                 .str())
+            .add("outputs", outs.str());
+        if (trace_lines) resp.add("trace_lines", tlines.str());
+        resp.add("exit_code", jnum(code));
+        jot_io::println("{}", resp.str());
         return code;
+    }
+    if (trace_lines) {
+        jot_io::println("  [trace-lines] {} span(s), {} provenance row(s) in unit {}", fmap.fns.size(), fmap.rows.size(), P->kernel.unit_name);
+        for (const auto& fn : fmap.fns) {
+            uint32_t first_line = 0;
+            std::string fname = file;
+            for (const auto& row : fmap.rows) {
+                if (row.pc >= fn.offset && row.pc < fn.offset + fn.size && row.line > 0) {
+                    first_line = row.line;
+                    if (row.file_id < fmap.files.size()) fname = fmap.files[row.file_id];
+                    break;
+                }
+            }
+            jot_io::println("    [trace] {}:{} in {} (pc=0x{:04x}, {} B)", fname, first_line, fn.name, fn.offset, fn.size);
+        }
     }
     jot_io::println("  [result]    {}{}", result, u64_fail ? "  (u64_max: the unit reports a failed capability operation)" : "");
     for (size_t i = 0; i < np; ++i) {

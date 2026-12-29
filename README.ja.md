@@ -90,9 +90,9 @@
 | 項目 | 到達状況 | 備考・条件 |
 | :--- | :--- | :--- |
 | **3 段自己ホスト不動点** | `SHA-256(jotc2) == SHA-256(jotc3)` | Windows (`pe-exe`)・Linux (`elf-exe` 静的 PIE) クロス OS バイト一致 |
-| **純粋 `.jots` ツールチェーン** | **20 プログラム**（`stage1/jotc` + `tools/` 19 本） | 外部 libc / リンカなし、全 6 バックエンド（`x86-64`/`ARM64`/`RV64+RVV`/`PTX`/`SPIR-V 1.3`/`Wasm`）＋`jotlink`/`jotopt`/`jotmigrate` を C++ 破棄後に全構築 |
-| **標準ライブラリ (`lib/`)** | **29 モジュール**（`@import` 純粋 `.jots`） | 数学 (`1 ULP`)・暗号 (SHA-256/ChaCha20-Poly1305)・**TLS 1.3 + X.509 v3 PKI + HTTPS クライアント + ベアメタル通信 (`net_baremetal`)**・**Thompson NFA 正規表現 (`regex`)**・**CSV/TOML (`csv_toml`)**・**UTF-8 (`RFC 3629`)**・**B-Tree**・**ベクタフォント (`vfont`)**・**Bounded-Tick**・**ゼロ JS Text2D**・DEFLATE・PNG・JSON・HTTP・ECS・2D/Audio/UI |
-| **自動検証スイート** | **102 / 102 スイート**・**0 警告** | Win MSVC (`/W4 /WX`)・Linux GCC 13/14 (`-Wall -Wextra -Werror`)、**14 スイート完全ゼロ C++ `jottest`**（76 項目）、`--review` 3,607 / 3,604 検査 |
+| **純粋 `.jots` ツールチェーン** | **21 プログラム**（`stage1/jotc` + `tools/` 20 本） | 外部 libc / リンカなし、全 6 バックエンド（`x86-64`/`ARM64`/`RV64+RVV`/`PTX`/`SPIR-V 1.3`/`Wasm`）＋`jotlink`/`jotopt`/`jotmigrate`/`jotdesugar` を C++ 破棄後に全構築 |
+| **標準ライブラリ (`lib/`)** | **32 モジュール**（`@import "std/..."` 純粋 `.jots`） | 数学 (`1 ULP`)・**線形代数 (`linalg`)**・**FFT (`fft`)**・**定数時間文字列ビルダ (`strbuf`)**・暗号 (SHA-256/ChaCha20-Poly1305)・**TLS 1.3 + X.509 v3 PKI + HTTPS クライアント + ベアメタル通信 (`net_baremetal`)**・**Thompson NFA 正規表現 (`regex`)**・**CSV/TOML (`csv_toml`)**・**UTF-8 (`RFC 3629`)**・**B-Tree**・**ベクタフォント (`vfont`)**・**Bounded-Tick**・**ゼロ JS Text2D**・DEFLATE・PNG・JSON・HTTP・ECS・2D/Audio/UI |
+| **自動検証スイート** | **106 / 106 スイート**・**0 警告** | Win MSVC (`/W4 /WX`)・Linux GCC 13/14 (`-Wall -Wextra -Werror`)、**14 スイート完全ゼロ C++ `jottest`**（76 項目）、`--review` 3,607 / 3,604 検査 |
 
 - **サンドボックス実行・説明性・記録再生**：`jot run --sandbox <dir>`、`jot run --record / --replay`（`JOT-TRACE/1`）、`jot view --explain [--json]`、`.jotmap`（PC → `file:line` 帰属）を備えています。
 - **検証済み動的再構成（`jot morph`）**：固定 `L0 @axiom` のもとでワークロード特性に応じて特化 AVX2 カーネルをバックグラウンド再合成 → 独立検証 → `RW→RX` 封印 → 原子ホットスワップを行います（不正候補 5/5 をライブ拒否）。

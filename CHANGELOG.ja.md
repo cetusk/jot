@@ -6,6 +6,25 @@
 
 ---
 
+## [v0.4.9] - 2026-12-29 — Stage C: 保守性シュガー（`L-1`）・記述性＆仕様明確化（`L-2`）・LICM ＆実用標準ライブラリ（`linalg`/`strbuf`/`fft`）＆実行トレース（`L-3`）
+
+`v0.4.9` では外部実装フィードバックに基づくロードマップの最終段階 Stage C（**`L-1`・`L-2`・`L-3`**）を、Minimal TCB・`JOT-HYBRID/8` の検証基準を一切緩和することなく Stage 0（`src/`）および純 `.jots` 自己ホストツール群（`tools/`, `lib/`）の双方で完遂しました。
+
+### 主な変更点
+
+- **決定論的サーフェス・デシュガラ（`L-1`・`L-2`）— TCB 外の非信頼前処理パス**:
+  - Stage 0 `src/jot_desugar.hpp`（正規 `.jots` 向けゼロオーバーヘッド高速バイパス付き・最小 Genesis 種からは除外）および純 `.jots` `tools/common/desugar.jots`＋第 21 の純 `.jots` 独立ツール `tools/jotdesugar.jots`（統一ドライバー `jot desugar` へ統合）を実装。
+  - **`L-1` 保守性シュガー**：文字列外の `//` 行コメント、`@const u64|i64|u32|i32 NAME = <int>`、`@layout Name { field: offset, ... }`（`Name.SIZE` 自動生成）、`@enum Name { A = 0, B, ... }`、`@slice Name = Base[off, len]`（`BASE`/`LEN`/`END`）、`@const f32|f64 TBL = [...]`（IEEE-754 LE hex テーブル化）、および要素添字 `const.load<f64|f32>(TBL, idx)` → `const.load<u64|u32>`＋`cast.bitcast_*` 展開。
+  - **`L-2` 記述性＆仕様明確化**：`%r:T = eval(<infix>)`（決定論的優先順位付き中置式展開・`f32`/`f64` は厳密左結合 IEEE-754）、`%u:u32 = cast.f64_to_u32_trunc(x)`（全 6 バックエンドでビット完全一致する 5 命令飽和展開）、直接引数 `wave.switch (param)`、複数値 `wave.case v1, v2 { ... }`（複製アーム内ローカル SSA の `__c<k>` 自動リネーム付き）、`proof.stack_bound(auto)` 推移的コールグラフ推論、および `skills/jot/SKILL.md` への `const.load<T>(TBL, idx)` 要素添字仕様明文化。
+- **証明付き LICM・新実用標準ライブラリ 3 モジュール・ソース行トレース（`L-3`）**:
+  - **`L-3a` 証明付き LICM**：Stage 0 `src/jot_wave_superopt.hpp`（`apply_licm_pass` / `egraph_licm` 候補）および純 `.jots` `tools/jotopt.jots`（`jo_licm_hoist`：`JOT-SUPEROPT/1` `axiom_digest` を固定したまま純粋ループ不変式を `wave.for`/`wave.while` 外へ巻上げ）を実装。
+  - **`L-3b` 実用標準ライブラリ拡充（`lib/`、29 → 32 モジュール）**：`lib/linalg.jots`（`dot`/`norm2`/`axpy`/`matvec`/`matmul`/`solve2x2`/`solve3x3`）、`lib/strbuf.jots`（ブランチレス定数時間バウンド文字列ビルダ＋10進／16進整形）、`lib/fft.jots`（in-place 基数 2 Cooley-Tukey FFT/IFFT）を追加。いずれも純 `jotverify` **0 deferred**・`JOT-HYBRID/8` 全 3 層 VERIFIED＋実機精度テスト合格。
+  - **`L-3c` 実行行トレース（`--trace-lines`）**：`jot run --trace-lines`（`src/jot_main.cpp`）を追加し、テキスト（`[trace-lines]`）および JSON（`"trace_lines":[...]`）で関数／PC／ソース行スパンを出力。
+- **敵対的 Suite 106（全 106 スイート）**:
+  - Stage 0・純 `.jots` 双方で `L-1`〜`L-3` を網羅検証する **Suite 106**（14 項目）を追加。Windows MSVC（`/W4 /WX` 警告 0・**106/106 全スイート PASS**・`bootstrap_pure.ps1` PASS）・Linux GCC 14.3（`-Wall -Wextra -Werror` 警告 0・**21 純 `.jots` プログラム**・`bootstrap_pure.sh` **76/76 PASS**・クロス OS Stage 1 不動点 `pe-exe: f0993d0b...` / `elf-exe: b4d20445...` ビット完全一致）を確認。
+
+---
+
 ## [v0.4.8] - 2026-12-29 — Stage B2: モジュラー `jothybrid`（`--fn`/`--step-limit`/`.jotmap` PC 帰属）＆ 動的ネイティブライブラリ FFI（`@cap.grant(ffi)`）
 
 `v0.4.8` では Stage B2 の大規模検証スケーラビリティ・ネイティブ相互運用マイルストーン（**`T-1`・`P-2`**）を Stage 0（`src/`）および純 `.jots` 自己ホストツール群（`tools/`）の双方で実装・検証しました。

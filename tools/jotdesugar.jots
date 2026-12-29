@@ -1,0 +1,151 @@
+@import "common/desugar.jots"
+@module jotdesugar_mod
+@unit jotdesugar
+@cap.grant(stdio, fs_read, fs_write, args)
+
+@const bytes JDS_USAGE = utf8("usage: jotdesugar <in.jots> [-o <out.jots> | --check-needs]\n")
+@const bytes JDS_ERR = utf8("jotdesugar: io error\n")
+
+@fn jds_main(P:region_mut<u8,4096>, S:region_mut<u8,4194304>, O:region_mut<u8,4096>) -> u64 {
+  proof.stack_bound(7168)
+  %k0:u64 = const.u64(0)
+  %k1:u64 = const.u64(1)
+  %k2:u64 = const.u64(2)
+  %k10:u64 = const.u64(10)
+  %kfail:u64 = const.u64(18446744073709551615)
+  %argc:u64 = cap.args_count()
+  %has1:bool = cmp.ge(%argc, 1)
+  wave.if (%has1) -> (%rc:u64) {
+    %in_l:u64 = cap.args_copy(0, P, 4095)
+    %il_ok1:bool = cmp.gt(%in_l, 0)
+    %il_ok2:bool = cmp.le(%in_l, 4095)
+    %il_ok:bool = bit.and(%il_ok1, %il_ok2)
+    wave.if (%il_ok) -> (%rc1:u64) {
+      %in_ls:u64 = select.scalar(%il_ok, %in_l, %k0)
+      %flen:u64 = cap.fs_read(P, %in_ls, S, 524288)
+      %fl_ok1:bool = cmp.ne(%flen, %kfail)
+      %fl_ok2:bool = cmp.le(%flen, 524288)
+      %fl_ok:bool = bit.and(%fl_ok1, %fl_ok2)
+      wave.if (%fl_ok) -> (%rc2:u64) {
+        %has2:bool = cmp.ge(%argc, 2)
+        wave.if (%has2) -> (%mode:u64, %out_l:u64) {
+          %a1l:u64 = cap.args_copy(1, O, 4095)
+          %b0:u8 = load.scalar<u8>(O, 0)
+          %b1:u8 = load.scalar<u8>(O, 1)
+          %is_o0:bool = cmp.eq(%a1l, 2)
+          %is_o1:bool = cmp.eq(%b0, 45)
+          %is_o2:bool = cmp.eq(%b1, 111)
+          %isoa:bool = bit.and(%is_o0, %is_o1)
+          %is_o:bool = bit.and(%isoa, %is_o2)
+          %has3:bool = cmp.ge(%argc, 3)
+          %do_o:bool = bit.and(%is_o, %has3)
+          wave.if (%do_o) -> (%m1:u64, %ol1:u64) {
+            %ol:u64 = cap.args_copy(2, O, 4095)
+            wave.yield(%k1, %ol)
+          }
+          wave.else {
+            %is_cn0:bool = cmp.eq(%a1l, 13)
+            %is_cn1:bool = cmp.eq(%b0, 45)
+            %is_cn2:bool = cmp.eq(%b1, 45)
+            %cna:bool = bit.and(%is_cn0, %is_cn1)
+            %is_cn:bool = bit.and(%cna, %is_cn2)
+            %m2:u64 = select.scalar(%is_cn, %k2, %k0)
+            wave.yield(%m2, %k0)
+          }
+          wave.yield(%m1, %ol1)
+        }
+        wave.else {
+          wave.yield(%k0, %k0)
+        }
+        %is_chk:bool = cmp.eq(%mode, 2)
+        wave.if (%is_chk) -> (%rc3:u64) {
+          %need:u64 = call.direct(ds_needs, S, %flen)
+          %is_n:bool = cmp.eq(%need, 1)
+          %r_chk:u64 = select.scalar(%is_n, %k10, %k0)
+          wave.yield(%r_chk)
+        }
+        wave.else {
+          %olen:u64 = call.direct(ds_desugar, S, %flen)
+          %ol_c:bool = cmp.le(%olen, 524288)
+          %olen_s:u64 = select.scalar(%ol_c, %olen, %k0)
+          %is_wr:bool = cmp.eq(%mode, 1)
+          wave.if (%is_wr) -> (%rc4:u64) {
+            %op_ok1:bool = cmp.gt(%out_l, 0)
+            %op_ok2:bool = cmp.le(%out_l, 4095)
+            %op_ok:bool = bit.and(%op_ok1, %op_ok2)
+            %op_s:u64 = select.scalar(%op_ok, %out_l, %k0)
+            %wn:u64 = cap.fs_write(O, %op_s, S, %olen_s)
+            %wok:bool = cmp.ne(%wn, %kfail)
+            %rw:u64 = select.scalar(%wok, %k0, %k1)
+            wave.yield(%rw)
+          }
+          wave.else {
+            %ws:u64 = cap.stdio_write(S, %olen_s)
+            %zws:u64 = bit.and(%ws, 0)
+            wave.yield(%zws)
+          }
+          wave.yield(%rc4)
+        }
+        wave.yield(%rc3)
+      }
+      wave.else {
+        %we:u64 = cap.stdio_write(JDS_ERR, 21)
+        %zw:u64 = bit.and(%we, 0)
+        %r_e:u64 = bit.or(%k1, %zw)
+        wave.yield(%r_e)
+      }
+      wave.yield(%rc2)
+    }
+    wave.else {
+      %wu1:u64 = cap.stdio_write(JDS_USAGE, 60)
+      %zw1:u64 = bit.and(%wu1, 0)
+      %r_u1:u64 = bit.or(%k2, %zw1)
+      wave.yield(%r_u1)
+    }
+    wave.yield(%rc1)
+  }
+  wave.else {
+    %wu2:u64 = cap.stdio_write(JDS_USAGE, 60)
+    %zw2:u64 = bit.and(%wu2, 0)
+    %r_u2:u64 = bit.or(%k2, %zw2)
+    wave.yield(%r_u2)
+  }
+  wave.return(%rc)
+}
+
+@axiom spec(P:region_mut<u8,4096>, S:region_mut<u8,4194304>, O:region_mut<u8,4096>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: P -> S -> O -> status, map: jotdesugar(), oracle: spec(P, S, O) == 0)
+  req region.disjoint_all(P, S, O)
+  req proof.align(P, 64)
+  req proof.align(S, 64)
+  req proof.align(O, 64)
+  req proof.borrow(P, exclusive)
+  req proof.borrow(S, exclusive)
+  req proof.borrow(O, exclusive)
+  ensures writes(P, S, O)
+}
+
+@topology topo(P, S, O) {
+  tier.residency(P, l1_hot)
+  tier.residency(S, l2_stream)
+  tier.residency(O, l1_hot)
+  layout.synthesize(P, contiguous<align=64>)
+  layout.synthesize(S, contiguous<align=64>)
+  layout.synthesize(O, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}
+
+@wave pipe<W=1>(P, S, O) verifies_algebraic(spec) {
+  %rc:u64 = call.direct(jds_main, P, S, O)
+  wave.return(%rc)
+}
+
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=2048)
+  abi.call_graph(max_depth=16, max_stack_bytes=16384, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

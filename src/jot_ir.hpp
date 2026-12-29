@@ -22,6 +22,10 @@
 // truth for AI agents; humans read it through the one-way Human-View Projector.
 #pragma once
 
+#ifndef JOT_GENESIS_ONLY
+#include "jot_desugar.hpp"
+#endif
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -553,6 +557,13 @@ inline std::expected<std::string, std::string> parse_import_path(std::string_vie
 // -------------------------------------------------------------------------------------
 inline std::expected<UnitIR, ParseError> parse_jots(std::string_view src) {
     using namespace ir_detail;
+#ifndef JOT_GENESIS_ONLY
+    std::string desugared_buf;
+    if (desugar::needs_desugar(src)) {
+        desugared_buf = desugar::desugar_jots(src);
+        src = desugared_buf;
+    }
+#endif
     const Lines lines(src);
     UnitIR ir;
     size_t idx = 0;

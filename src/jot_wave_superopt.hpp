@@ -677,6 +677,89 @@ inline UnitIR apply_sabotage(const UnitIR& base, SabotageKind kind) {
     return ir;
 }
 
+// v0.4.9 (L-3): Proof-carrying Loop-Invariant Code Motion (LICM).
+// Hoists pure SSA definitions inside `wave.for` / `wave.while` bodies whose `%var` operands are
+// not defined anywhere inside the loop (and not loop iter/index variables) to immediately before the loop.
+inline bool is_pure_hoistable_op(std::string_view op) {
+    return op == "const.u64" || op == "const.i64" || op == "const.u32" || op == "const.i32" || op == "const.f32" || op == "const.f64" ||
+           op == "iadd" || op == "isub" || op == "imul" || op == "bit.and" || op == "bit.or" || op == "bit.xor" || op == "bit.shl" ||
+           op == "bit.shr" || op == "fadd" || op == "fsub" || op == "fmul" || op.starts_with("cast.");
+}
+
+inline void collect_loop_defs(const Stmt& loop_stmt, std::unordered_set<std::string>& defs) {
+    // Extract `%var` tokens from loop header (induction var + iter vars)
+    const std::string_view h = loop_stmt.head;
+    for (size_t i = 0; i < h.size(); ++i) {
+        if (h[i] == '%') {
+            size_t j = i + 1;
+            while (j < h.size() && (std::isalnum(static_cast<unsigned char>(h[j])) || h[j] == '_')) ++j;
+            if (j > i + 1) defs.emplace(h.substr(i, j - i));
+            i = j;
+        }
+    }
+    auto walk = [&](auto&& self, const std::vector<Stmt>& body) -> void {
+        for (const Stmt& s : body) {
+            if (auto p = parse_ssa(s.head)) defs.insert(p->name);
+            if (s.has_block) self(self, s.body);
+        }
+    };
+    walk(walk, loop_stmt.body);
+}
+
+inline void licm_stmt_list(std::vector<Stmt>& list) {
+    for (size_t i = 0; i < list.size(); ++i) {
+        if (!list[i].has_block) continue;
+        licm_stmt_list(list[i].body);
+        const bool is_loop = list[i].head.starts_with("wave.for ") || list[i].head.starts_with("wave.while");
+        if (!is_loop) continue;
+        std::unordered_set<std::string> loop_defs;
+        collect_loop_defs(list[i], loop_defs);
+        std::vector<Stmt> hoisted;
+        bool progress = true;
+        while (progress) {
+            progress = false;
+            std::vector<Stmt> next_body;
+            next_body.reserve(list[i].body.size());
+            for (size_t bi = 0; bi < list[i].body.size(); ++bi) {
+                const Stmt& bs = list[i].body[bi];
+                if (!bs.has_block) {
+                    if (auto p = parse_ssa(bs.head); p && is_pure_hoistable_op(p->op)) {
+                        bool invariant = true;
+                        for (const std::string& a : p->args) {
+                            if (a.starts_with('%') && loop_defs.contains(a)) {
+                                invariant = false;
+                                break;
+                            }
+                        }
+                        if (invariant) {
+                            loop_defs.erase(p->name);
+                            hoisted.push_back(bs);
+                            progress = true;
+                            continue;
+                        }
+                    }
+                }
+                next_body.push_back(bs);
+            }
+            list[i].body = std::move(next_body);
+        }
+        if (!hoisted.empty()) {
+            const size_t n = hoisted.size();
+            list.insert(list.begin() + std::ptrdiff_t(i), std::make_move_iterator(hoisted.begin()),
+                        std::make_move_iterator(hoisted.end()));
+            i += n;
+        }
+    }
+}
+
+inline UnitIR apply_licm_pass(const UnitIR& base) {
+    UnitIR ir = base;
+    for (Directive& d : ir.directives) {
+        if (d.name == "wave" || d.name == "fn") licm_stmt_list(d.body);
+    }
+    return ir;
+}
+
 // =====================================================================================
 // Zero-Trust 4-Stage Certification Gate
 // =====================================================================================
@@ -1066,11 +1149,14 @@ inline SuperoptResult superoptimize_unit(const UnitIR& base_ir, const OptConfig&
         // 2. Full e-graph saturation (const_fold + alg_ident + CSE + copy-prop + DCE)
         UnitIR full_alg = detail::apply_egraph_passes(base_ir, cfg.max_iters, true, true, true, false);
         add_cand("egraph_full", "const_fold+alg_ident+cse+dce", full_alg);
+        // 2b. v0.4.9 (L-3): Proof-carrying Loop-Invariant Code Motion (LICM) + re-saturation
+        UnitIR licm_ir = detail::apply_egraph_passes(detail::apply_licm_pass(full_alg), cfg.max_iters, true, true, true, false);
+        add_cand("egraph_licm", "const_fold+alg_ident+cse+dce+licm", licm_ir);
         // 3. FMA contraction (if enabled and permitted by fp.mode)
-        UnitIR best_ir_seed = full_alg;
+        UnitIR best_ir_seed = licm_ir;
         if (cfg.allow_fma && fp_reassoc) {
-            UnitIR with_fma = detail::apply_egraph_passes(base_ir, cfg.max_iters, true, true, true, true);
-            add_cand("egraph_fma", "const_fold+alg_ident+cse+dce+fma", with_fma);
+            UnitIR with_fma = detail::apply_egraph_passes(detail::apply_licm_pass(base_ir), cfg.max_iters, true, true, true, true);
+            add_cand("egraph_fma", "const_fold+alg_ident+cse+dce+licm+fma", with_fma);
             best_ir_seed = with_fma;
         }
         // 4. Loop unrolling exploration (unroll 2 & 4 on saturated IR)

@@ -5214,6 +5214,353 @@ void test_phase_7_33_v048() {
     std::printf("    [v0.4.8] Stage B2: T-1(modular jothybrid, --step-limit, .jotmap PC attr) & P-2(@cap.grant(ffi) live DLL/SO + trust boundary) (%u passed, 0 failed)\n", passed);
 }
 
+void test_phase_7_34_v049() {
+    namespace fs = std::filesystem;
+    using namespace jot;
+    const fs::path root = repo_root();
+    PureToolsCache& pt = PureToolsCache::get();
+    const fs::path& jotverify_bin = pt.ensure_tool("jotverify");
+    const fs::path& jotopt_bin = pt.ensure_tool("jotopt");
+    const fs::path& jotdesugar_bin = pt.ensure_tool("jotdesugar");
+    const fs::path& jot_bin = pt.ensure_unified_jot();
+    const std::string tdir = jot_bin.parent_path().string();
+#ifdef _WIN32
+    const fs::path jot_s0 = root / "bin" / "jot.exe";
+#else
+    const fs::path jot_s0 = root / "bin" / "jot";
+#endif
+    const fs::path tmp = fs::temp_directory_path() / "jot_suite106_v049";
+    {
+        std::error_code ec;
+        fs::remove_all(tmp, ec);
+        fs::create_directories(tmp, ec);
+    }
+    auto write_file_str = [&](const fs::path& p, const std::string& s) {
+        std::error_code ec;
+        fs::create_directories(p.parent_path(), ec);
+        std::ofstream(p, std::ios::binary) << s;
+    };
+    unsigned passed = 0;
+
+    // 1. L-1 + L-2: Comments, @const scalar, @layout, @enum, @slice, @const f64 + const.load<f64>,
+    //    eval(...), cast.f64_to_u32_trunc, wave.switch (param), multi-value wave.case, proof.stack_bound(auto),
+    //    and L-3c --trace-lines (Stage 0 + pure-`.jots` jotdesugar / unified `jot desugar`).
+    {
+        const std::string sugar_src =
+            "// Stage C L-1 + L-2 full surface syntax unit\n"
+            "@module SugarMod\n"
+            "@unit sugar_demo\n"
+            "@cap.grant(none)\n"
+            "@const u64 BASE_K = 10\n"
+            "@layout Rec { off_a: 0, off_b: 8 }\n"
+            "@enum Mode { ADD = 1, MUL = 2, ALT = 3 }\n"
+            "@slice Seg = Out[0, 4]\n"
+            "@const f64 WEIGHTS = [1.5, 2.25]\n"
+            "@fn calc(x:u64, mode:u64) -> u64 {\n"
+            "  proof.stack_bound(auto)\n"
+            "  %w:f64 = const.load<f64>(WEIGHTS, 1) // element index 1 -> 2.25\n"
+            "  %wf:f64 = eval(%w * 4.0 + 1.0)\n"
+            "  %wu:u32 = cast.f64_to_u32_trunc(%wf)\n"
+            "  %wu64:u64 = cast.zext<u64>(%wu)\n"
+            "  wave.switch (mode) -> (%out:u64) {\n"
+            "    wave.case Mode.ADD, Mode.ALT {\n"
+            "      %r:u64 = eval((x + BASE_K) + %wu64 + Rec.off_b)\n"
+            "      wave.yield(%r)\n"
+            "    }\n"
+            "    wave.case Mode.MUL {\n"
+            "      %r2:u64 = eval(x * 2 + Seg.LEN)\n"
+            "      wave.yield(%r2)\n"
+            "    }\n"
+            "    wave.default {\n"
+            "      wave.yield(x)\n"
+            "    }\n"
+            "  }\n"
+            "  wave.return(%out)\n"
+            "}\n"
+            "@axiom spec(X:u64, ModeIn:u64, Out:region_mut<u64, 1>) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n"
+            "  axiom.grounding(dim: X -> scalar)\n"
+            "  req proof.align(Out, 8)\n"
+            "  ensures writes(Out)\n"
+            "}\n"
+            "@topology topo(X, ModeIn, Out) {\n"
+            "  tier.residency(Out, l1_stream)\n"
+            "}\n"
+            "@wave pipe<W=1>(X, ModeIn, Out) verifies_algebraic(spec) {\n"
+            "  %v:u64 = call.direct(calc, X, ModeIn)\n"
+            "  store.scalar(Out, Seg.BASE, %v)\n"
+            "  wave.return(%v)\n"
+            "}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(X=>rcx, ModeIn=>rdx, Out=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=512)\n"
+            "  abi.call_graph(max_depth=4, max_stack_bytes=2048, acyclic=true)\n"
+            "  code.dsb_align(64)\n"
+            "  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n"
+            "}\n";
+        const fs::path p_sug = tmp / "sugar_demo.jots";
+        const fs::path p_can1 = tmp / "sugar_canon_pure.jots";
+        const fs::path p_can2 = tmp / "sugar_canon_drv.jots";
+        write_file_str(p_sug, sugar_src);
+
+        // 1a. Stage 0 verify & live run with --trace-lines (text + JSON)
+        auto [rv0, ov0] = quote_run_cmd(jot_s0.string(), {"verify", p_sug.string(), "--no-cache"});
+        check(rv0 == 0 && ov0.contains("RESULT: VERIFIED"), "Stage 0 verify sugar_demo failed: " + ov0);
+
+        auto [rr0, or0] = quote_run_cmd(jot_s0.string(), {"run", p_sug.string(), "--set", "X=5", "--set", "ModeIn=3", "--trace-lines"});
+        check(rr0 == 0 && or0.contains("[result]    33") && or0.contains("[trace-lines]") && or0.contains(" in calc"),
+              "Stage 0 run sugar_demo --trace-lines failed: " + or0);
+
+        auto [rrj, orj] = quote_run_cmd(jot_s0.string(), {"run", p_sug.string(), "--set", "X=5", "--set", "ModeIn=2", "--trace-lines", "--json"});
+        check(rrj == 0 && orj.contains("\"result\":\"14\"") && orj.contains("\"trace_lines\":[") && orj.contains("\"fn\":\"calc\""),
+              "Stage 0 run sugar_demo --trace-lines --json failed: " + orj);
+
+        // 1b. Pure-`.jots` jotdesugar & unified `jot desugar` -> canonical `.jots` verified by pure jotverify & Stage 0 run
+        auto [rchk, ochk] = quote_run_cmd(jotdesugar_bin.string(), {p_sug.string(), "--check-needs"});
+        check(rchk == 10, "jotdesugar --check-needs expected exit 10 on sugar unit, got " + std::to_string(rchk));
+
+        auto [rds1, ods1] = quote_run_cmd(jotdesugar_bin.string(), {p_sug.string(), "-o", p_can1.string()});
+        check(rds1 == 0 && fs::exists(p_can1), "pure jotdesugar failed: " + ods1);
+
+        auto [rds2, ods2] = quote_run_cmd(jot_bin.string(), {"desugar", p_sug.string(), "-o", p_can2.string(), "--tools-dir", tdir});
+        check(rds2 == 0 && fs::exists(p_can2), "unified pure `jot desugar` failed: " + ods2);
+
+        auto [rpv, opv] = quote_run_cmd(jotverify_bin.string(), {p_can1.string()});
+        check(rpv == 0 && opv.contains("VERIFIED ") && opv.contains("0 deferred"), "pure jotverify on jotdesugar output failed: " + opv);
+
+        auto [rrc, orc] = quote_run_cmd(jot_s0.string(), {"run", p_can2.string(), "--set", "X=5", "--set", "ModeIn=3"});
+        check(rrc == 0 && orc.contains("[result]    33"), "Stage 0 run on pure-desugared unit mismatch: " + orc);
+        passed += 8;
+    }
+
+    // 2. L-3a: Proof-carrying LICM + Superoptimizer (Stage 0 `jot opt` + pure-`.jots` `jotopt`)
+    {
+        const std::string licm_src =
+            "@unit licm_demo\n"
+            "@cap.grant(none)\n"
+            "@axiom spec(N:u64, A:region<u64, N>, Out:region_mut<u64, N>) -> void {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n"
+            "  axiom.grounding(dim: N -> scalar)\n"
+            "  req region.disjoint(A, Out)\n"
+            "  req proof.align(A, 8)\n"
+            "  req proof.align(Out, 8)\n"
+            "  req proof.size(N <= 1024)\n"
+            "  ensures writes(Out)\n"
+            "}\n"
+            "@topology topo(N, A, Out) {\n"
+            "  tier.residency(A, l1_stream)\n"
+            "  tier.residency(Out, l1_stream)\n"
+            "}\n"
+            "@wave pipe<W=1>(N, A, Out) verifies_algebraic(spec) {\n"
+            "  wave.for %i = 0 to N step 1 unroll(1) {\n"
+            "    proof.terminates(steps = N)\n"
+            "    proof.affine_bounds(%i < N)\n"
+            "    %k_inv:u64 = const.u64(7)\n"
+            "    %k_dead:u64 = const.u64(999)\n"
+            "    %x:u64 = load.scalar<u64>(A, %i)\n"
+            "    %y:u64 = iadd(%x, %k_inv)\n"
+            "    store.scalar(Out, %i, %y)\n"
+            "  }\n"
+            "  wave.return_void\n"
+            "}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(N=>rcx, A=>rdx, Out=>r8) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=512)\n"
+            "  code.dsb_align(64)\n"
+            "  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n"
+            "}\n";
+        const fs::path p_in = tmp / "licm_demo.jots";
+        const fs::path p_o0 = tmp / "licm_s0.jots";
+        const fs::path p_op = tmp / "licm_pure.jots";
+        write_file_str(p_in, licm_src);
+
+        // Stage 0 superoptimizer with LICM
+        auto [ro0, oo0] = quote_run_cmd(jot_s0.string(), {"opt", p_in.string(), "--write", p_o0.string(), "--json"});
+        check(ro0 == 0 && oo0.contains("\"result\":\"VERIFIED\"") && oo0.contains("\"egraph_licm\"") && fs::exists(p_o0),
+              "Stage 0 jot opt LICM failed: " + oo0);
+
+        // Pure-`.jots` jotopt eliminates dead %k_dead AND hoists %k_inv before wave.for while pinning axiom_digest
+        auto [rop, oop] = quote_run_cmd(jotopt_bin.string(), {p_in.string(), "--write", p_op.string(), "--json"});
+        check(rop == 0 && oop.contains("\"verdict\":\"VERIFIED\"") && fs::exists(p_op),
+              "pure jotopt LICM failed: " + oop);
+        std::ifstream pf(p_op);
+        std::string ptxt((std::istreambuf_iterator<char>(pf)), std::istreambuf_iterator<char>());
+        const size_t pos_k = ptxt.find("%k_inv:u64 = const.u64(7)");
+        const size_t pos_for = ptxt.find("wave.for %i = 0");
+        check(pos_k != std::string::npos && pos_for != std::string::npos && pos_k < pos_for && !ptxt.contains("%k_dead"),
+              "pure jotopt did not hoist %k_inv before wave.for or drop %k_dead:\n" + ptxt);
+
+        auto [rvp, ovp] = quote_run_cmd(jotverify_bin.string(), {p_op.string()});
+        check(rvp == 0 && ovp.contains("VERIFIED ") && ovp.contains("0 deferred"),
+              "pure jotverify rejected LICM-optimized unit: " + ovp);
+        passed += 4;
+    }
+
+    // 3. L-3b: 3 new practical stdlib modules: lib/linalg.jots, lib/strbuf.jots, lib/fft.jots (0 deferred + live accuracy!)
+    {
+        const std::string std_test_src =
+            "@module StdV49\n"
+            "@import \"std/linalg\"\n"
+            "@import \"std/strbuf\"\n"
+            "@import \"std/fft\"\n"
+            "@unit std_v49_demo\n"
+            "@cap.grant(none)\n"
+            "@fn run_all(Re:region_mut<f64, 1024>, Im:region_mut<f64, 1024>, Buf:region_mut<u8, 4096>) -> u64 {\n"
+            "  proof.stack_bound(2048)\n"
+            "  %Meta:local_mut<u64, 2> = local.buf<u64, 2>()\n"
+            "  %A3:local_mut<f64, 9> = local.buf<f64, 9>()\n"
+            "  %B3:local_mut<f64, 3> = local.buf<f64, 3>()\n"
+            "  %X3:local_mut<f64, 3> = local.buf<f64, 3>()\n"
+            "  %f0:f64 = const.f64(0.0)\n"
+            "  %f1:f64 = const.f64(1.0)\n"
+            "  %f2:f64 = const.f64(2.0)\n"
+            "  %f3:f64 = const.f64(3.0)\n"
+            "  %f4:f64 = const.f64(4.0)\n"
+            "  %f5:f64 = const.f64(5.0)\n"
+            "  %f6:f64 = const.f64(6.0)\n"
+            "  %f8:f64 = const.f64(8.0)\n"
+            "  %f14:f64 = const.f64(14.0)\n"
+            "  store.scalar(%A3, 0, %f2)\n"
+            "  store.scalar(%A3, 1, %f1)\n"
+            "  store.scalar(%A3, 2, %f0)\n"
+            "  store.scalar(%A3, 3, %f1)\n"
+            "  store.scalar(%A3, 4, %f2)\n"
+            "  store.scalar(%A3, 5, %f1)\n"
+            "  store.scalar(%A3, 6, %f0)\n"
+            "  store.scalar(%A3, 7, %f1)\n"
+            "  store.scalar(%A3, 8, %f4)\n"
+            "  store.scalar(%B3, 0, %f4)\n"
+            "  store.scalar(%B3, 1, %f8)\n"
+            "  store.scalar(%B3, 2, %f14)\n"
+            "  %sok:u64 = call.direct(linalg_solve3x3_f64, %A3, %B3, %X3)\n"
+            "  %x0:f64 = load.scalar<f64>(%X3, 0)\n"
+            "  %x1:f64 = load.scalar<f64>(%X3, 1)\n"
+            "  %x2:f64 = load.scalar<f64>(%X3, 2)\n"
+            "  %e0:f64 = fsub(%x0, %f1)\n"
+            "  %e1:f64 = fsub(%x1, %f2)\n"
+            "  %e2:f64 = fsub(%x2, %f3)\n"
+            "  %eps:f64 = const.f64(1.0e-9)\n"
+            "  %neps:f64 = const.f64(-1.0e-9)\n"
+            "  %c0a:bool = cmp.lt(%e0, %eps)\n"
+            "  %c0b:bool = cmp.gt(%e0, %neps)\n"
+            "  %c1a:bool = cmp.lt(%e1, %eps)\n"
+            "  %c1b:bool = cmp.gt(%e1, %neps)\n"
+            "  %c2a:bool = cmp.lt(%e2, %eps)\n"
+            "  %c2b:bool = cmp.gt(%e2, %neps)\n"
+            "  %k0:u64 = const.u64(0)\n"
+            "  wave.while iter(%i = %k0) -> (%iE) {\n"
+            "    proof.terminates(max_steps = 8)\n"
+            "    %g:bool = cmp.lt(%i, 8)\n"
+            "    wave.cond(%g)\n"
+            "    %im:u64 = bit.and(%i, 1023)\n"
+            "    %ip1:u64 = iadd(%i, 1)\n"
+            "    %fv:f64 = cast.u64_to_f64(%ip1)\n"
+            "    store.scalar(Re, %im, %fv)\n"
+            "    store.scalar(Im, %im, %f0)\n"
+            "    %ni:u64 = iadd(%i, 1)\n"
+            "    wave.yield(%ni)\n"
+            "  }\n"
+            "  %ff1:u64 = call.direct(fft_radix2_f64, Re, Im, 8, 0)\n"
+            "  %ff2:u64 = call.direct(fft_radix2_f64, Re, Im, 8, 1)\n"
+            "  %r0:f64 = load.scalar<f64>(Re, 0)\n"
+            "  %r5:f64 = load.scalar<f64>(Re, 5)\n"
+            "  %fe0:f64 = fsub(%r0, %f1)\n"
+            "  %fe5:f64 = fsub(%r5, %f6)\n"
+            "  %cf0a:bool = cmp.lt(%fe0, %eps)\n"
+            "  %cf0b:bool = cmp.gt(%fe0, %neps)\n"
+            "  %cf5a:bool = cmp.lt(%fe5, %eps)\n"
+            "  %cf5b:bool = cmp.gt(%fe5, %neps)\n"
+            "  call.direct(sb_init, %Meta, 256)\n"
+            "  %bJ:u8 = const.u8(74)\n"
+            "  %p1:u64 = call.direct(sb_push_byte, Buf, %Meta, %bJ)\n"
+            "  %p2:u64 = call.direct(sb_push_u64, Buf, %Meta, 42)\n"
+            "  %khex:u64 = const.u64(3735928559)\n"
+            "  %p3:u64 = call.direct(sb_push_hex64, Buf, %Meta, %khex)\n"
+            "  %sbl:u64 = call.direct(sb_len, %Meta)\n"
+            "  %b_0:u8 = load.scalar<u8>(Buf, 0)\n"
+            "  %b_1:u8 = load.scalar<u8>(Buf, 1)\n"
+            "  %b_18:u8 = load.scalar<u8>(Buf, 18)\n"
+            "  %cs0:bool = cmp.eq(%sbl, 19)\n"
+            "  %cs1:bool = cmp.eq(%b_0, 74)\n"
+            "  %cs2:bool = cmp.eq(%b_1, 52)\n"
+            "  %cs3:bool = cmp.eq(%b_18, 102)\n"
+            "  %ok_la0:bool = bit.and(%c0a, %c0b)\n"
+            "  %ok_la1:bool = bit.and(%c1a, %c1b)\n"
+            "  %ok_la2:bool = bit.and(%c2a, %c2b)\n"
+            "  %ok_la3:bool = cmp.eq(%sok, 1)\n"
+            "  %ok_laA:bool = bit.and(%ok_la0, %ok_la1)\n"
+            "  %ok_laB:bool = bit.and(%ok_la2, %ok_la3)\n"
+            "  %ok_la:bool = bit.and(%ok_laA, %ok_laB)\n"
+            "  %ok_ff0:bool = bit.and(%cf0a, %cf0b)\n"
+            "  %ok_ff1:bool = bit.and(%cf5a, %cf5b)\n"
+            "  %ok_ff2:bool = cmp.eq(%ff1, 1)\n"
+            "  %ok_ff3:bool = cmp.eq(%ff2, 1)\n"
+            "  %ok_ffA:bool = bit.and(%ok_ff0, %ok_ff1)\n"
+            "  %ok_ffB:bool = bit.and(%ok_ff2, %ok_ff3)\n"
+            "  %ok_ff:bool = bit.and(%ok_ffA, %ok_ffB)\n"
+            "  %ok_sb0:bool = bit.and(%cs0, %cs1)\n"
+            "  %ok_sb1:bool = bit.and(%cs2, %cs3)\n"
+            "  %ok_sb:bool = bit.and(%ok_sb0, %ok_sb1)\n"
+            "  %ok_ab:bool = bit.and(%ok_la, %ok_ff)\n"
+            "  %ok_all:bool = bit.and(%ok_ab, %ok_sb)\n"
+            "  %k1:u64 = const.u64(1)\n"
+            "  %zp:u64 = bit.and(%p1, 0)\n"
+            "  %zp2:u64 = bit.and(%p2, 0)\n"
+            "  %zp3:u64 = bit.and(%p3, 0)\n"
+            "  %zi:u64 = bit.and(%iE, 0)\n"
+            "  %zA:u64 = bit.or(%zp, %zp2)\n"
+            "  %zB:u64 = bit.or(%zp3, %zi)\n"
+            "  %z:u64 = bit.or(%zA, %zB)\n"
+            "  %res0:u64 = select.scalar(%ok_all, %k1, %k0)\n"
+            "  %res:u64 = bit.or(%res0, %z)\n"
+            "  wave.return(%res)\n"
+            "}\n"
+            "@axiom spec(Re:region_mut<f64, 1024>, Im:region_mut<f64, 1024>, Buf:region_mut<u8, 4096>) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n"
+            "  axiom.grounding(dim: Re -> scalar)\n"
+            "  req region.disjoint_all(Re, Im, Buf)\n"
+            "  req proof.align(Re, 8)\n"
+            "  req proof.align(Im, 8)\n"
+            "  req proof.align(Buf, 8)\n"
+            "  ensures writes(Re, Im, Buf)\n"
+            "}\n"
+            "@topology topo(Re, Im, Buf) {\n"
+            "  tier.residency(Re, l1_stream)\n"
+            "  tier.residency(Im, l1_stream)\n"
+            "  tier.residency(Buf, l1_stream)\n"
+            "}\n"
+            "@wave pipe<W=1>(Re, Im, Buf) verifies_algebraic(spec) {\n"
+            "  %rc:u64 = call.direct(run_all, Re, Im, Buf)\n"
+            "  wave.return(%rc)\n"
+            "}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(Re=>rcx, Im=>rdx, Buf=>r8) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=1024)\n"
+            "  abi.call_graph(max_depth=8, max_stack_bytes=4096, acyclic=true)\n"
+            "  code.dsb_align(64)\n"
+            "  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n"
+            "}\n";
+        const fs::path p_std = tmp / "std_v49_demo.jots";
+        write_file_str(p_std, std_test_src);
+
+        auto [rpv, opv] = quote_run_cmd(jotverify_bin.string(), {"-I", root.string(), p_std.string()});
+        check(rpv == 0 && opv.contains("VERIFIED ") && opv.contains("0 deferred"),
+              "pure jotverify on std/linalg + std/strbuf + std/fft failed: " + opv);
+
+        auto [rs0r, os0r] = quote_run_cmd(jot_s0.string(), {"run", "-I", root.string(), p_std.string()});
+        check(rs0r == 0 && os0r.contains("[result]    1"),
+              "live execution of std/linalg + std/strbuf + std/fft failed: " + os0r);
+        passed += 2;
+    }
+
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    std::printf("    [v0.4.9] Stage C: L-1(comments/const/layout/enum/slice/fp-tbl), L-2(eval/auto-stack/switch/f64_to_u32), L-3(LICM/linalg/strbuf/fft/trace-lines) (%u passed, 0 failed)\n", passed);
+}
+
 }  // namespace
 
 void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -5294,6 +5641,9 @@ void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(105, "v0.4.8 Stage B2: Modular jothybrid (--fn/--step-limit/.jotmap PC Attribution) & Dynamic FFI (@cap.grant(ffi) + Trust Boundary)", [] {
         test_phase_7_33_v048();
+    });
+    suite(106, "v0.4.9 Stage C: L-1 Maintainability Sugar, L-2 Ergonomics, L-3 LICM + Stdlib (linalg/strbuf/fft) & Debug Trace", [] {
+        test_phase_7_34_v049();
     });
 }
 
