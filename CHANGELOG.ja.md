@@ -6,6 +6,30 @@
 
 ---
 
+## [v0.4.13] - 2026-12-29 — Stage F: 開発体験・診断・`@fn` 全体最適化（`D-1`, `D-2`, `D-3`）
+
+`v0.4.13` では `JOT_FEEDBACK_V049.md` ロードマップ最終段の Stage F（**`D-1`** `jothybrid` 8192 cap 上限・専用 `cap.call_budget` 診断・`--fn <name>` 実差分実行、**`D-2`** MSB=1 大 `u64` 定数・推移的 `proof.stack_bound(auto)`・`@import` 越境 `@const`/`@enum`/`@layout` 共有・純 `jot verify`/`jot build` の透過自動デシュガー・`cast.f32_to_u64_trunc`＋`region.slice[_mut]` パリティ・`jotbuild` 空白/`call_depth > 64` 診断改善、**`D-3`** `jotopt` の `@fn` 全体 DCE/LICM およびデシュガー後 `axiom_digest` 整合）を完遂し、全 12 課題（`V-1`..`V-5`, `A-1`..`A-4`, `D-1`..`D-3`）を完了しました。Stage 1 クロス OS 不動点および Minimal TCB / `JOT-HYBRID/8` の厳格基準を一切緩和していません。
+
+### 主な変更点
+
+- **`D-1` `jothybrid` 8192 cap 上限＆`--fn <name>` 実差分実行**:
+  - `tools/hybrid/tier1_emu.jots` の Tier 1 権限呼び出し上限を `4096 -> 8192` へ引き上げ、超過時に `cfg.zero_trip` と誤認させない専用診断 `cap.call_budget`（`"capability call budget exceeded (8192)"`、`tools/hybrid/bin_extract.jots`）を追加。
+  - `--fn <name>` 指定時のモジュラー検証で対象関数に対する Tier 1 実差分実行（`min(budget, 8)` 回、`diff_runs > 0`）を稼働。
+- **`D-2` インライン自動デシュガー・推移的自動スタック・`@import` 越境シュガー・`cast.f32_to_u64_trunc`＋`region.slice[_mut]`・診断改善**:
+  - **`D-2a` 大 `u64` 定数**: `src/jot_desugar.hpp` と `tools/common/desugar.jots` を修正し、`0xFFFFFFFFFFFFFFFF` や `0x8000000000000001` 等の MSB=1 `u64` 定数を負値ではなく符号なし 10 進リテラルへ展開。
+  - **`D-2b` 推移的 `proof.stack_bound(auto)`**: 固定値 `1024 B` を廃し、`local.buf` フレームサイズ・多段呼び出し先のスタック上限・安全マージンを合算する 3 パス呼び出しグラフ解析（`ds_pass4_stack`、`src/jot_desugar.hpp`）を実装。
+  - **`D-2c` `@import` 越境 `@const`/`@enum`/`@layout` 共有**: Stage 0（`src/jot_desugar.hpp`, `src/jot_ir.hpp`）および純 `tools/jotdesugar.jots` に再帰的 `@import` シュガー宣言収集を追加し、インポート元モジュールの定数・列挙・レイアウトをインポート先で透過展開。
+  - **`D-2d` 純 `jot` 透過自動デシュガー**: `tools/jot.jots` の `jo_cverify` / `jo_build` に `jo_ds_maybe` / `jo_ds_cleanup` を統合し、手動 `jotdesugar` なしでシュガー入り `.jots` を直接 `verify`/`build` 可能化（一時 `.ds.tmp.jots` を自動清掃）。
+  - **`D-2e` `cast.f32_to_u64_trunc`＆`region.slice`/`region.slice_mut` パリティ**: Stage 0（`src/{jot_wave_compiler,jot_hybrid_verify,jot_arm64_wave_compiler}.hpp`）と純ツール群（`tools/build/{lexer,codegen_x64}.jots`, `tools/verify/{vlib,sat_smt,verify_bounds,verify_scalar_bounds}.jots`, `tools/hybrid/{bin_extract,tier1_emu}.jots`）のすべてで飽和 `cast.f32_to_u64_trunc` とゼロオーバーヘッド `region.slice[_mut]` コード生成・可変性／SMT 境界証明・実行時スライスリダイレクトを統一実装。
+  - **`D-2f` `jotbuild` 診断改善**: `tools/build/emit_exe.jots` の `stack=... B > limit=... B` / `wcet=... > budget=...` 末尾スペース欠落を修正し、専用スロット `Work[121174]` により `(call_depth=<N> > 64) ` を明示出力。
+- **`D-3` `@fn` 全体最適化 `jotopt`＆デシュガー後 `axiom_digest` 修正**:
+  - 純 `.jots` `tools/jotopt.jots` のバッファ上限を `262144` バイト / `2048` 行へ拡張し、行頭 `@axiom `・ブレース深度追跡・全サイズ SHA-256 による `jo_hash_axiom` を修正するとともに、`@wave` だけでなく全 `@fn` ブロックに対して不要純計算除去（DCE）およびインデント非依存 LICM（`jo_dce_block`, `jo_licm_hoist`）を実行。
+- **敵対的 Suite 110（全 110 スイート）**:
+  - **Suite 110**（16 項目：`D-1a/b/c`, `D-2a/b/c/d/e/f`, `D-3` を Stage 0・純ツール・実ネイティブ実行・敵対的拒否のすべてで検証）を追加。
+  - Windows MSVC（`/W4 /WX` 警告 0・Suites 110/109/108/107/106/105/85/57 PASS）および Linux WSL2 GCC 14.3（`-Wall -Wextra -Werror` 警告 0・Suites 110/109/108/107/106/105/85/57 PASS・`bootstrap_pure.sh` **76/76 PASS**・クロス OS Stage 1 不動点一致）を確認。
+
+---
+
 ## [v0.4.12] - 2026-12-29 — Stage E2: ネイティブ GUI/音声拡充・`jothybrid` `win`/`mmap`/`atomic` 対応・実用外部 FFI（`A-2`, `A-3`）
 
 `v0.4.12` では `JOT_FEEDBACK_V049.md` ロードマップの Stage E2（**`A-2`** 9 種ネイティブ入力イベント・リアルタイム OS PCM 音声再生＆ペーシング・純 `.jots` `jothybrid` の `win`/`mmap`/`atomic` 検証・公式サンプル全対応、**`A-3`** 12 引数混合型 FFI・境界検査付きリージョンポインタ・C ABI コールバック・関数ポインタ呼び出し）を完遂しました。Stage 1 クロス OS 不動点および Minimal TCB / `JOT-HYBRID/8` の厳格基準を一切緩和していません。

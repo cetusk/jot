@@ -6,6 +6,30 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.4.13] - 2026-12-29 — Stage F: Ergonomics, Diagnostics & `@fn`-Wide Optimization (`D-1`, `D-2`, `D-3`)
+
+`v0.4.13` completes Stage F — the final stage of the `JOT_FEEDBACK_V049.md` roadmap (**`D-1`** `jothybrid` 8192 cap call budget, dedicated `cap.call_budget` diagnostic, and `--fn <name>` live differential execution; **`D-2`** unsigned big-`u64` constants, transitive call-graph `proof.stack_bound(auto)`, cross-`@import` `@const`/`@enum`/`@layout` sharing, transparent auto-desugar in pure `jot verify`/`jot build`, `cast.f32_to_u64_trunc` + `region.slice`/`region.slice_mut` end-to-end parity, and clean `jotbuild` spacing/`call_depth > 64` diagnostics; **`D-3`** `@fn`-wide dead-pure elimination, LICM, and desugared `axiom_digest` parity in `jotopt`), completing all 12 items (`V-1`..`V-5`, `A-1`..`A-4`, `D-1`..`D-3`) while preserving cross-OS Stage 1 fixed-point parity and Minimal TCB / `JOT-HYBRID/8` soundness.
+
+### Highlights
+
+- **`D-1` `jothybrid` Cap Call Budget & `--fn <name>` Live Differential Runs**:
+  - Raised Tier 1 capability call budget in `tools/hybrid/tier1_emu.jots` from `4096` to `8192` and added dedicated `cap.call_budget` diagnostics (`"capability call budget exceeded (8192)"` in `tools/hybrid/bin_extract.jots`) so budget exhaustion is never misreported as `cfg.zero_trip`.
+  - Updated `--fn <name>` modular verification in `tools/hybrid/tier1_emu.jots` to execute live Tier 1 differential runs (`min(budget, 8)`, reporting `diff_runs > 0`) against the target function's machine code instead of `0 differential runs`.
+- **`D-2` Inline Desugaring, Auto-Stack, Cross-`@import` Sugar, `cast.f32_to_u64_trunc` + `region.slice[_mut]` Parity & Diagnostics**:
+  - **`D-2a` Unsigned MSB-Set `u64` Constants**: Fixed `src/jot_desugar.hpp` and `tools/common/desugar.jots` so `@const u64` values with bit 63 set (`0xFFFFFFFFFFFFFFFF`, `0x8000000000000001`) emit unsigned decimal literals instead of signed negative numbers.
+  - **`D-2b` Transitive `proof.stack_bound(auto)`**: Replaced fixed `1024 B` placeholder expansion with a 3-pass call-graph stack analyzer (`ds_pass4_stack` in `tools/common/desugar.jots` + `src/jot_desugar.hpp`) accounting for `local.buf` frame bytes, callee stack bounds across arbitrary call chains, and safety headroom.
+  - **`D-2c` Cross-`@import` `@const`/`@enum`/`@layout` Sharing**: Added recursive `@import` sugar declaration collection (`collect_sugar_decls`/`collect_imported_sugar` in `src/jot_desugar.hpp` & `src/jot_ir.hpp`, and `tools/jotdesugar.jots`) so constants, enums, and layouts defined in imported modules expand transparently in importers.
+  - **`D-2d` Transparent Auto-Desugar in Pure `jot`**: Hooked `jo_ds_maybe` / `jo_ds_cleanup` into `jo_cverify` and `jo_build` inside `tools/jot.jots` so `jot verify` and `jot build` accept sugared `.jots` sources directly without invoking `jotdesugar` manually and clean up temporary files automatically.
+  - **`D-2e` `cast.f32_to_u64_trunc` & `region.slice` / `region.slice_mut` Parity**: Implemented saturating `cast.f32_to_u64_trunc` across Stage 0 (`src/jot_wave_compiler.hpp`, `src/jot_hybrid_verify.hpp`, `src/jot_arm64_wave_compiler.hpp`) and pure tools (`tools/build/{lexer,codegen_x64}.jots`, `tools/hybrid/{bin_extract,tier1_emu}.jots`), and added zero-overhead `region.slice`/`region.slice_mut` codegen, mutability/SMT bounds verification (`tools/verify/{vlib,sat_smt,verify_bounds,verify_scalar_bounds}.jots`), and live slice redirection in `tools/hybrid/tier1_emu.jots`.
+  - **`D-2f` `jotbuild` Diagnostics**: Fixed trailing space formatting after `stack=... B > limit=... B` and `wcet=... > budget=...` and added explicit `(call_depth=<N> > 64) ` reporting via dedicated `Work[121174]` in `tools/build/emit_exe.jots`.
+- **`D-3` `@fn`-Wide `jotopt` & Desugared `axiom_digest` Parity**:
+  - Upgraded pure-`.jots` `tools/jotopt.jots` buffer capacities (`262144` bytes / `2048` lines), fixed `jo_hash_axiom` to locate start-of-line `@axiom ` with brace-depth tracking and full-size SHA-256 hashing on desugared multi-`@fn` files, and extended dead-pure elimination and indent-agnostic LICM (`jo_dce_block`, `jo_licm_hoist`) across all `@fn` helper blocks as well as `@wave`.
+- **Adversarial Suite 110 (`kTotalSuites = 110`)**:
+  - Added **Suite 110** (`tests/jot_tests_phase7.cpp`, 16 checks covering `D-1a/b/c`, `D-2a/b/c/d/e/f`, and `D-3` across both Stage 0 and pure-`.jots` tools, including live native execution and adversarial mutability/OOB/budget/call-depth rejection).
+  - Verified on Windows MSVC (`/W4 /WX`, 0 warnings, Suites 110/109/108/107/106/105/85/57 PASS) and Linux WSL2 GCC 14.3 (`-Wall -Wextra -Werror`, 0 warnings, Suites 110/109/108/107/106/105/85/57 PASS, `bootstrap_pure.sh` **76/76 PASS**, bit-identical cross-OS Stage 1 fixed points).
+
+---
+
 ## [v0.4.12] - 2026-12-29 — Stage E2: Rich Native GUI/Audio, `jothybrid` `win`/`mmap`/`atomic` & Practical External FFI (`A-2`, `A-3`)
 
 `v0.4.12` completes Stage E2 of the `JOT_FEEDBACK_V049.md` roadmap (**`A-2`** full native window input events, real-time OS PCM audio playback & pacing, pure-`.jots` `jothybrid` verification of `win`/`mmap`/`atomic`, and official example parity; **`A-3`** practical external C ABI FFI with 12 mixed int/`f64`/pointer arguments, bounds-checked region pointers, C ABI callback trampolines, and function-pointer calls), preserving cross-OS Stage 1 fixed-point parity and Minimal TCB / `JOT-HYBRID/8` soundness.

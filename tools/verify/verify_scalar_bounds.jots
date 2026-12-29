@@ -1000,6 +1000,19 @@
           store.scalar(W, 620, 1)
         }
       }
+      wave.else {
+        %r_sr:u64 = call.direct(vl_regtype, H, W, %t23, %t24)
+        %c_sr1:bool = cmp.eq(%r_sr, 1)
+        %c_sr2:bool = cmp.eq(%r_sr, 2)
+        %c_sr:bool = bit.or(%c_sr1, %c_sr2)
+        wave.if (%c_sr) {
+          %t_se1:u64 = load.scalar<u64>(W, 263)
+          store.scalar(W, 611, %t_se1)
+          %t_se2:u64 = load.scalar<u64>(W, 264)
+          store.scalar(W, 612, %t_se2)
+          store.scalar(W, 620, 1)
+        }
+      }
     }
   }
   %t49:u64 = load.scalar<u64>(W, 620)

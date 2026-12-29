@@ -379,7 +379,7 @@ enum class CmpK : uint8_t { Eq, Ne, Lt, Le, Gt, Ge };
 enum class CastK : uint8_t {
     Zext, Sext, Trunc, I32F32, I64F64, I32F64, F32F64, F64F32, F32I32, F64I64, BitF32U32, BitU32F32, BitF64U64, BitU64F64,
     // Phase 4.3: unsigned conversions (exact / correctly rounded; saturating truncation) and lane-wise v<8,i32> <-> v<8,f32>
-    U64F64, U32F32, U64F32, U32F64, F64U64, F32U32, V8I32F32, V8F32I32,
+    U64F64, U32F32, U64F32, U32F64, F64U64, F32U32, F32U64, V8I32F32, V8F32I32,
     // v0.1.1: IEEE-754 binary16 (f16) and bfloat16 (bf16) bit-exact conversions (zero F16C dependency)
     F32BF16, BF16F32, F32F16, F16F32,
 };
@@ -2416,6 +2416,7 @@ private:
                 {"cast.u64_to_f64", CastK::U64F64, Ty::U64, Ty::F64},       {"cast.u32_to_f32", CastK::U32F32, Ty::U32, Ty::F32},
                 {"cast.u64_to_f32", CastK::U64F32, Ty::U64, Ty::F32},       {"cast.u32_to_f64", CastK::U32F64, Ty::U32, Ty::F64},
                 {"cast.f64_to_u64_trunc", CastK::F64U64, Ty::F64, Ty::U64}, {"cast.f32_to_u32_trunc", CastK::F32U32, Ty::F32, Ty::U32},
+                {"cast.f32_to_u64_trunc", CastK::F32U64, Ty::F32, Ty::U64},
                 {"cast.bitcast_f32_to_u32", CastK::BitF32U32, Ty::F32, Ty::U32}, {"cast.bitcast_u32_to_f32", CastK::BitU32F32, Ty::U32, Ty::F32},
                 {"cast.bitcast_f64_to_u64", CastK::BitF64U64, Ty::F64, Ty::U64}, {"cast.bitcast_u64_to_f64", CastK::BitU64F64, Ty::U64, Ty::F64},
                 {"cast.v8i32_to_v8f32", CastK::V8I32F32, Ty::V8I32, Ty::VF32}, {"cast.v8f32_to_v8i32_trunc", CastK::V8F32I32, Ty::VF32, Ty::V8I32},
@@ -4934,11 +4935,19 @@ private:
                         def_g(d);
                         return;
                     }
+                    case CastK::F32U64:
                     case CastK::F64U64:
                     case CastK::F32U32: {
                         // !(x >= 1) (NaN, negative, < 1) -> 0 ; x >= 2^64 / 2^32 -> all ones ; x >= 2^63 (f64) -> trunc(x - 2^63) + 2^63
-                        const bool dbl = k == CastK::F64U64;
-                        const int x = vec_of(s.args[0]);
+                        const bool dbl = k != CastK::F32U32;
+                        int x = vec_of(s.args[0]);
+                        if (k == CastK::F32U64) {
+                            const int xd = new_vreg(true);
+                            MInst cv{.op = MOp::VCvtF, .def = xd, .sub = 0};
+                            cv.u[0] = x;
+                            emit(std::move(cv));
+                            x = xd;
+                        }
                         const int one = vmov_from_gpr(mov_imm(dbl ? int64_t(0x3FF0000000000000ll) : int64_t(0x3F800000)), dbl);
                         const int top = vmov_from_gpr(mov_imm(dbl ? int64_t(0x43F0000000000000ll) : int64_t(0x4F800000)), dbl);
                         const int ones = mov_imm(dbl ? -1 : int64_t(0xFFFFFFFFll));

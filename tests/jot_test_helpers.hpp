@@ -250,6 +250,7 @@ struct PureToolsCache {
         if (!jot_bin.empty()) return jot_bin;
         const fs::path& jb = ensure_tool("jotbuild");
         (void)ensure_tool("jotverify");
+        (void)ensure_tool("jotdesugar");
         const fs::path dst = tools_dir / ("jot" + ext);
         auto [rj, oj] = quote_run_cmd(
             jb.string(), {(repo_root() / "tools/jot.jots").string(), "-o", dst.string(), "--format", native_fmt, "--diag"});

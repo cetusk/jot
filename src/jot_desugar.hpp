@@ -100,6 +100,23 @@ inline std::string bytes_to_hex(const uint8_t* p, size_t n) {
     return out;
 }
 
+inline bool parse_u64_token(std::string_view sv, uint64_t& out) {
+    sv = trim_sv(sv);
+    if (sv.empty() || sv.front() == '-') return false;
+    std::string tmp(sv);
+    char* endp = nullptr;
+    if (tmp.size() > 2 && tmp[0] == '0' && (tmp[1] == 'x' || tmp[1] == 'X')) {
+        unsigned long long v = std::strtoull(tmp.c_str(), &endp, 16);
+        if (endp == nullptr || *endp != '\0') return false;
+        out = static_cast<uint64_t>(v);
+        return true;
+    }
+    unsigned long long v = std::strtoull(tmp.c_str(), &endp, 10);
+    if (endp == nullptr || *endp != '\0') return false;
+    out = static_cast<uint64_t>(v);
+    return true;
+}
+
 inline bool parse_i64_token(std::string_view sv, int64_t& out) {
     sv = trim_sv(sv);
     if (sv.empty()) return false;
@@ -578,24 +595,146 @@ inline bool needs_desugar(std::string_view src) {
     return false;
 }
 
-inline std::string desugar_jots(std::string_view src) {
-    using namespace detail;
-    if (!needs_desugar(src)) return std::string(src);
-
-    std::vector<std::string> lines = split_lines_keep(src);
+struct SugarDecls {
     std::unordered_map<std::string, std::string> scalars;
     std::unordered_map<std::string, std::string> dotted;
+    bool empty() const { return scalars.empty() && dotted.empty(); }
+};
+
+inline void collect_sugar_decls(std::string_view src, SugarDecls& out) {
+    using namespace detail;
+    if (!needs_desugar(src)) return;
+    std::vector<std::string> lines = split_lines_keep(src);
+    for (std::string& line : lines) {
+        line = strip_line_comment(line);
+        const std::string_view tr = trim_sv(line);
+        if (tr.starts_with("@const u64 ") || tr.starts_with("@const u32 ")) {
+            const size_t eq = tr.find('=');
+            if (eq != std::string_view::npos) {
+                const auto name = trim_sv(tr.substr(11, eq - 11));
+                const auto rhs = substitute_idents(trim_sv(tr.substr(eq + 1)), out.scalars, out.dotted);
+                uint64_t uval = 0;
+                if (!name.empty() && parse_u64_token(rhs, uval)) {
+                    out.scalars[std::string(name)] = std::to_string(uval);
+                }
+            }
+        } else if (tr.starts_with("@const i64 ") || tr.starts_with("@const i32 ")) {
+            const size_t eq = tr.find('=');
+            if (eq != std::string_view::npos) {
+                const auto name = trim_sv(tr.substr(11, eq - 11));
+                const auto rhs = substitute_idents(trim_sv(tr.substr(eq + 1)), out.scalars, out.dotted);
+                int64_t val = 0;
+                if (!name.empty() && parse_i64_token(rhs, val)) {
+                    out.scalars[std::string(name)] = std::to_string(val);
+                }
+            }
+        } else if (tr.starts_with("@layout ")) {
+            const size_t lb = tr.find('{'), rb = tr.rfind('}');
+            if (lb != std::string_view::npos && rb != std::string_view::npos && rb > lb) {
+                const auto lname = trim_sv(tr.substr(8, lb - 8));
+                const auto body = tr.substr(lb + 1, rb - lb - 1);
+                int64_t max_off = -1;
+                bool has_size = false;
+                size_t cur = 0;
+                while (cur <= body.size()) {
+                    size_t cm = body.find(',', cur);
+                    if (cm == std::string_view::npos) cm = body.size();
+                    const auto item = trim_sv(body.substr(cur, cm - cur));
+                    if (!item.empty()) {
+                        const size_t col = item.find(':');
+                        if (col != std::string_view::npos) {
+                            const auto fname = trim_sv(item.substr(0, col));
+                            const auto oval = substitute_idents(trim_sv(item.substr(col + 1)), out.scalars, out.dotted);
+                            int64_t off = 0;
+                            if (!fname.empty() && parse_i64_token(oval, off)) {
+                                out.dotted[std::string(lname) + "." + std::string(fname)] = std::to_string(off);
+                                if (fname == "SIZE") has_size = true;
+                                if (off > max_off) max_off = off;
+                            }
+                        }
+                    }
+                    cur = cm + 1;
+                }
+                if (!has_size && max_off >= 0) out.dotted[std::string(lname) + ".SIZE"] = std::to_string(max_off + 8);
+            }
+        } else if (tr.starts_with("@enum ")) {
+            const size_t lb = tr.find('{'), rb = tr.rfind('}');
+            if (lb != std::string_view::npos && rb != std::string_view::npos && rb > lb) {
+                const auto ename = trim_sv(tr.substr(6, lb - 6));
+                const auto body = tr.substr(lb + 1, rb - lb - 1);
+                int64_t next_v = 0;
+                size_t cur = 0;
+                while (cur <= body.size()) {
+                    size_t cm = body.find(',', cur);
+                    if (cm == std::string_view::npos) cm = body.size();
+                    const auto item = trim_sv(body.substr(cur, cm - cur));
+                    if (!item.empty()) {
+                        const size_t eq = item.find('=');
+                        std::string_view vname = item;
+                        if (eq != std::string_view::npos) {
+                            vname = trim_sv(item.substr(0, eq));
+                            int64_t explicit_v = 0;
+                            if (parse_i64_token(item.substr(eq + 1), explicit_v)) next_v = explicit_v;
+                        }
+                        if (!vname.empty()) {
+                            out.dotted[std::string(ename) + "." + std::string(vname)] = std::to_string(next_v);
+                            ++next_v;
+                        }
+                    }
+                    cur = cm + 1;
+                }
+            }
+        } else if (tr.starts_with("@slice ")) {
+            const size_t eq = tr.find('='), lb = tr.find('['), rb = tr.rfind(']');
+            if (eq != std::string_view::npos && lb != std::string_view::npos && rb != std::string_view::npos && eq < lb && lb < rb) {
+                const auto sname = trim_sv(tr.substr(7, eq - 7));
+                const auto inner = tr.substr(lb + 1, rb - lb - 1);
+                const size_t cm = inner.find(',');
+                if (cm != std::string_view::npos) {
+                    int64_t base_v = 0, len_v = 0;
+                    const std::string b_sub = substitute_idents(trim_sv(inner.substr(0, cm)), out.scalars, out.dotted);
+                    const std::string l_sub = substitute_idents(trim_sv(inner.substr(cm + 1)), out.scalars, out.dotted);
+                    if (parse_i64_token(b_sub, base_v) && parse_i64_token(l_sub, len_v) && base_v >= 0 && len_v >= 0) {
+                        out.dotted[std::string(sname) + ".BASE"] = std::to_string(base_v);
+                        out.dotted[std::string(sname) + ".LEN"] = std::to_string(len_v);
+                        out.dotted[std::string(sname) + ".END"] = std::to_string(base_v + len_v);
+                    }
+                }
+            }
+        }
+    }
+}
+
+inline std::string desugar_jots_with_decls(std::string_view src, const SugarDecls& inherited) {
+    using namespace detail;
+    if (!needs_desugar(src) && inherited.empty()) return std::string(src);
+
+    std::vector<std::string> lines = split_lines_keep(src);
+    std::unordered_map<std::string, std::string> scalars = inherited.scalars;
+    std::unordered_map<std::string, std::string> dotted = inherited.dotted;
 
     // Pass 1 & 2: strip // comments, collect @const scalar / @layout / @enum / @slice / @const f32|f64 tables
     for (std::string& line : lines) {
         line = strip_line_comment(line);
         const std::string_view tr = trim_sv(line);
-        if (tr.starts_with("@const u64 ") || tr.starts_with("@const i64 ") || tr.starts_with("@const u32 ") ||
-            tr.starts_with("@const i32 ")) {
+        if (tr.starts_with("@const u64 ") || tr.starts_with("@const u32 ")) {
             const size_t eq = tr.find('=');
             if (eq != std::string_view::npos) {
                 const auto name = trim_sv(tr.substr(11, eq - 11));
-                const auto rhs = trim_sv(tr.substr(eq + 1));
+                const auto rhs = substitute_idents(trim_sv(tr.substr(eq + 1)), scalars, dotted);
+                uint64_t uval = 0;
+                if (!name.empty() && parse_u64_token(rhs, uval)) {
+                    scalars[std::string(name)] = std::to_string(uval);
+                    line.clear();
+                    continue;
+                }
+            }
+        }
+        if (tr.starts_with("@const i64 ") || tr.starts_with("@const i32 ")) {
+            const size_t eq = tr.find('=');
+            if (eq != std::string_view::npos) {
+                const auto name = trim_sv(tr.substr(11, eq - 11));
+                const auto rhs = substitute_idents(trim_sv(tr.substr(eq + 1)), scalars, dotted);
                 int64_t val = 0;
                 if (!name.empty() && parse_i64_token(rhs, val)) {
                     scalars[std::string(name)] = std::to_string(val);
@@ -909,6 +1048,10 @@ inline std::string desugar_jots(std::string_view src) {
     resolve_auto_stack_bounds(lines);
 
     return join_lines(lines);
+}
+
+inline std::string desugar_jots(std::string_view src) {
+    return desugar_jots_with_decls(src, SugarDecls{});
 }
 
 }  // namespace jot::desugar

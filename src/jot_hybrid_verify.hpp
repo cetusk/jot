@@ -4204,7 +4204,7 @@ inline void tier1_machine_binding(const UnitModel& M, const std::map<std::string
         if ((d->op == "bit.ctz" || d->op == "bit.clz") && !vec) ++ok_or;
         // Phase 4.3: the saturating truncations select with ucomis + cmovae / cmovb (x >= 2^63 / 2^w, !(x >= 1)), and
         // u64 -> f32 ors a sticky bit into the operand before its two-step conversion (round to odd)
-        if (d->op == "cast.f64_to_u64_trunc" || d->op == "cast.f32_to_u32_trunc") want_cc.insert({0x3, 0x2});
+        if (d->op == "cast.f64_to_u64_trunc" || d->op == "cast.f32_to_u32_trunc" || d->op == "cast.f32_to_u64_trunc") want_cc.insert({0x3, 0x2});
         if (d->op == "cast.u64_to_f32") ++ok_or;
         // v0.1.1: branchless IEEE-754 f16/bf16 conversions use cmov{b,ae,z,a} and bit-packing `or`
         if (d->op == "cast.f32_to_bf16") { want_cc.insert(0x7); ++ok_or; }
@@ -15015,6 +15015,7 @@ private:
             if (op == "cast.u64_to_f32") return put(IVal{IVal::Int, fbits(float(ref_u64_round(u, 24))), {}, -1});
             if (op == "cast.u32_to_f32") return put(IVal{IVal::Int, fbits(float(ref_u64_round(uint32_t(u), 24))), {}, -1});
             if (op == "cast.f64_to_u64_trunc") return puti(ref_sat_trunc_u(bitsd(u), 64));
+            if (op == "cast.f32_to_u64_trunc") return puti(ref_sat_trunc_u(double(bitsf(u)), 64));
             if (op == "cast.f32_to_u32_trunc") return puti(ref_sat_trunc_u(double(bitsf(u)), 32));
             if (op == "cast.f32_to_f64") return put(IVal{IVal::F64, dbits(double(bitsf(u))), {}, -1});
             if (op == "cast.f64_to_f32") return put(IVal{IVal::Int, fbits(float(bitsd(u))), {}, -1});

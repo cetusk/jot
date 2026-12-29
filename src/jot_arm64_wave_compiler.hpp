@@ -2169,6 +2169,7 @@ private:
             case CastK::U64F32:
             case CastK::U32F64:
             case CastK::F64U64:
+            case CastK::F32U64:
             case CastK::F32U32:
             case CastK::V8I32F32:
             case CastK::V8F32I32:

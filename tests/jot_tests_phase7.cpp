@@ -6670,6 +6670,527 @@ void test_phase_7_37_v0412() {
     std::printf("    [v0.4.12] Stage E2: A-2 (9 Win Events/Paced Audio/jothybrid win+mmap+atomic/Official Samples) & A-3 (12-Arg Mixed FFI/Region Ptr/Callbacks/FnPtr) (%u passed, 0 failed)\n", passed);
 }
 
+// =====================================================================================
+// Phase 7.38 / v0.4.13 (Stage F: D-1..D-3)
+// =====================================================================================
+static void test_phase_7_38_v0413() {
+    auto& cache = PureToolsCache::get();
+    const fs::path jotverify_bin = cache.ensure_tool("jotverify");
+    const fs::path jotbuild_bin = cache.ensure_tool("jotbuild");
+    const fs::path jothybrid_bin = cache.ensure_tool("jothybrid");
+    const fs::path jotdesugar_bin = cache.ensure_tool("jotdesugar");
+    const fs::path jotopt_bin = cache.ensure_tool("jotopt");
+    const fs::path jot_bin = cache.ensure_unified_jot();
+#ifdef _WIN32
+    const fs::path jot_s0 = repo_root() / "bin/jot.exe";
+    const std::string lib_fmt = "dll";
+    const std::string lib_ext = ".dll";
+    const std::string exe_fmt = "pe-exe";
+    const std::string exe_ext = ".exe";
+#else
+    const fs::path jot_s0 = repo_root() / "bin/jot";
+    const std::string lib_fmt = "elf-so";
+    const std::string lib_ext = ".so";
+    const std::string exe_fmt = "elf-exe";
+    const std::string exe_ext = "";
+#endif
+
+    const fs::path tmp = fs::temp_directory_path() / "jot_v0413_s110";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+    auto write_file_str = [&](const fs::path& p, const std::string& s) {
+        std::error_code wec;
+        fs::create_directories(p.parent_path(), wec);
+        std::ofstream(p, std::ios::binary) << s;
+    };
+    auto read_file_str = [](const fs::path& p) {
+        std::ifstream f(p, std::ios::binary);
+        return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    };
+    unsigned passed = 0;
+
+    // 1. D-1: jothybrid cap-call budget raised to 8192 + truthful cap.call_budget diagnostic + --fn differential runs > 0
+    {
+        auto make_cap_loop = [](uint64_t n_calls, const char* uname) {
+            return std::format(
+                "@unit {0}\n@cap.grant(clock)\n"
+                "@axiom spec(Out:region_mut<u64,4>) -> u64 {{\n"
+                "  fp.mode(strict_ieee, ftz_daz=off)\n"
+                "  axiom.grounding(dim: Out -> scalar)\n"
+                "  req proof.align(Out, 16)\n  ensures writes(Out)\n}}\n"
+                "@topology topo(Out) {{\n  tier.residency(Out, l1_hot)\n}}\n"
+                "@wave pipe<W=1>(Out) verifies_algebraic(spec) {{\n"
+                "  %z:u64 = const.u64(0)\n"
+                "  wave.while iter(%i = %z, %acc = %z) -> (%iE, %accE) {{\n"
+                "    proof.terminates(max_steps = {1})\n"
+                "    %go:bool = cmp.lt(%i, {1})\n"
+                "    wave.cond(%go)\n"
+                "    %t:u64 = cap.clock_ns()\n"
+                "    %na:u64 = bit.xor(%acc, %t)\n"
+                "    %ni:u64 = iadd(%i, 1)\n"
+                "    wave.yield(%ni, %na)\n"
+                "  }}\n"
+                "  store.scalar(Out, 0, %accE)\n"
+                "  wave.return(%iE)\n}}\n"
+                "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {{\n"
+                "  abi.reg_graph in(Out=>rcx, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) "
+                "save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)\n"
+                "  abi.spill_frame(auto, max_scratch=512)\n"
+                "  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+                "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}}\n",
+                uname, n_calls);
+        };
+
+        // 1a. 5,000 cap calls (exceeds old 4,096) now PASSES jothybrid
+        {
+            const fs::path p = tmp / "d1_cap5000.jots";
+            const fs::path b = tmp / ("d1_cap5000" + exe_ext);
+            write_file_str(p, make_cap_loop(5000, "d1_cap5000"));
+            auto [rb, ob] = quote_run_cmd(jotbuild_bin.string(), {p.string(), "--format", exe_fmt, "-o", b.string()});
+            check(rb == 0 && ob.contains("BUILT "), "D-1 5000-cap build failed: " + ob);
+            auto [rh, oh] = quote_run_cmd(jothybrid_bin.string(), {p.string(), "--binary", b.string(), "--no-cache"});
+            check(rh == 0 && oh.contains("VERIFIED "), "D-1 5000-cap jothybrid should VERIFY: " + oh);
+            ++passed;
+        }
+        // 1b. 8,250 cap calls (> 8,192) REJECTS with cap.call_budget, NOT cfg.zero_trip
+        {
+            const fs::path p = tmp / "d1_cap8250.jots";
+            const fs::path b = tmp / ("d1_cap8250" + exe_ext);
+            write_file_str(p, make_cap_loop(8250, "d1_cap8250"));
+            auto [rb, ob] = quote_run_cmd(jotbuild_bin.string(), {p.string(), "--format", exe_fmt, "-o", b.string()});
+            check(rb == 0 && ob.contains("BUILT "), "D-1 8250-cap build failed: " + ob);
+            auto [rh, oh] = quote_run_cmd(jothybrid_bin.string(), {p.string(), "--binary", b.string(), "--no-cache", "--json"});
+            check(rh == 1 && oh.contains("cap.call_budget") && oh.contains("capability call budget exceeded (8192)") &&
+                      !oh.contains("cfg.zero_trip"),
+                  "D-1 8250-cap must report cap.call_budget without cfg.zero_trip: " + oh);
+            ++passed;
+        }
+        // 1c. --fn <name> executes live differential runs (diff_runs > 0)
+        {
+            const std::string src =
+                "@module d1_mod\n@unit d1_mod\n@cap.grant(none)\n"
+                "@fn helper_mul(x:u64) -> u64 {\n"
+                "  proof.stack_bound(256)\n"
+                "  %a:u64 = imul(x, 7)\n"
+                "  %b:u64 = iadd(%a, 3)\n"
+                "  wave.return(%b)\n}\n"
+                "@axiom spec(Out:region_mut<u64,1>) -> u64 {\n"
+                "  fp.mode(strict_ieee, ftz_daz=off)\n  axiom.grounding(dim: Out -> scalar)\n"
+                "  req proof.align(Out, 16)\n  ensures writes(Out)\n}\n"
+                "@topology topo(Out) {\n  tier.residency(Out, l1_hot)\n}\n"
+                "@wave pipe<W=1>(Out) verifies_algebraic(spec) {\n"
+                "  %v:u64 = load.scalar<u64>(Out, 0)\n"
+                "  %r:u64 = call.direct(helper_mul, %v)\n"
+                "  store.scalar(Out, 0, %r)\n  wave.return(%r)\n}\n"
+                "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+                "  abi.reg_graph in(Out=>rcx) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) "
+                "save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)\n"
+                "  abi.spill_frame(auto, max_scratch=512)\n"
+                "  abi.call_graph(max_depth=8, max_stack_bytes=4096, acyclic=true)\n"
+                "  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+                "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n";
+            const fs::path p = tmp / "d1_fn.jots";
+            const fs::path b = tmp / ("d1_fn" + lib_ext);
+            write_file_str(p, src);
+            auto [rb, ob] = quote_run_cmd(jotbuild_bin.string(), {p.string(), "--format", lib_fmt, "-o", b.string(), "--emit-map"});
+            check(rb == 0 && ob.contains("BUILT "), "D-1 --fn build failed: " + ob);
+            auto [rh, oh] = quote_run_cmd(jothybrid_bin.string(),
+                                          {p.string(), "--binary", b.string(), "--fn", "helper_mul", "--no-cache", "--json"});
+            check(rh == 0 && oh.contains("\"verdict\":\"VERIFIED\"") && !oh.contains("\"diff_runs\":0"),
+                  "D-1 --fn must execute live differential runs (diff_runs > 0): " + oh);
+            ++passed;
+        }
+    }
+
+    // 2. D-2a (big u64 MSB-set constants), D-2b (transitive proof.stack_bound(auto)) & D-2d (transparent desugar)
+    {
+        const std::string src =
+            "// D-2a + D-2b test\n"
+            "@module d2ab_mod\n@unit d2ab_mod\n@cap.grant(none)\n"
+            "@const u64 ALL_ONES = 0xFFFFFFFFFFFFFFFF\n"
+            "@const u64 HIGH_BIT = 0x8000000000000001\n"
+            "@fn leaf_buf(x:u64) -> u64 {\n"
+            "  proof.stack_bound(auto)\n"
+            "  %B:local_mut<u64, 256> = local.buf<u64, 256>()\n"
+            "  %m:u64 = const.u64(ALL_ONES)\n"
+            "  %h:u64 = const.u64(HIGH_BIT)\n"
+            "  %r0:u64 = bit.xor(%m, %h)\n"
+            "  %r1:u64 = iadd(%r0, x)\n"
+            "  store.scalar(%B, 0, %r1)\n"
+            "  %v:u64 = load.scalar<u64>(%B, 0)\n"
+            "  wave.return(%v)\n}\n"
+            "@fn mid_fn(x:u64) -> u64 {\n"
+            "  proof.stack_bound(auto)\n"
+            "  %v:u64 = call.direct(leaf_buf, x)\n"
+            "  wave.return(%v)\n}\n"
+            "@fn top_fn(x:u64) -> u64 {\n"
+            "  proof.stack_bound(auto)\n"
+            "  %v:u64 = call.direct(mid_fn, x)\n"
+            "  wave.return(%v)\n}\n"
+            "@axiom spec(Out:region_mut<u64,1>) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n  axiom.grounding(dim: Out -> scalar)\n"
+            "  req proof.align(Out, 16)\n  ensures writes(Out)\n}\n"
+            "@topology topo(Out) {\n  tier.residency(Out, l1_hot)\n}\n"
+            "@wave pipe<W=1>(Out) verifies_algebraic(spec) {\n"
+            "  %k:u64 = eval(10 + 5)\n"
+            "  %r:u64 = call.direct(top_fn, %k)\n"
+            "  store.scalar(Out, 0, %r)\n"
+            "  %rc:u64 = bit.and(%r, 127)\n"
+            "  wave.return(%rc)\n}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(Out=>rcx) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) "
+            "save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=512)\n"
+            "  abi.call_graph(max_depth=8, max_stack_bytes=16384, acyclic=true)\n"
+            "  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n";
+
+        const std::string s0 = jot::desugar::desugar_jots(src);
+        check(s0.contains("const.u64(18446744073709551615)") && s0.contains("const.u64(9223372036854775809)"),
+              "D-2a Stage 0 must emit unsigned big u64 constants, got: " + s0);
+        check(!s0.contains("proof.stack_bound(1024)"), "D-2b Stage 0 must compute transitive stack > 2048 B");
+        ++passed;
+
+        const fs::path p = tmp / "d2ab.jots";
+        const fs::path pd = tmp / "d2ab_ds.jots";
+        write_file_str(p, src);
+        auto [rd, od] = quote_run_cmd(jotdesugar_bin.string(), {p.string(), "-o", pd.string()});
+        check(rd == 0, "D-2a/b pure jotdesugar failed: " + od);
+        const std::string ds_txt = read_file_str(pd);
+        check(ds_txt.contains("const.u64(18446744073709551615)") && ds_txt.contains("const.u64(9223372036854775809)"),
+              "D-2a pure jotdesugar must emit unsigned big u64 constants, got: " + ds_txt);
+        check(!ds_txt.contains("proof.stack_bound(1024)") && !ds_txt.contains("proof.stack_bound(auto)"),
+              "D-2b pure jotdesugar must resolve transitive stack > 2048 B: " + ds_txt);
+        ++passed;
+
+        // D-2d: Transparent auto-desugar via unified pure `jot verify` & `jot build` (NO manual jotdesugar!)
+        {
+            auto [rv, ov] = quote_run_cmd(jot_bin.string(), {"verify", p.string(), "--no-cache"});
+            check(rv == 0 && ov.contains("VERIFIED"), "D-2d pure `jot verify` transparent desugar failed: " + ov);
+            const fs::path exe = tmp / ("d2ab_run" + exe_ext);
+            auto [rb, ob] = quote_run_cmd(jot_bin.string(), {"build", p.string(), "--format", exe_fmt, "-o", exe.string()});
+            check(rb == 0 && ob.contains("BUILT "), "D-2d pure `jot build` transparent desugar failed: " + ob);
+            check(!fs::exists(p.string() + ".ds.tmp.jots"), "D-2d must clean up .ds.tmp.jots temp file");
+            make_exec_file(exe);
+            // (0xFFFFFFFFFFFFFFFF ^ 0x8000000000000001) + 15 = 0x800000000000000D; & 127 = 13
+            auto [rr, orun] = quote_run_cmd(exe.string(), {});
+            check(rr == 13, "D-2a/b/d live exe exit expected 13, got " + std::to_string(rr) + " out=" + orun);
+            ++passed;
+        }
+    }
+
+    // 3. D-2c: Cross-@import @const / @enum / @layout sharing (Stage 0 + pure jot)
+    {
+        const fs::path defs = tmp / "defs_s110.jots";
+        const fs::path main_f = tmp / "main_s110.jots";
+        write_file_str(defs,
+            "@const u64 MAGIC = 0x20\n"
+            "@enum Mode { IDLE = 1, RUN = 7 }\n"
+            "@layout Rec { x: 0, y: 8 }\n"
+            "@fn defs_add(a:u64) -> u64 {\n"
+            "  proof.stack_bound(auto)\n"
+            "  %r:u64 = iadd(a, MAGIC)\n"
+            "  wave.return(%r)\n}\n");
+        write_file_str(main_f,
+            "@import \"defs_s110.jots\"\n"
+            "@module d2c_mod\n@unit d2c_mod\n@cap.grant(none)\n"
+            "@axiom spec(Out:region_mut<u64,1>) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n  axiom.grounding(dim: Out -> scalar)\n"
+            "  req proof.align(Out, 16)\n  ensures writes(Out)\n}\n"
+            "@topology topo(Out) {\n  tier.residency(Out, l1_hot)\n}\n"
+            "@wave pipe<W=1>(Out) verifies_algebraic(spec) {\n"
+            "  %m:u64 = const.u64(Mode.RUN)\n"
+            "  %y:u64 = const.u64(Rec.y)\n"
+            "  %s0:u64 = iadd(%m, %y)\n"
+            "  %s1:u64 = call.direct(defs_add, %s0)\n"
+            "  store.scalar(Out, 0, %s1)\n"
+            "  wave.return(%s1)\n}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(Out=>rcx) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) "
+            "save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=512)\n"
+            "  abi.call_graph(max_depth=8, max_stack_bytes=4096, acyclic=true)\n"
+            "  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n");
+
+        // Stage 0 load + verify + compile
+        auto lr = load_jots_with_imports(main_f);
+        check(lr.has_value(), "D-2c Stage 0 load_jots_with_imports failed");
+        check(verify_ir(*lr).ok, "D-2c Stage 0 verify_ir failed");
+        auto cu = compile_wave_unit(*lr);
+        check(cu.has_value() && certify_unit(*lr, cu->kernel.code, cu->fn_spans).verified,
+              "D-2c Stage 0 compile+certify failed");
+        ++passed;
+
+        // Pure jotdesugar + jot build + live execution (0x20 + 7 + 8 = 47)
+        const fs::path defs_ds = tmp / "defs_s110_ds.jots";
+        const fs::path main_ds = tmp / "main_s110_ds.jots";
+        auto [rd1, od1] = quote_run_cmd(jotdesugar_bin.string(), {defs.string(), "-o", defs_ds.string()});
+        check(rd1 == 0, "D-2c pure jotdesugar defs failed: " + od1);
+        auto [rd2, od2] = quote_run_cmd(jotdesugar_bin.string(), {main_f.string(), "-o", main_ds.string()});
+        check(rd2 == 0, "D-2c pure jotdesugar main failed: " + od2);
+        std::string m_ds = read_file_str(main_ds);
+        check(m_ds.contains("const.u64(7)") && m_ds.contains("const.u64(8)"),
+              "D-2c pure jotdesugar must resolve imported @enum/@layout: " + m_ds);
+        if (const size_t pos = m_ds.find("defs_s110.jots"); pos != std::string::npos)
+            m_ds.replace(pos, 14, "defs_s110_ds.jots");
+        write_file_str(main_ds, m_ds);
+        const fs::path exe = tmp / ("d2c_run" + exe_ext);
+        auto [rv, ov] = quote_run_cmd(jot_bin.string(), {"verify", main_ds.string(), "--no-cache"});
+        check(rv == 0 && ov.contains("VERIFIED"), "D-2c pure jot verify failed: " + ov);
+        auto [rb, ob] = quote_run_cmd(jot_bin.string(), {"build", main_ds.string(), "--format", exe_fmt, "-o", exe.string()});
+        check(rb == 0 && ob.contains("BUILT "), "D-2c pure jot build failed: " + ob);
+        make_exec_file(exe);
+        auto [rr, orun] = quote_run_cmd(exe.string(), {});
+        check(rr == 47, "D-2c live exe exit expected 47, got " + std::to_string(rr) + " out=" + orun);
+        ++passed;
+    }
+
+    // 4. D-2e: cast.f32_to_u64_trunc & region.slice / region.slice_mut parity (positive + negative)
+    {
+        const std::string good_src =
+            "@module d2e_ok\n@unit d2e_ok\n@cap.grant(none)\n"
+            "@axiom spec(Out:region_mut<u64,8>) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n"
+            "  axiom.grounding(dim: Out -> scalar)\n"
+            "  req proof.align(Out, 16)\n"
+            "  ensures writes(Out)\n}\n"
+            "@topology topo(Out) {\n  tier.residency(Out, l1_hot)\n}\n"
+            "@wave pipe<W=1>(Out) verifies_algebraic(spec) {\n"
+            "  %z0:u64 = const.u64(0)\n"
+            "  wave.for %i = 0 to 8 step 1 unroll(1) {\n"
+            "    proof.terminates(steps = 8)\n"
+            "    proof.affine_bounds(%i < 8)\n"
+            "    store.scalar(Out, %i, %z0)\n"
+            "  }\n"
+            "  %f0:f32 = const.f32(42.9)\n"
+            "  %u0:u64 = cast.f32_to_u64_trunc(%f0)\n"
+            "  %fneg:f32 = const.f32(-5.5)\n"
+            "  %uneg:u64 = cast.f32_to_u64_trunc(%fneg)\n"
+            "  %off:u64 = const.u64(4)\n"
+            "  %S:region_mut<u64,4> = region.slice_mut(Out, %off, 4)\n"
+            "  store.scalar(%S, 1, %u0)\n"
+            "  %R:region<u64,4> = region.slice(Out, 4, 4)\n"
+            "  %v:u64 = load.scalar<u64>(%R, 1)\n"
+            "  %res:u64 = iadd(%v, %uneg)\n"
+            "  wave.return(%res)\n}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(Out=>rcx) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) "
+            "save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=512)\n"
+            "  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n";
+        const fs::path p = tmp / "d2e_ok.jots";
+        write_file_str(p, good_src);
+
+        // Stage 0 verify + compile + hybrid
+        auto [rs0, os0] = quote_run_cmd(jot_s0.string(), {"verify", p.string(), "--no-cache"});
+        check(rs0 == 0 && os0.contains("RESULT: VERIFIED"), "D-2e Stage 0 verify failed: " + os0);
+        ++passed;
+
+        // Pure jotverify + jotbuild + jothybrid + live execution (returns 42)
+        auto [rv, ov] = quote_run_cmd(jotverify_bin.string(), {p.string()});
+        check(rv == 0 && ov.contains("VERIFIED ") && ov.contains("0 deferred"), "D-2e pure jotverify failed: " + ov);
+        const fs::path dll = tmp / ("d2e_ok" + lib_ext);
+        auto [rb, ob] = quote_run_cmd(jotbuild_bin.string(), {p.string(), "--format", lib_fmt, "-o", dll.string()});
+        check(rb == 0 && ob.contains("BUILT "), "D-2e pure jotbuild dll failed: " + ob);
+        auto [rh, oh] = quote_run_cmd(jothybrid_bin.string(), {p.string(), "--binary", dll.string(), "--no-cache"});
+        check(rh == 0 && oh.contains("VERIFIED "), "D-2e pure jothybrid failed: " + oh);
+        const fs::path exe = tmp / ("d2e_ok" + exe_ext);
+        auto [rbe, obe] = quote_run_cmd(jotbuild_bin.string(), {p.string(), "--format", exe_fmt, "-o", exe.string()});
+        check(rbe == 0 && obe.contains("BUILT "), "D-2e pure jotbuild exe failed: " + obe);
+        make_exec_file(exe);
+        auto [rr, orun] = quote_run_cmd(exe.string(), {});
+        check(rr == 42, "D-2e live exe expected 42, got " + std::to_string(rr) + " out=" + orun);
+        ++passed;
+
+        // Adversarial: region.slice_mut over read-only region MUST be REJECTED by both jotverify & jotbuild
+        const std::string bad_mut =
+            "@unit d2e_badm\n@cap.grant(none)\n"
+            "@axiom spec(In:region<u64,8>) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n  axiom.grounding(dim: In -> scalar)\n"
+            "  req proof.align(In, 16)\n}\n"
+            "@topology topo(In) {\n  tier.residency(In, l1_hot)\n}\n"
+            "@wave pipe<W=1>(In) verifies_algebraic(spec) {\n"
+            "  %S:region_mut<u64,4> = region.slice_mut(In, 0, 4)\n"
+            "  %v:u64 = load.scalar<u64>(%S, 0)\n"
+            "  wave.return(%v)\n}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(In=>rcx) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) "
+            "save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=512)\n"
+            "  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n";
+        const fs::path pm = tmp / "d2e_badm.jots";
+        write_file_str(pm, bad_mut);
+        auto [rvm, ovm] = quote_run_cmd(jotverify_bin.string(), {pm.string()});
+        check(rvm != 0 && ovm.contains("ir.slice_mutable"), "D-2e readonly slice_mut must fail jotverify: " + ovm);
+        auto [rbm, obm] = quote_run_cmd(jotbuild_bin.string(), {pm.string(), "--format", lib_fmt, "-o", (tmp / ("d2e_badm" + lib_ext)).string()});
+        check(rbm != 0, "D-2e readonly slice_mut must fail jotbuild: " + obm);
+        ++passed;
+
+        // Adversarial: OOB region.slice_mut(Out, 6, 4) over Out<u64,8> MUST be REJECTED by jotverify
+        const std::string bad_oob =
+            "@unit d2e_oob\n@cap.grant(none)\n"
+            "@axiom spec(Out:region_mut<u64,8>) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n  axiom.grounding(dim: Out -> scalar)\n"
+            "  req proof.align(Out, 16)\n  ensures writes(Out)\n}\n"
+            "@topology topo(Out) {\n  tier.residency(Out, l1_hot)\n}\n"
+            "@wave pipe<W=1>(Out) verifies_algebraic(spec) {\n"
+            "  %S:region_mut<u64,4> = region.slice_mut(Out, 6, 4)\n"
+            "  %z:u64 = const.u64(1)\n"
+            "  store.scalar(%S, 0, %z)\n"
+            "  wave.return(%z)\n}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(Out=>rcx) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) "
+            "save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=512)\n"
+            "  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n";
+        const fs::path po = tmp / "d2e_oob.jots";
+        write_file_str(po, bad_oob);
+        auto [rvo, ovo] = quote_run_cmd(jotverify_bin.string(), {po.string()});
+        check(rvo != 0, "D-2e OOB region.slice_mut must fail jotverify: " + ovo);
+        ++passed;
+    }
+
+    // 5. D-2f: jotbuild certifier diagnostic spacing + call_depth > 64 diagnostic
+    {
+        const std::string wcet_src =
+            "@unit d2f_wcet\n@cap.grant(none)\n"
+            "@axiom spec(Out:region_mut<u64,1>) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n  axiom.grounding(dim: Out -> scalar)\n"
+            "  req proof.align(Out, 16)\n  req proof.wcet_cycles(10)\n  ensures writes(Out)\n}\n"
+            "@topology topo(Out) {\n  tier.residency(Out, l1_hot)\n}\n"
+            "@wave pipe<W=1>(Out) verifies_algebraic(spec) {\n"
+            "  %z:u64 = const.u64(0)\n"
+            "  wave.for %i = 0 to 100 step 1 unroll(1) iter(%s = %z) -> (%sE) {\n"
+            "    proof.terminates(steps = 100)\n"
+            "    %ns:u64 = iadd(%s, %i)\n"
+            "    wave.yield(%ns)\n"
+            "  }\n"
+            "  store.scalar(Out, 0, %sE)\n  wave.return(%sE)\n}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(Out=>rcx) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) "
+            "save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=512)\n"
+            "  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n";
+        const fs::path pw = tmp / "d2f_wcet.jots";
+        write_file_str(pw, wcet_src);
+        auto [rw, ow] = quote_run_cmd(jotbuild_bin.string(), {pw.string(), "--format", lib_fmt, "-o", (tmp / ("d2f_wcet" + lib_ext)).string()});
+        check(rw != 0 && ow.contains("budget=10 "), "D-2f WCET diagnostic must have space after budget=10: " + ow);
+        ++passed;
+
+        std::string cd_src = "@module d2f_cd\n@unit d2f_cd\n@cap.grant(none)\n"
+                             "@fn d0(x:u64) -> u64 {\n  proof.stack_bound(128)\n  %r:u64 = iadd(x, 1)\n  wave.return(%r)\n}\n";
+        for (int i = 1; i <= 66; ++i) {
+            cd_src += std::format("@fn d{0}(x:u64) -> u64 {{\n  proof.stack_bound(128)\n"
+                                  "  %r:u64 = call.direct(d{1}, x)\n  wave.return(%r)\n}}\n",
+                                  i, i - 1);
+        }
+        cd_src +=
+            "@axiom spec(Out:region_mut<u64,1>) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n  axiom.grounding(dim: Out -> scalar)\n"
+            "  req proof.align(Out, 16)\n  ensures writes(Out)\n}\n"
+            "@topology topo(Out) {\n  tier.residency(Out, l1_hot)\n}\n"
+            "@wave pipe<W=1>(Out) verifies_algebraic(spec) {\n"
+            "  %z:u64 = const.u64(0)\n  %r:u64 = call.direct(d66, %z)\n"
+            "  store.scalar(Out, 0, %r)\n  wave.return(%r)\n}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(Out=>rcx) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) "
+            "save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=512)\n"
+            "  abi.call_graph(max_depth=64, max_stack_bytes=16384, acyclic=true)\n"
+            "  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n";
+        const fs::path pcd = tmp / "d2f_cd.jots";
+        write_file_str(pcd, cd_src);
+        auto [rcd, ocd] = quote_run_cmd(jotbuild_bin.string(), {pcd.string(), "--format", lib_fmt, "-o", (tmp / ("d2f_cd" + lib_ext)).string()});
+        check(rcd != 0 && ocd.contains("(call_depth=") && ocd.contains("> 64)"),
+              "D-2f call_depth > 64 must report clear depth diagnostic: " + ocd);
+        ++passed;
+    }
+
+    // 6. D-3: @fn-wide jotopt (dead pure elimination + LICM inside @fn) + desugared axiom_digest parity
+    {
+        const std::string sugared_fn =
+            "// Sugared multi-@fn unit for jotopt D-3\n"
+            "@module d3_opt\n@unit d3_opt\n@cap.grant(none)\n"
+            "@const u64 MULT = 7\n"
+            "@fn compute_loop(n:u64) -> u64 {\n"
+            "  proof.stack_bound(auto)\n"
+            "  %dead1:u64 = iadd(n, 999)\n"
+            "  %dead2:u64 = imul(%dead1, 3)\n"
+            "  %z:u64 = const.u64(0)\n"
+            "  wave.while iter(%i = %z, %acc = %z) -> (%iE, %accE) {\n"
+            "    proof.terminates(max_steps = 16)\n"
+            "    %go:bool = cmp.lt(%i, 16)\n"
+            "    wave.cond(%go)\n"
+            "    %k_inv:u64 = const.u64(MULT)\n"
+            "    %t:u64 = imul(%i, %k_inv)\n"
+            "    %na:u64 = iadd(%acc, %t)\n"
+            "    %ni:u64 = iadd(%i, 1)\n"
+            "    wave.yield(%ni, %na)\n"
+            "  }\n"
+            "  %unused_i:u64 = bit.and(%iE, 0)\n"
+            "  %out:u64 = bit.or(%accE, %unused_i)\n"
+            "  wave.return(%out)\n}\n"
+            "@axiom spec(Out:region_mut<u64,1>) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n  axiom.grounding(dim: Out -> scalar)\n"
+            "  req proof.align(Out, 16)\n  ensures writes(Out)\n}\n"
+            "@topology topo(Out) {\n  tier.residency(Out, l1_hot)\n}\n"
+            "@wave pipe<W=1>(Out) verifies_algebraic(spec) {\n"
+            "  %n:u64 = const.u64(16)\n"
+            "  %r:u64 = call.direct(compute_loop, %n)\n"
+            "  store.scalar(Out, 0, %r)\n  wave.return(%r)\n}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(Out=>rcx) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) "
+            "save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=512)\n"
+            "  abi.call_graph(max_depth=8, max_stack_bytes=4096, acyclic=true)\n"
+            "  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n";
+
+        const fs::path p_raw = tmp / "d3_raw.jots";
+        const fs::path p_ds = tmp / "d3_ds.jots";
+        const fs::path p_opt = tmp / "d3_opt.jots";
+        write_file_str(p_raw, sugared_fn);
+        auto [rd, od] = quote_run_cmd(jotdesugar_bin.string(), {p_raw.string(), "-o", p_ds.string()});
+        check(rd == 0, "D-3 jotdesugar failed: " + od);
+
+        // Pure jotopt on desugared multi-@fn unit
+        auto [ro, oo] = quote_run_cmd(jotopt_bin.string(), {p_ds.string(), "--write", p_opt.string(), "--json"});
+        check(ro == 0 && oo.contains("\"verdict\":\"VERIFIED\"") && oo.contains("\"eliminated\":2"),
+              "D-3 pure jotopt must eliminate 2 dead stmts in @fn and preserve axiom_digest: " + oo);
+        const std::string opt_txt = read_file_str(p_opt);
+        check(!opt_txt.contains("%dead1") && !opt_txt.contains("%dead2"),
+              "D-3 pure jotopt must strip dead stmts from @fn: " + opt_txt);
+        const size_t pos_k = opt_txt.find("%k_inv:u64 = const.u64(7)");
+        const size_t pos_w = opt_txt.find("wave.while iter");
+        check(pos_k != std::string::npos && pos_w != std::string::npos && pos_k < pos_w,
+              "D-3 pure jotopt must hoist loop-invariant const out of @fn loop: " + opt_txt);
+        auto [rv, ov] = quote_run_cmd(jotverify_bin.string(), {p_opt.string()});
+        check(rv == 0 && ov.contains("VERIFIED "), "D-3 optimized unit failed jotverify: " + ov);
+        const fs::path dll = tmp / ("d3_opt" + lib_ext);
+        auto [rb, ob] = quote_run_cmd(jotbuild_bin.string(), {p_opt.string(), "--format", lib_fmt, "-o", dll.string()});
+        check(rb == 0 && ob.contains("BUILT "), "D-3 optimized unit failed jotbuild: " + ob);
+        auto [rh, oh] = quote_run_cmd(jothybrid_bin.string(), {p_opt.string(), "--binary", dll.string(), "--no-cache"});
+        check(rh == 0 && oh.contains("VERIFIED "), "D-3 optimized unit failed jothybrid: " + oh);
+        ++passed;
+
+        // Stage 0 `jot opt` on the same desugared unit
+        auto [ro0, oo0] = quote_run_cmd(jot_s0.string(), {"opt", p_ds.string(), "--json"});
+        check(ro0 == 0 && oo0.contains("\"result\":\"VERIFIED\"") && oo0.contains("\"wave_stmts\":18"),
+              "D-3 Stage 0 jot opt failed: " + oo0);
+        ++passed;
+    }
+
+    fs::remove_all(tmp, ec);
+    std::printf("    [v0.4.13] Stage F: D-1 (8192 Cap Budget/--fn Diff), D-2 (Inline Desugar/Auto-Stack/Cross-@import/f32_to_u64+slice/Diags) & D-3 (@fn-Wide jotopt) (%u passed, 0 failed)\n", passed);
+}
+
 }  // namespace
 
 void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -6762,6 +7283,9 @@ void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(109, "v0.4.12 Stage E2: A-2 (9 Win Events/Paced Audio/jothybrid win+mmap+atomic/Official Samples) & A-3 (12-Arg Mixed FFI/Region Ptr/Callbacks/FnPtr)", [] {
         test_phase_7_37_v0412();
+    });
+    suite(110, "v0.4.13 Stage F: D-1 (8192 Cap Budget/--fn Diff), D-2 (Inline Desugar/Auto-Stack/Cross-@import/f32_to_u64+slice/Diags) & D-3 (@fn-Wide jotopt)", [] {
+        test_phase_7_38_v0413();
     });
 }
 

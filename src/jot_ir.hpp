@@ -818,6 +818,87 @@ struct ImportLoader {
         return std::unexpected(ParseError{d.line, std::move(message), 0, active.size() > 1 ? std::string(u.begin(), u.end()) : std::string()});
     }
 
+    // v0.4.13 (D-2): collect @const/@enum/@layout/@slice across @import boundaries before desugaring
+    static std::optional<std::filesystem::path> resolve_import_path_only(std::string_view header,
+                                                                         const std::filesystem::path& cur_file) {
+        namespace fs = std::filesystem;
+        const auto rel = parse_import_path(header);
+        if (!rel) return std::nullopt;
+        std::error_code ec;
+        fs::path file = fs::canonical(cur_file.parent_path() / fs::path(*rel), ec);
+        if (ec && (rel->starts_with("lib/") || rel->starts_with("kernels/"))) {
+            fs::path anc = cur_file.parent_path();
+            for (int depth = 0; depth < 8; ++depth) {
+                std::error_code e2;
+                const fs::path cand = anc / fs::path(*rel);
+                if (fs::is_regular_file(cand, e2) && !e2) {
+                    file = fs::canonical(cand, e2);
+                    if (!e2) { ec.clear(); break; }
+                }
+                if (!anc.has_parent_path() || anc.parent_path() == anc) break;
+                anc = anc.parent_path();
+            }
+        }
+        if (ec) {
+            auto try_root = [&](const fs::path& base) -> bool {
+                if (base.empty()) return false;
+                std::error_code e2;
+                auto try_cand = [&](const fs::path& cand) -> bool {
+                    if (fs::is_regular_file(cand, e2) && !e2) {
+                        file = fs::canonical(cand, e2);
+                        if (!e2) { ec.clear(); return true; }
+                    }
+                    return false;
+                };
+                if (try_cand(base / fs::path(*rel))) return true;
+                if (rel->starts_with("lib/") && try_cand(base / fs::path(rel->substr(4)))) return true;
+                return false;
+            };
+            bool hit = false;
+            for (const fs::path& d_inc : import_search_dirs()) {
+                if (try_root(d_inc)) { hit = true; break; }
+            }
+            if (!hit && rel->starts_with("lib/")) {
+                const fs::path& ed = jot_exe_dir_storage();
+                if (!ed.empty()) {
+                    if (!try_root(ed) && ed.has_parent_path()) try_root(ed.parent_path());
+                }
+            }
+        }
+        if (ec) return std::nullopt;
+        return file;
+    }
+
+#ifndef JOT_GENESIS_ONLY
+    static void collect_imported_sugar(const std::filesystem::path& cur_file, std::string_view src,
+                                       desugar::SugarDecls& out, std::vector<std::filesystem::path>& visited,
+                                       int depth = 0) {
+        if (depth > int(kImportMaxDepth)) return;
+        size_t pos = 0;
+        while (pos < src.size()) {
+            size_t nl = src.find('\n', pos);
+            if (nl == std::string_view::npos) nl = src.size();
+            std::string_view line = src.substr(pos, nl - pos);
+            while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.remove_prefix(1);
+            if (line.starts_with("@import ")) {
+                std::string_view hdr = line.substr(8);
+                if (const size_t sl = hdr.find("//"); sl != std::string_view::npos) hdr = hdr.substr(0, sl);
+                if (auto target = resolve_import_path_only(hdr, cur_file)) {
+                    if (std::find(visited.begin(), visited.end(), *target) == visited.end()) {
+                        visited.push_back(*target);
+                        if (auto child_txt = read_source(*target)) {
+                            collect_imported_sugar(*target, *child_txt, out, visited, depth + 1);
+                            desugar::collect_sugar_decls(*child_txt, out);
+                        }
+                    }
+                }
+            }
+            pos = (nl < src.size()) ? nl + 1 : nl;
+        }
+    }
+    desugar::SugarDecls shared_sugar;
+#endif
+
     // Splices every @import of `ir` (read from active.back()) and returns the remaining directives.
     std::expected<std::vector<Directive>, ParseError> resolve(UnitIR ir) {
         namespace fs = std::filesystem;
@@ -931,7 +1012,12 @@ struct ImportLoader {
             seen.push_back(file);
             const auto text = read_source(file);
             if (!text) return fail_at(d, std::format("ir.import_not_found: {}: @import {}: {}", from, d.header, text.error()));
+#ifndef JOT_GENESIS_ONLY
+            const std::string child_ds = !shared_sugar.empty() ? desugar::desugar_jots_with_decls(*text, shared_sugar) : std::string();
+            auto child = parse_jots(!shared_sugar.empty() ? std::string_view(child_ds) : std::string_view(*text));
+#else
             auto child = parse_jots(*text);
+#endif
             const std::u8string fu = file.generic_u8string();
             if (!child) {
                 return std::unexpected(ParseError{child.error().line, std::format("{}: {}", show(file), child.error().message), child.error().column,
@@ -996,8 +1082,44 @@ inline std::expected<UnitIR, ParseError> load_jots_with_imports(const std::files
     if (files) files->clear();
     const auto text = ir_detail::read_source(root);
     if (!text) return std::unexpected(ParseError{0, text.error()});
+#ifndef JOT_GENESIS_ONLY
+    desugar::SugarDecls imported_sugar;
+    if (text->find("@import") != std::string::npos) {
+        std::error_code ec;
+        const std::filesystem::path canon_root = std::filesystem::canonical(root, ec);
+        std::vector<std::filesystem::path> visited;
+        if (!ec) {
+            visited.push_back(canon_root);
+            ir_detail::ImportLoader::collect_imported_sugar(canon_root, *text, imported_sugar, visited);
+        }
+    }
+    const std::string ds_root = !imported_sugar.empty() ? desugar::desugar_jots_with_decls(*text, imported_sugar) : std::string();
+    auto ir = parse_jots(!imported_sugar.empty() ? std::string_view(ds_root) : std::string_view(*text));
+#else
     auto ir = parse_jots(*text);
+#endif
     if (!ir) return ir;
+    if (ir->count("import") == 0) return ir;
+#ifndef JOT_GENESIS_ONLY
+    if (!imported_sugar.empty()) {
+        std::error_code ec;
+        ir_detail::ImportLoader L;
+        L.shared_sugar = std::move(imported_sugar);
+        L.active.push_back(std::filesystem::canonical(root, ec));
+        if (ec) return ir_detail::ImportLoader::fail("ir.import_not_found: cannot resolve the entry file's path");
+        L.freestanding = ir_detail::ImportLoader::grants_freestanding(*ir);
+        auto own = L.resolve(std::move(*ir));
+        if (!own) return std::unexpected(std::move(own.error()));
+        if (files) *files = std::move(L.seen);
+        size_t at = 0;
+        while (at < own->size() && ((*own)[at].name == "module" || (at != 0 && (*own)[at].name == "cap.grant"))) ++at;
+        UnitIR out;
+        out.directives = std::move(*own);
+        out.directives.insert(out.directives.begin() + ptrdiff_t(at), std::make_move_iterator(L.spliced.begin()), std::make_move_iterator(L.spliced.end()));
+        if (out.directives.empty()) return ir_detail::ImportLoader::fail("empty unit");
+        return out;
+    }
+#endif
     return resolve_imports(std::move(*ir), root, files);
 }
 
