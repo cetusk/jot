@@ -2528,6 +2528,145 @@ inline uint64_t dispatch_hi(CapContext& c, uint32_t op_id, const std::array<uint
                 ++lib->gen;
                 return 0;
             }
+            // ---- v0.4.12: practical external FFI (12 mixed int/f64/ptr args, checked region ptr, C ABI callbacks, fn ptr call)
+            case kOpFfiCallEx:
+            case kOpFfiCallPtr: {  // (sym_or_ptr, Args:region<u64, N>, argc, fp_mask) -> u64
+                if (a[2] > kFfiMaxArgs) return fail(c, "cap.invalid_arg");
+                if (!in_bounds(c, a[1], a[2] << 3, false)) return fail(c, "cap.buffer_bounds");
+                void* target = nullptr;
+                if (op_id == kOpFfiCallEx) {
+                    const uint64_t sslot = cap_handle_slot(a[0]);
+                    CapResources::FfiSym* sym =
+                        c.res && sslot >= 1 && sslot <= kFfiSymSlots ? &c.res->ffi_syms[size_t(sslot - 1)] : nullptr;
+                    if (sym == nullptr || sym->fn == nullptr || a[0] != cap_handle(sym->gen, sslot)) return fail(c, "cap.bad_handle");
+                    if (sym->lib_slot < 1 || sym->lib_slot > kFfiLibSlots) return fail(c, "cap.bad_handle");
+                    const CapResources::FfiLib& lib = c.res->ffi_libs[size_t(sym->lib_slot - 1)];
+                    if (lib.h == nullptr || lib.gen != sym->lib_gen) return fail(c, "cap.bad_handle");
+                    std::memcpy(&target, &sym->fn, sizeof(target));
+                } else {
+                    if (a[0] == 0) return fail(c, "cap.invalid_arg");
+                    target = reinterpret_cast<void*>(uintptr_t(a[0]));
+                }
+                uint64_t argv[kFfiMaxArgs]{};
+                if (a[2] != 0) std::memcpy(argv, ptr(a[1]), size_t(a[2] << 3));
+                const uint64_t fp_mask = a[3];
+                const bool ret_fp = (fp_mask >> 63) != 0;
+                const auto as_f64 = [](uint64_t bits) noexcept -> double {
+                    double d = 0.0;
+                    std::memcpy(&d, &bits, sizeof(d));
+                    return d;
+                };
+                const auto from_f64 = [](double d) noexcept -> uint64_t {
+                    uint64_t bits = 0;
+                    std::memcpy(&bits, &d, sizeof(bits));
+                    return bits;
+                };
+                const FfiScope closed;
+#ifdef _WIN32
+                // Win64 ABI: slots 0..3 use (rcx/xmm0..r9/xmm3); slots 4..11 are raw 8-byte stack slots regardless of int/f64.
+                auto invoke_w64 = [&]<typename R, typename T0, typename T1, typename T2, typename T3>(T0 v0, T1 v1, T2 v2, T3 v3) -> uint64_t {
+                    using Fn = R (*)(T0, T1, T2, T3, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+                    Fn fn = nullptr;
+                    std::memcpy(&fn, &target, sizeof(fn));
+                    const R r = fn(v0, v1, v2, v3, argv[4], argv[5], argv[6], argv[7], argv[8], argv[9], argv[10], argv[11]);
+                    if constexpr (std::is_same_v<R, double>) return from_f64(r);
+                    else return r;
+                };
+                auto dispatch_w64 = [&]<typename R>() -> uint64_t {
+                    switch (fp_mask & 0xFu) {
+                        case 0x0: return invoke_w64.template operator()<R>(argv[0], argv[1], argv[2], argv[3]);
+                        case 0x1: return invoke_w64.template operator()<R>(as_f64(argv[0]), argv[1], argv[2], argv[3]);
+                        case 0x2: return invoke_w64.template operator()<R>(argv[0], as_f64(argv[1]), argv[2], argv[3]);
+                        case 0x3: return invoke_w64.template operator()<R>(as_f64(argv[0]), as_f64(argv[1]), argv[2], argv[3]);
+                        case 0x4: return invoke_w64.template operator()<R>(argv[0], argv[1], as_f64(argv[2]), argv[3]);
+                        case 0x5: return invoke_w64.template operator()<R>(as_f64(argv[0]), argv[1], as_f64(argv[2]), argv[3]);
+                        case 0x6: return invoke_w64.template operator()<R>(argv[0], as_f64(argv[1]), as_f64(argv[2]), argv[3]);
+                        case 0x7: return invoke_w64.template operator()<R>(as_f64(argv[0]), as_f64(argv[1]), as_f64(argv[2]), argv[3]);
+                        case 0x8: return invoke_w64.template operator()<R>(argv[0], argv[1], argv[2], as_f64(argv[3]));
+                        case 0x9: return invoke_w64.template operator()<R>(as_f64(argv[0]), argv[1], argv[2], as_f64(argv[3]));
+                        case 0xA: return invoke_w64.template operator()<R>(argv[0], as_f64(argv[1]), argv[2], as_f64(argv[3]));
+                        case 0xB: return invoke_w64.template operator()<R>(as_f64(argv[0]), as_f64(argv[1]), argv[2], as_f64(argv[3]));
+                        case 0xC: return invoke_w64.template operator()<R>(argv[0], argv[1], as_f64(argv[2]), as_f64(argv[3]));
+                        case 0xD: return invoke_w64.template operator()<R>(as_f64(argv[0]), argv[1], as_f64(argv[2]), as_f64(argv[3]));
+                        case 0xE: return invoke_w64.template operator()<R>(argv[0], as_f64(argv[1]), as_f64(argv[2]), as_f64(argv[3]));
+                        default:  return invoke_w64.template operator()<R>(as_f64(argv[0]), as_f64(argv[1]), as_f64(argv[2]), as_f64(argv[3]));
+                    }
+                };
+                return ret_fp ? dispatch_w64.template operator()<double>() : dispatch_w64.template operator()<uint64_t>();
+#else
+                // SysV AMD64 ABI: up to 6 integer regs (rdi..r9), up to 8 FP regs (xmm0..xmm7), remaining args on stack in order.
+                uint64_t gp[6]{}, stk[6]{};
+                double fp[8]{};
+                size_t ni = 0, nf = 0, ns = 0;
+                for (uint64_t k = 0; k < a[2]; ++k) {
+                    if (((fp_mask >> k) & 1u) != 0) {
+                        if (nf < 8) fp[nf++] = as_f64(argv[k]);
+                        else if (ns < 6) stk[ns++] = argv[k];
+                    } else {
+                        if (ni < 6) gp[ni++] = argv[k];
+                        else if (ns < 6) stk[ns++] = argv[k];
+                    }
+                }
+                if (ret_fp) {
+                    using FnD = double (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                           double, double, double, double, double, double, double, double,
+                                           uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+                    FnD fn = nullptr;
+                    std::memcpy(&fn, &target, sizeof(fn));
+                    return from_f64(fn(gp[0], gp[1], gp[2], gp[3], gp[4], gp[5],
+                                       fp[0], fp[1], fp[2], fp[3], fp[4], fp[5], fp[6], fp[7],
+                                       stk[0], stk[1], stk[2], stk[3], stk[4], stk[5]));
+                }
+                using FnU = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t,
+                                         double, double, double, double, double, double, double, double,
+                                         uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+                FnU fn = nullptr;
+                std::memcpy(&fn, &target, sizeof(fn));
+                return fn(gp[0], gp[1], gp[2], gp[3], gp[4], gp[5],
+                          fp[0], fp[1], fp[2], fp[3], fp[4], fp[5], fp[6], fp[7],
+                          stk[0], stk[1], stk[2], stk[3], stk[4], stk[5]);
+#endif
+            }
+            case kOpFfiRegionPtr: {  // (Buf:region_mut, byte_off, byte_len) -> checked host ptr u64
+                if (a[1] > std::numeric_limits<uint64_t>::max() - a[2]) return fail(c, "cap.buffer_bounds");
+                const uint64_t end_off = a[1] + a[2];
+                if (end_off == 0) {
+                    if (!in_bounds(c, a[0], 1, true)) return fail(c, "cap.buffer_bounds");
+                } else if (!in_bounds(c, a[0], end_off, true)) {
+                    return fail(c, "cap.buffer_bounds");
+                }
+                if (a[0] > std::numeric_limits<uint64_t>::max() - a[1]) return fail(c, "cap.buffer_bounds");
+                return a[0] + a[1];
+            }
+            case kOpFfiCallbackAddr: {  // (mode) -> certified C ABI trampoline fn ptr
+                static const auto cmp_i64_asc = +[](const void* pa, const void* pb) noexcept -> int32_t {
+                    int64_t va = 0, vb = 0;
+                    std::memcpy(&va, pa, sizeof(va));
+                    std::memcpy(&vb, pb, sizeof(vb));
+                    return va < vb ? -1 : (va > vb ? 1 : 0);
+                };
+                static const auto cmp_i64_desc = +[](const void* pa, const void* pb) noexcept -> int32_t {
+                    int64_t va = 0, vb = 0;
+                    std::memcpy(&va, pa, sizeof(va));
+                    std::memcpy(&vb, pb, sizeof(vb));
+                    return va > vb ? -1 : (va < vb ? 1 : 0);
+                };
+                static const auto cb_add2 = +[](uint64_t x, uint64_t y) noexcept -> uint64_t { return x + y; };
+                static const auto cb_store_ctx = +[](uint64_t* ctx, uint64_t v) noexcept -> uint64_t {
+                    if (!ctx) return 0;
+                    *ctx += v;
+                    return *ctx;
+                };
+                uintptr_t addr = 0;
+                switch (a[0]) {
+                    case 0: addr = reinterpret_cast<uintptr_t>(cmp_i64_asc); break;
+                    case 1: addr = reinterpret_cast<uintptr_t>(cmp_i64_desc); break;
+                    case 2: addr = reinterpret_cast<uintptr_t>(cb_add2); break;
+                    case 3: addr = reinterpret_cast<uintptr_t>(cb_store_ctx); break;
+                    default: return fail(c, "cap.invalid_arg");
+                }
+                return uint64_t(addr);
+            }
             default: return fail(c, "cap.permission_denied");
         }
     } catch (...) {

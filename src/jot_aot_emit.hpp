@@ -645,7 +645,7 @@ inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in, bo
                         cfg.ext_ops_v033 |= uint64_t(1) << (o->id - kOpIoRingOpen);
                         continue;
                     }
-                    if (o->id >= kOpFfiOpen && o->id <= kOpFfiClose) {
+                    if (o->id >= kOpFfiOpen && o->id <= kOpFfiCallPtr) {
                         cfg.ext_ops_v048 |= uint64_t(1) << (o->id - kOpFfiOpen);
                         continue;
                     }

@@ -13223,6 +13223,51 @@ private:
                 ++lib.gen;
                 return 0;
             }
+            // ---- v0.4.12: deterministic model of extended FFI (107..110) -----------------------------------------
+            case kOpFfiCallEx: {  // (sym_handle, Args:region<u64, N>, argc, fp_mask) -> u64
+                if (w[2] > kFfiMaxArgs) return fail("cap.invalid_arg");
+                if (!in_bounds(b[1], w[2] << 3, false)) return fail("cap.buffer_bounds");
+                const uint64_t sslot = cap_handle_slot(w[0]);
+                if (sslot < 1 || sslot > kFfiSymSlots) return fail("cap.bad_handle");
+                const ModelFfiSym& sym = ffi_syms_[size_t(sslot - 1)];
+                if (!sym.used || w[0] != cap_handle(sym.gen, sslot)) return fail("cap.bad_handle");
+                if (sym.lib_slot < 1 || sym.lib_slot > kFfiLibSlots) return fail("cap.bad_handle");
+                const ModelFfiLib& lib = ffi_libs_[size_t(sym.lib_slot - 1)];
+                if (!lib.used || lib.gen != sym.lib_gen) return fail("cap.bad_handle");
+                uint64_t h = sym.hash ^ (w[3] * 0x9E3779B97F4A7C15ull) ^ w[2];
+                const uint8_t* p = b[1].bytes->data() + b[1].off;
+                for (uint64_t k = 0; k < w[2]; ++k) {
+                    uint64_t v = 0;
+                    std::memcpy(&v, p + (k << 3), 8);
+                    h = (h ^ v) * 0xBF58476D1CE4E5B9ull;
+                    h ^= h >> 31;
+                }
+                return h;
+            }
+            case kOpFfiRegionPtr: {  // (Buf:region_mut, byte_off, byte_len) -> deterministic bounded token
+                if (w[1] > std::numeric_limits<uint64_t>::max() - w[2]) return fail("cap.buffer_bounds");
+                if (b[0].region < 0 || !b[0].bytes || !b[0].writable) return fail("cap.buffer_bounds");
+                const uint64_t n = b[0].bytes->size();
+                if (b[0].off > n || w[1] + w[2] > n - b[0].off) return fail("cap.buffer_bounds");
+                return (uint64_t(b[0].region) << 32) | (b[0].off + w[1]);
+            }
+            case kOpFfiCallbackAddr: {  // (mode) -> deterministic non-zero callback token
+                if (w[0] >= kFfiCallbackModes) return fail("cap.invalid_arg");
+                return 0x4A4F544342000000ULL | w[0];
+            }
+            case kOpFfiCallPtr: {  // (fn_ptr, Args:region<u64, N>, argc, fp_mask) -> u64
+                if (w[0] == 0 || w[2] > kFfiMaxArgs) return fail("cap.invalid_arg");
+                if (!in_bounds(b[1], w[2] << 3, false)) return fail("cap.buffer_bounds");
+                uint64_t h = (w[0] ^ 0x517CC1B727220A95ull) ^ (w[3] * 0x9E3779B97F4A7C15ull) ^ w[2];
+                const uint8_t* p = b[1].bytes->data() + b[1].off;
+                for (uint64_t k = 0; k < w[2]; ++k) {
+                    uint64_t v = 0;
+                    std::memcpy(&v, p + (k << 3), 8);
+                    h = (h ^ v) * 0xBF58476D1CE4E5B9ull;
+                    h ^= h >> 31;
+                }
+                return h;
+            }
             default: return fail("cap.permission_denied");
         }
     }

@@ -555,14 +555,15 @@ struct V038Win {
     uint64_t closes;         // +8   generation = closes + 1
     uint64_t width;          // +16
     uint64_t height;         // +24
-    uint64_t flags;          // +32  bit 0 = headless
+    uint64_t flags;          // +32  bit 0 = headless, bit 1 = pace_audio
     uint64_t frames;         // +40  presented frame count
     uint64_t last_hash;      // +48  FNV-1a 64-bit hash of last presented frame
     uint64_t audio_samples;  // +56  total PCM i16 samples written
     uint64_t hwnd;           // +64  Windows live HWND (0 when headless or Linux)
     uint64_t hdc;            // +72  Windows live HDC (0 when headless or Linux)
     uint64_t closed_flag;    // +80  1 if closed by user
-    uint64_t pad[5];         // +88..+127
+    uint64_t hwo;            // +88  Windows HWAVEOUT handle (0 when unopened)
+    uint64_t pad[4];         // +96..+127
 };
 static_assert(sizeof(V038Win) == 128);
 enum V038Fn : uint32_t {
@@ -577,15 +578,24 @@ enum V038Fn : uint32_t {
     kV38DestroyWin,
     kV38IsWindow,
     kV38StretchDIBits,
+    kV38WaveOutOpen,
+    kV38WaveOutPrep,
+    kV38WaveOutWrite,
+    kV38WaveOutUnprep,
+    kV38WaveOutClose,
     kV38FnCount
 };
 struct V038State {
     V038Win wins[kV038WinSlots];  // 512 B
-    uint64_t fn[kV38FnCount];     // 88 B
-    uint64_t ready;               // 0 = init, 1 = env resolved, 2 = gui resolved
+    uint64_t fn[kV38FnCount];     // 128 B
+    uint64_t ready;               // 0 = init, 2 = gui resolved
+    uint64_t audio_ready;         // 0 = init, 1 = failed, 2 = winmm resolved
     uint64_t args[6];             // 48 B
     uint32_t bmi[12];             // 48 B BITMAPINFOHEADER
     uint64_t msg[8];              // 64 B Win32 MSG
+    uint8_t wfex[24];             // 24 B WAVEFORMATEX
+    uint8_t whdr[48];             // 48 B WAVEHDR
+    uint64_t ts[2];               // 16 B Linux timespec for nanosleep
     uint8_t title[264];           // NUL-terminated ASCII title (<= 256 B)
     uint8_t env_buf[16];          // JOT_HEADLESS buffer
 };
@@ -633,18 +643,18 @@ struct V048State {
 };
 static_assert(std::is_standard_layout_v<V048State> && sizeof(V048State) % 8 == 0);
 struct ExeConstV048 {
-    uint64_t allowed_ops = 0;  // bit k - 103 set: image uses CapOpId k (103..106) and kCapFfi granted
+    uint64_t allowed_ops = 0;  // bit k - 103 set: image uses CapOpId k (103..110) and kCapFfi granted
     uint64_t reserved = 0;
 };
 static_assert(sizeof(ExeConstV048) == 16);
 inline constexpr uint64_t allowed_v048_ops(uint32_t granted_caps) noexcept {
     uint64_t m = 0;
-    for (uint32_t op = kOpFfiOpen; op <= kOpFfiClose; ++op) {
+    for (uint32_t op = kOpFfiOpen; op <= kOpFfiCallPtr; ++op) {
         if ((required_cap_bit(op) & granted_caps) != 0) m |= uint64_t(1) << (op - kOpFfiOpen);
     }
     return m;
 }
-static_assert(allowed_v048_ops(kCapFfi) == 0x0Fu && allowed_v048_ops(kCapStdio) == 0u);
+static_assert(allowed_v048_ops(kCapFfi) == 0xFFu && allowed_v048_ops(kCapStdio) == 0u);
 
 // ---- Phase 4.5 §3: the persistent cap.parallel_for pool (an extended image with cfg.persistent_pool) ----------------------
 // PoolState follows ExtState (64-byte aligned). The workspace (kParallelMaxThreads blocks of kParallelBlockBytes, mapped once)
@@ -998,6 +1008,41 @@ public:
     }
     // ---- Phase 4.4A additions (used by the extended runtime only)
     void call_mem(const M& m) { rm(false, {0xFF}, 2, m); }            // call qword ptr [m]
+    void call_reg(Reg r) {                                            // call r64
+        if (r & 8) u8(0x41);
+        u8(0xFF);
+        u8(0xD0u | unsigned(r & 7));
+    }
+    void movq_xmm_gpr(int xmm, Reg r) {                               // movq xmm, r64
+        u8(0x66);
+        rex(true, xmm, 0, r);
+        u8(0x0F);
+        u8(0x6E);
+        u8(0xC0u | (unsigned(xmm & 7) << 3) | unsigned(r & 7));
+    }
+    void movq_gpr_xmm(Reg r, int xmm) {                               // movq r64, xmm
+        u8(0x66);
+        rex(true, xmm, 0, r);
+        u8(0x0F);
+        u8(0x7E);
+        u8(0xC0u | (unsigned(xmm & 7) << 3) | unsigned(r & 7));
+    }
+    void movsx16(Reg d, Reg s) {                                      // movsx r64, r16
+        rex(true, d, 0, s);
+        u8(0x0F);
+        u8(0xBF);
+        u8(0xC0u | (unsigned(d & 7) << 3) | unsigned(s & 7));
+    }
+    void setcc(CC c, Reg d) {                                         // setcc r8 (low regs rax..rbx)
+        u8(0x0F);
+        u8(0x90u | unsigned(c));
+        u8(0xC0u | unsigned(d & 7));
+    }
+    void movzx8(Reg d, Reg s) {                                       // movzx r32, r8
+        u8(0x0F);
+        u8(0xB6);
+        u8(0xC0u | (unsigned(d & 7) << 3) | unsigned(s & 7));
+    }
     void lea(Reg d, Label l, int64_t add = 0) {                       // lea d, [rip + label + add]
         rex(true, d, 0, 0);
         u8(0x8D);
@@ -10655,6 +10700,7 @@ inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         a.store_imm(at(rdi, offsetof(W, hwnd)), 0);
         a.store_imm(at(rdi, offsetof(W, hdc)), 0);
         a.store_imm(at(rdi, offsetof(W, closed_flag)), 0);
+        a.store_imm(at(rdi, offsetof(W, hwo)), 0);
 
         if (win) {
             const Asm::Label headless_win = a.label(), opened = a.label(), s_env = a.label(), s_cls = a.label();
@@ -10820,7 +10866,12 @@ inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         a.imm(rax, 0);
         for (int off = 0; off < 32; off += 8) a.store(M{r12, off}, rax);
         if (win) {
-            const Asm::Label no_hwnd = a.label(), pump = a.label(), check_alive = a.label();
+            const Asm::Label no_hwnd = a.label(), pump = a.label(), check_alive = a.label(),
+                             disp_def = a.label(), ret_ev1 = a.label(), ret_quit = a.label(),
+                             ev_kd = a.label(), ev_ku = a.label(), ev_ch = a.label(),
+                             ev_mm = a.label(), ev_ld = a.label(), ev_lu = a.label(),
+                             ev_rd = a.label(), ev_ru = a.label(), ev_md = a.label(), ev_mu = a.label(),
+                             ev_wh = a.label(), ev_sz = a.label(), ev_mouse_btn = a.label();
             a.load(r14, at(r15, offsetof(W, hwnd)));
             zero_j(r14, no_hwnd);
             a.bind(pump);
@@ -10832,15 +10883,116 @@ inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
             a.store(M{rsp, 32}, rax);
             fn(kV38PeekMsgA);
             false_j(check_alive);
+            // Inspect MSG.message (offset +8, u32), MSG.wParam (+16), MSG.lParam (+24)
+            a.load32(rax, ws(offsetof(S, msg) + 8));
+            cmp_j(rax, 0x0010, CC::E, ret_quit);  // WM_CLOSE
+            cmp_j(rax, 0x0012, CC::E, ret_quit);  // WM_QUIT
+            cmp_j(rax, 0x0100, CC::E, ev_kd);     // WM_KEYDOWN
+            cmp_j(rax, 0x0101, CC::E, ev_ku);     // WM_KEYUP
+            cmp_j(rax, 0x0102, CC::E, ev_ch);     // WM_CHAR
+            cmp_j(rax, 0x0200, CC::E, ev_mm);     // WM_MOUSEMOVE
+            cmp_j(rax, 0x0201, CC::E, ev_ld);     // WM_LBUTTONDOWN
+            cmp_j(rax, 0x0202, CC::E, ev_lu);     // WM_LBUTTONUP
+            cmp_j(rax, 0x0204, CC::E, ev_rd);     // WM_RBUTTONDOWN
+            cmp_j(rax, 0x0205, CC::E, ev_ru);     // WM_RBUTTONUP
+            cmp_j(rax, 0x0207, CC::E, ev_md);     // WM_MBUTTONDOWN
+            cmp_j(rax, 0x0208, CC::E, ev_mu);     // WM_MBUTTONUP
+            cmp_j(rax, 0x020A, CC::E, ev_wh);     // WM_MOUSEWHEEL
+            cmp_j(rax, 0x0005, CC::E, ev_sz);     // WM_SIZE
+            a.bind(disp_def);
             a.lea(rcx, ws(offsetof(S, msg)));
             fn(kV38TransMsg);
             a.lea(rcx, ws(offsetof(S, msg)));
             fn(kV38DispMsgA);
             a.jmp(pump);
+
+            a.bind(ev_kd);
+            a.lea(rcx, ws(offsetof(S, msg)));
+            fn(kV38TransMsg);  // also enqueue WM_CHAR for text input
+            a.store_imm(M{r12, 0}, 1);
+            a.load(rax, ws(offsetof(S, msg) + 16));
+            a.store(M{r12, 8}, rax);
+            a.jmp(ret_ev1);
+
+            a.bind(ev_ku);
+            a.store_imm(M{r12, 0}, 2);
+            a.load(rax, ws(offsetof(S, msg) + 16));
+            a.store(M{r12, 8}, rax);
+            a.jmp(ret_ev1);
+
+            a.bind(ev_ch);
+            a.store_imm(M{r12, 0}, 7);
+            a.load(rax, ws(offsetof(S, msg) + 16));
+            a.store(M{r12, 8}, rax);
+            a.jmp(ret_ev1);
+
+            a.bind(ev_mm);
+            a.imm(rcx, 3);
+            a.load(rdx, ws(offsetof(S, msg) + 16));
+            a.jmp(ev_mouse_btn);
+            a.bind(ev_ld);
+            a.imm(rcx, 4); a.imm(rdx, 1); a.jmp(ev_mouse_btn);
+            a.bind(ev_lu);
+            a.imm(rcx, 5); a.imm(rdx, 1); a.jmp(ev_mouse_btn);
+            a.bind(ev_rd);
+            a.imm(rcx, 4); a.imm(rdx, 2); a.jmp(ev_mouse_btn);
+            a.bind(ev_ru);
+            a.imm(rcx, 5); a.imm(rdx, 2); a.jmp(ev_mouse_btn);
+            a.bind(ev_md);
+            a.imm(rcx, 4); a.imm(rdx, 3); a.jmp(ev_mouse_btn);
+            a.bind(ev_mu);
+            a.imm(rcx, 5); a.imm(rdx, 3);
+            a.bind(ev_mouse_btn);
+            a.store(M{r12, 0}, rcx);
+            a.store(M{r12, 8}, rdx);
+            a.load(rax, ws(offsetof(S, msg) + 24));  // lParam
+            a.movsx16(rcx, rax);
+            a.store(M{r12, 16}, rcx);
+            a.shr(rax, 16);
+            a.movsx16(rcx, rax);
+            a.store(M{r12, 24}, rcx);
+            a.jmp(ret_ev1);
+
+            a.bind(ev_wh);
+            a.store_imm(M{r12, 0}, 8);
+            a.load(rax, ws(offsetof(S, msg) + 16));  // wParam: hi16 = signed wheel delta
+            a.shr(rax, 16);
+            a.movsx16(rcx, rax);
+            a.store(M{r12, 8}, rcx);
+            a.load(rax, ws(offsetof(S, msg) + 24));
+            a.movsx16(rcx, rax);
+            a.store(M{r12, 16}, rcx);
+            a.shr(rax, 16);
+            a.movsx16(rcx, rax);
+            a.store(M{r12, 24}, rcx);
+            a.jmp(ret_ev1);
+
+            a.bind(ev_sz);
+            a.store_imm(M{r12, 0}, 9);
+            a.load(rax, ws(offsetof(S, msg) + 24));
+            a.mov(rcx, rax);
+            a.alu(Alu::And, rcx, 0xFFFF);
+            a.store(M{r12, 8}, rcx);
+            a.shr(rax, 16);
+            a.alu(Alu::And, rax, 0xFFFF);
+            a.store(M{r12, 16}, rax);
+            a.jmp(ret_ev1);
+
+            a.bind(ret_quit);
+            a.store_imm(M{r12, 0}, 6);
+            a.store_imm(at(r15, offsetof(W, closed_flag)), 1);
+            a.imm(rax, 2);
+            a.jmp(leave);
+
+            a.bind(ret_ev1);
+            a.imm(rax, 1);
+            a.jmp(leave);
+
             a.bind(check_alive);
             a.mov(rcx, r14);
             fn(kV38IsWindow);
             set_j(rax, done);
+            a.store_imm(M{r12, 0}, 6);
             a.store_imm(at(r15, offsetof(W, closed_flag)), 1);
             a.imm(rax, 2);
             a.jmp(leave);
@@ -10858,7 +11010,13 @@ inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         zero_j(rax, bad_handle);
         a.mov(r15, rax);
         if (win) {
-            const Asm::Label no_dc = a.label(), no_w = a.label();
+            const Asm::Label no_wo = a.label(), no_dc = a.label(), no_w = a.label();
+            a.load(rcx, at(r15, offsetof(W, hwo)));
+            zero_j(rcx, no_wo);
+            a.load(rax, ws(offsetof(S, fn) + 8 * size_t(kV38WaveOutClose)));
+            zero_j(rax, no_wo);
+            fn(kV38WaveOutClose);
+            a.bind(no_wo);
             a.load(r14, at(r15, offsetof(W, hwnd)));
             a.load(rdx, at(r15, offsetof(W, hdc)));
             zero_j(rdx, no_dc);
@@ -10872,6 +11030,7 @@ inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         }
         a.store_imm(at(r15, offsetof(W, hwnd)), 0);
         a.store_imm(at(r15, offsetof(W, hdc)), 0);
+        a.store_imm(at(r15, offsetof(W, hwo)), 0);
         a.store_imm(at(r15, offsetof(W, live)), 0);
         a.load(rax, at(r15, offsetof(W, closes)));
         a.inc(rax);
@@ -10896,6 +11055,166 @@ inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         a.load(rax, at(r15, offsetof(W, audio_samples)));
         a.alu(Alu::Add, rax, r13);
         a.store(at(r15, offsetof(W, audio_samples)), rax);
+        const Asm::Label audio_done = a.label();
+        zero_j(r13, audio_done);
+        if (win) {
+            const Asm::Label try_pace = a.label(), have_winmm = a.label(), have_hwo = a.label(),
+                             wait_loop = a.label(), wait_done = a.label(),
+                             wmm_loop = a.label(), wmm_ch = a.label(), wmm_fail = a.label(),
+                             dll_wmm = a.label(), wmm_names = a.label();
+            a.load(rax, at(r15, offsetof(W, flags)));
+            a.test_imm(rax, 1);  // headless bit
+            a.jcc(CC::NE, try_pace);
+            // Lazily load winmm.dll waveOut functions (indices 11..15)
+            a.load(rax, ws(offsetof(S, audio_ready)));
+            cmp_j(rax, 2, CC::E, have_winmm);
+            cmp_j(rax, 1, CC::E, try_pace);
+            a.lea(rcx, dll_wmm);
+            a.call_iat(kLoadLibraryA);
+            zero_j(rax, wmm_fail);
+            a.mov(rsi, rax);
+            a.lea(rdi, wmm_names);
+            a.imm(rbp, int32_t(kV38WaveOutOpen));
+            a.bind(wmm_loop);
+            a.mov(rcx, rsi);
+            a.mov(rdx, rdi);
+            a.call_iat(kGetProcAddress);
+            zero_j(rax, wmm_fail);
+            a.store(ws(offsetof(S, fn), rbp), rax);
+            a.bind(wmm_ch);
+            a.load8(rax, M{rdi, 0});
+            a.inc(rdi);
+            set_j(rax, wmm_ch);
+            a.inc(rbp);
+            cmp_j(rbp, int32_t(kV38FnCount), CC::B, wmm_loop);
+            a.store_imm(ws(offsetof(S, audio_ready)), 2);
+            a.jmp(have_winmm);
+            a.bind(wmm_fail);
+            a.store_imm(ws(offsetof(S, audio_ready)), 1);
+            a.jmp(try_pace);
+
+            a.bind(have_winmm);
+            a.load(rcx, at(r15, offsetof(W, hwo)));
+            set_j(rcx, have_hwo);
+            // WAVEFORMATEX: tag=1, ch=1 (0x00010001), rate=48000, avg=96000, align=2, bits=16 (0x00100002), cbSize=0
+            a.imm(rax, 0x00010001u);
+            a.store32(ws(offsetof(S, wfex) + 0), rax);
+            a.imm(rax, 48000);
+            a.store32(ws(offsetof(S, wfex) + 4), rax);
+            a.imm(rax, 96000);
+            a.store32(ws(offsetof(S, wfex) + 8), rax);
+            a.imm(rax, 0x00100002u);
+            a.store32(ws(offsetof(S, wfex) + 12), rax);
+            a.imm(rax, 0);
+            a.store(ws(offsetof(S, wfex) + 16), rax);
+            a.lea(rcx, at(r15, offsetof(W, hwo)));
+            a.imm(rdx, 0xFFFFFFFFu);  // WAVE_MAPPER
+            a.lea(r8, ws(offsetof(S, wfex)));
+            a.imm(r9, 0);
+            a.imm(rax, 0);
+            a.store(M{rsp, 32}, rax);
+            a.store(M{rsp, 40}, rax);
+            fn(kV38WaveOutOpen);
+            set_j(rax, try_pace);  // MMSYSERR_NOERROR == 0
+
+            a.bind(have_hwo);
+            // Zero 48-byte WAVEHDR at S::whdr and set lpData=r12, dwBufferLength=r14
+            a.imm(rax, 0);
+            for (int off = 0; off < 48; off += 8) a.store(ws(offsetof(S, whdr) + size_t(off)), rax);
+            a.store(ws(offsetof(S, whdr) + 0), r12);
+            a.store32(ws(offsetof(S, whdr) + 8), r14);
+            a.load(rcx, at(r15, offsetof(W, hwo)));
+            a.lea(rdx, ws(offsetof(S, whdr)));
+            a.imm(r8, 48);
+            fn(kV38WaveOutPrep);
+            set_j(rax, try_pace);
+            a.load(rcx, at(r15, offsetof(W, hwo)));
+            a.lea(rdx, ws(offsetof(S, whdr)));
+            a.imm(r8, 48);
+            fn(kV38WaveOutWrite);
+            set_j(rax, wait_done);
+            // Wait for WHDR_DONE (bit 0 of dwFlags at offset +24) bounded by r13/48 + 500 ms
+            a.mov(rax, r13);
+            a.imm(rdx, 0);
+            a.imm(rcx, 48);
+            a.div(rcx);
+            a.alu(Alu::Add, rax, 500);
+            a.mov(rbp, rax);
+            a.bind(wait_loop);
+            a.load32(rax, ws(offsetof(S, whdr) + 24));
+            a.test_imm(rax, 1);
+            a.jcc(CC::NE, wait_done);
+            zero_j(rbp, wait_done);
+            a.dec(rbp);
+            a.imm(rcx, 1);
+            a.call_iat(kSleep);
+            a.jmp(wait_loop);
+            a.bind(wait_done);
+            a.load(rcx, at(r15, offsetof(W, hwo)));
+            a.lea(rdx, ws(offsetof(S, whdr)));
+            a.imm(r8, 48);
+            fn(kV38WaveOutUnprep);
+            a.jmp(audio_done);
+
+            // Real-time pacing when (flags & 2) != 0 OR live window with no audio device
+            a.bind(try_pace);
+            a.load(rax, at(r15, offsetof(W, flags)));
+            a.test_imm(rax, 2);
+            const Asm::Label do_sleep = a.label();
+            a.jcc(CC::NE, do_sleep);
+            a.test_imm(rax, 1);
+            a.jcc(CC::NE, audio_done);
+            a.bind(do_sleep);
+            a.mov(rax, r13);
+            a.imm(rcx, 1000);
+            a.mul(rcx);
+            a.imm(rcx, 48000);
+            a.div(rcx);
+            a.imm(rcx, 5000);
+            a.alu(Alu::Cmp, rax, rcx);
+            a.cmov(CC::A, rax, rcx);
+            zero_j(rax, audio_done);
+            a.mov(rcx, rax);
+            a.call_iat(kSleep);
+            a.jmp(audio_done);
+
+            a.bind(dll_wmm);
+            a.bytes(std::string_view("winmm.dll\0", 10));
+            a.bind(wmm_names);
+            static constexpr std::array<std::string_view, 5> kWmm = {
+                "waveOutOpen", "waveOutPrepareHeader", "waveOutWrite", "waveOutUnprepareHeader", "waveOutClose"};
+            for (const std::string_view s : kWmm) {
+                a.bytes(s);
+                a.bytes(std::string_view("\0", 1));
+            }
+        } else {
+            // Linux standalone: real-time pacing via nanosleep (syscall 35) when (flags & 2) != 0
+            a.load(rax, at(r15, offsetof(W, flags)));
+            a.test_imm(rax, 2);
+            a.jcc(CC::E, audio_done);
+            a.mov(rax, r13);
+            a.imm(rcx, 1000);
+            a.mul(rcx);
+            a.imm(rcx, 48000);
+            a.div(rcx);
+            a.imm(rcx, 5000);
+            a.alu(Alu::Cmp, rax, rcx);
+            a.cmov(CC::A, rax, rcx);
+            zero_j(rax, audio_done);
+            a.imm(rdx, 0);
+            a.imm(rcx, 1000);
+            a.div(rcx);  // rax = sec, rdx = rem_ms
+            a.store(ws(offsetof(S, ts) + 0), rax);
+            a.mov(rax, rdx);
+            a.imm(rcx, 1000000);
+            a.mul(rcx);
+            a.store(ws(offsetof(S, ts) + 8), rax);
+            a.imm(rax, 35);  // SYS_nanosleep
+            a.lea(rdi, ws(offsetof(S, ts)));
+            a.imm(rsi, 0);
+            a.syscall();
+        }
+        a.bind(audio_done);
         a.mov(rax, r13);
         a.jmp(leave);
     }
@@ -11036,7 +11355,7 @@ inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
 // =====================================================================================================================
 inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label next_disp) {
     static constexpr Reg kSaved[8] = {rbx, rbp, rsi, rdi, r12, r13, r14, r15};
-    static constexpr int32_t kFrame = 136;
+    static constexpr int32_t kFrame = 168;
     const Layout L = exe_layout(os, cfg);
     const LayoutScope scope(L);
     const bool win = os == Os::Windows;
@@ -11076,7 +11395,7 @@ inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
     // ---- entry: ecx = op id, rdx = &KernelCtx -----------------------------------------------------------------------
     a.lea(rax, M{rcx, -int32_t(kOpFfiOpen)});
     a.mov32(rax, rax);
-    cmp_j(rax, int32_t(kOpFfiClose - kOpFfiOpen), CC::A, next_disp);
+    cmp_j(rax, int32_t(kOpFfiCallPtr - kOpFfiOpen), CC::A, next_disp);
     for (Reg r : kSaved) a.push(r);
     a.alu(Alu::Sub, rsp, kFrame);
     a.lea(rbx, Sym::Data, kCtxAt);
@@ -11126,8 +11445,8 @@ inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         // Static zero-libc Linux ELF has no dynamic linker; fail closed cleanly.
         a.jmp(ffi_denied);
     } else {
-        std::array<Asm::Label, kOpFfiClose - kOpFfiOpen + 1> op{};
-        for (uint32_t k = kOpFfiOpen; k <= kOpFfiClose; ++k) {
+        std::array<Asm::Label, kOpFfiCallPtr - kOpFfiOpen + 1> op{};
+        for (uint32_t k = kOpFfiOpen; k <= kOpFfiCallPtr; ++k) {
             op[k - kOpFfiOpen] = a.label();
             if (has(k)) cmp_j(rbp, int32_t(k - kOpFfiOpen), CC::E, op[k - kOpFfiOpen]);
         }
@@ -11281,7 +11600,10 @@ inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
             a.inc(rcx);
             a.alu(Alu::Cmp, rcx, at(r14, offsetof(SymE, lib_gen)));
             a.jcc(CC::NE, bad_handle);
-            // Call fn(a0, a1, a2, a3) under Win64 C ABI (rsp is 16B-aligned with 136 B frame >= 32 B shadow)
+            // Call fn(a0, a1, a2, a3) under Win64 C ABI (rsp is 16B-aligned with 168 B frame >= 32 B shadow)
+            // Zero stack slots 4..7 so any callee expecting >4 args never reads uninitialized stack garbage.
+            a.imm(rax, 0);
+            for (int off = 32; off < 64; off += 8) a.store(M{rsp, off}, rax);
             a.load(rcx, fs(offsetof(S, args) + 8));
             a.load(rdx, fs(offsetof(S, args) + 16));
             a.load(r8, fs(offsetof(S, args) + 24));
@@ -11350,6 +11672,164 @@ inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
             a.bytes(std::string_view("kernel32.dll\0", 13));
             a.bind(fn_fl);
             a.bytes(std::string_view("FreeLibrary\0", 12));
+        }
+
+        // ===================================================================== cap.ffi_call_ex (107) & cap.ffi_call_ptr (110)
+        // args: (sym_or_ptr, Args:region<u64, N>, argc, fp_mask) -> u64 (or f64 bits if fp_mask bit 63 set)
+        if (has(kOpFfiCallEx) || has(kOpFfiCallPtr)) {
+            const Asm::Label do_call_ex = a.label();
+            if (has(kOpFfiCallEx)) {
+                a.bind(op[4]);
+                a.load(rdi, fs(offsetof(S, args) + 0));
+                a.call(find_sym);
+                zero_j(rax, bad_handle);
+                a.mov(r14, rax);
+                a.load(rcx, at(r14, offsetof(SymE, lib_slot)));
+                a.lea(rdx, M{rcx, -1});
+                cmp_j(rdx, int32_t(kV048LibSlots), CC::AE, bad_handle);
+                a.shl(rdx, 5);
+                a.lea(rsi, fs(offsetof(S, libs)));
+                a.alu(Alu::Add, rsi, rdx);
+                a.load(rcx, at(rsi, offsetof(Lib, live)));
+                zero_j(rcx, bad_handle);
+                a.load(rcx, at(rsi, offsetof(Lib, closes)));
+                a.inc(rcx);
+                a.alu(Alu::Cmp, rcx, at(r14, offsetof(SymE, lib_gen)));
+                a.jcc(CC::NE, bad_handle);
+                a.load(r14, at(r14, offsetof(SymE, fn)));
+                a.jmp(do_call_ex);
+            }
+            if (has(kOpFfiCallPtr)) {
+                a.bind(op[7]);
+                a.load(r14, fs(offsetof(S, args) + 0));
+                zero_j(r14, invalid);
+            }
+            a.bind(do_call_ex);
+            const Asm::Label cp_loop = a.label(), cp_done = a.label(),
+                             l0 = a.label(), l1 = a.label(), l2 = a.label(), l3 = a.label(),
+                             reg_done = a.label(), ret_int = a.label();
+            a.load(r12, fs(offsetof(S, args) + 8));   // Args ptr
+            a.load(r13, fs(offsetof(S, args) + 16));  // argc
+            a.load(r15, fs(offsetof(S, args) + 24));  // fp_mask
+            cmp_j(r13, int32_t(kFfiMaxArgs), CC::A, invalid);
+            a.mov(rsi, r13);
+            a.shl(rsi, 3);
+            check_buf(r12, rsi, false);
+            // Zero stack arg slots [rsp+32..rsp+88] (args 4..11)
+            a.imm(rax, 0);
+            for (int off = 32; off < 96; off += 8) a.store(M{rsp, off}, rax);
+            // Copy stack args 4..argc-1 to [rsp+32 + 8*(i-4)]
+            a.imm(rcx, 4);
+            a.lea(rdi, M{rsp, 32});
+            a.bind(cp_loop);
+            a.alu(Alu::Cmp, rcx, r13);
+            a.jcc(CC::AE, cp_done);
+            a.load(rax, M{r12, 0, rcx, 8});
+            a.store(M{rdi, 0}, rax);
+            a.alu(Alu::Add, rdi, 8);
+            a.inc(rcx);
+            a.jmp(cp_loop);
+            a.bind(cp_done);
+            // Load register args 0..3 into BOTH GP (rcx, rdx, r8, r9) and XMM (xmm0..xmm3) for Win64 mixed int/f64 ABI
+            a.imm(rcx, 0); a.imm(rdx, 0); a.imm(r8, 0); a.imm(r9, 0);
+            cmp_j(r13, 1, CC::B, reg_done);
+            a.bind(l0);
+            a.load(rcx, M{r12, 0});
+            cmp_j(r13, 2, CC::B, reg_done);
+            a.bind(l1);
+            a.load(rdx, M{r12, 8});
+            cmp_j(r13, 3, CC::B, reg_done);
+            a.bind(l2);
+            a.load(r8, M{r12, 16});
+            cmp_j(r13, 4, CC::B, reg_done);
+            a.bind(l3);
+            a.load(r9, M{r12, 24});
+            a.bind(reg_done);
+            a.movq_xmm_gpr(0, rcx);
+            a.movq_xmm_gpr(1, rdx);
+            a.movq_xmm_gpr(2, r8);
+            a.movq_xmm_gpr(3, r9);
+            a.call_reg(r14);
+            a.test(r15, r15);
+            a.jcc(CC::NS, ret_int);
+            a.movq_gpr_xmm(rax, 0);
+            a.bind(ret_int);
+            a.jmp(leave);
+        }
+
+        // ===================================================================== cap.ffi_region_ptr (108)
+        // args: (Buf:region_mut, byte_off, byte_len) -> checked host ptr u64
+        if (has(kOpFfiRegionPtr)) {
+            a.bind(op[5]);
+            const Asm::Label len_ok = a.label();
+            const Asm::Label bfail = fail_as(kErrBufferBounds);
+            a.load(r12, fs(offsetof(S, args) + 0));
+            a.load(r13, fs(offsetof(S, args) + 8));
+            a.load(r14, fs(offsetof(S, args) + 16));
+            a.mov(r15, r13);
+            a.alu(Alu::Add, r15, r14);
+            a.jcc(CC::B, bfail);
+            a.test(r15, r15);
+            a.jcc(CC::NE, len_ok);
+            a.imm(r15, 1);
+            a.bind(len_ok);
+            check_buf(r12, r15, true);
+            a.mov(rax, r12);
+            a.alu(Alu::Add, rax, r13);
+            a.jcc(CC::B, bfail);
+            a.jmp(leave);
+        }
+
+        // ===================================================================== cap.ffi_callback_addr (109)
+        // args: (mode: 0..3) -> certified Win64 C ABI trampoline fn ptr
+        if (has(kOpFfiCallbackAddr)) {
+            a.bind(op[6]);
+            const Asm::Label m1 = a.label(), m2 = a.label(), m3 = a.label(),
+                             cb0 = a.label(), cb1 = a.label(), cb2 = a.label(), cb3 = a.label(), cb3_z = a.label();
+            a.load(rax, fs(offsetof(S, args) + 0));
+            cmp_j(rax, int32_t(kFfiCallbackModes), CC::AE, invalid);
+            cmp_j(rax, 1, CC::E, m1);
+            cmp_j(rax, 2, CC::E, m2);
+            cmp_j(rax, 3, CC::E, m3);
+            a.lea(rax, cb0); a.jmp(leave);
+            a.bind(m1); a.lea(rax, cb1); a.jmp(leave);
+            a.bind(m2); a.lea(rax, cb2); a.jmp(leave);
+            a.bind(m3); a.lea(rax, cb3); a.jmp(leave);
+
+            // cb0: int32_t cmp_i64_asc(const int64_t* rcx, const int64_t* rdx)
+            a.bind(cb0);
+            a.load(r8, M{rcx, 0});
+            a.load(r9, M{rdx, 0});
+            a.imm(rax, 0);
+            a.imm(rcx, 0);
+            a.alu(Alu::Cmp, r8, r9);
+            a.setcc(CC::L, rcx);
+            a.alu(Alu::Cmp, r9, r8);
+            a.setcc(CC::L, rax);
+            a.alu(Alu::Sub, rax, rcx);
+            a.ret();
+            // cb1: int32_t cmp_i64_desc(const int64_t* rcx, const int64_t* rdx)
+            a.bind(cb1);
+            a.mov(r10, rcx);
+            a.mov(rcx, rdx);
+            a.mov(rdx, r10);
+            a.jmp(cb0);
+            // cb2: uint64_t cb_add2(uint64_t rcx, uint64_t rdx)
+            a.bind(cb2);
+            a.mov(rax, rcx);
+            a.alu(Alu::Add, rax, rdx);
+            a.ret();
+            // cb3: uint64_t cb_store_ctx(uint64_t* rcx, uint64_t rdx)
+            a.bind(cb3);
+            a.test(rcx, rcx);
+            a.jcc(CC::E, cb3_z);
+            a.load(rax, M{rcx, 0});
+            a.alu(Alu::Add, rax, rdx);
+            a.store(M{rcx, 0}, rax);
+            a.ret();
+            a.bind(cb3_z);
+            a.imm(rax, 0);
+            a.ret();
         }
     }
 

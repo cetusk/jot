@@ -6194,6 +6194,482 @@ void test_phase_7_36_v0411() {
     std::printf("    [v0.4.11] Stage E1: A-1 Scale Limits (616 fns/depth 32/900 ops/400 SSA/500 consts/.jotg single-exe) & A-4 31 Stdlib + Auto-Lib (%u passed, 0 failed)\n", passed);
 }
 
+void test_phase_7_37_v0412() {
+    namespace fs = std::filesystem;
+    using namespace jot;
+    const fs::path root = repo_root();
+    PureToolsCache& pt = PureToolsCache::get();
+    const fs::path& jotverify_bin = pt.ensure_tool("jotverify");
+    const fs::path& jotbuild_bin = pt.ensure_tool("jotbuild");
+    const fs::path& jothybrid_bin = pt.ensure_tool("jothybrid");
+#ifdef _WIN32
+    const fs::path jot_s0 = root / "bin" / "jot.exe";
+    const char* exe_fmt = "pe-exe";
+    const char* lib_fmt = "dll";
+    const std::string exe_ext = ".exe";
+    const std::string lib_ext = ".dll";
+    const std::string math_lib = "msvcrt.dll";
+    const std::string libc_lib = "msvcrt.dll";
+    const std::string snp_sym = "_snprintf";
+#else
+    const fs::path jot_s0 = root / "bin" / "jot";
+    const char* exe_fmt = "elf-exe";
+    const char* lib_fmt = "elf-so";
+    const std::string exe_ext = "";
+    const std::string lib_ext = ".so";
+    const std::string math_lib = "libm.so.6";
+    const std::string libc_lib = "libc.so.6";
+    const std::string snp_sym = "snprintf";
+#endif
+    const fs::path tmp = fs::temp_directory_path() / "jot_suite109_v0412";
+    {
+        std::error_code ec;
+        fs::remove_all(tmp, ec);
+        fs::create_directories(tmp, ec);
+    }
+    auto write_file_str = [&](const fs::path& p, const std::string& s) {
+        std::error_code ec;
+        fs::create_directories(p.parent_path(), ec);
+        std::ofstream(p, std::ios::binary) << s;
+    };
+    auto make_exec_file = [](const fs::path& p) {
+#ifndef _WIN32
+        std::error_code ec;
+        fs::permissions(p, fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec, fs::perm_options::replace, ec);
+#else
+        (void)p;
+#endif
+    };
+
+    unsigned passed = 0;
+
+    // 1. A-2a: NativeWindow 9 input event kinds (KeyDown/Up, MouseMove/Down/Up, Quit, Char, MouseWheel, Resize)
+    //          + real-time PCM audio pacing (flags=1 fast headless vs flags=3 paced @ 48 kHz).
+    {
+        cap_detail::NativeWindow w;
+        check(w.open("s109", 320, 240, 1u /* headless */) == nullptr, "A-2a NativeWindow headless open failed");
+        for (uint64_t k = 1; k <= 9; ++k) {
+            w.events.push_back({k, k * 10, k * 20, k & 7u});
+        }
+        for (uint64_t k = 1; k <= 9; ++k) {
+            uint64_t ev[4]{};
+            check(w.poll_event(ev) == 1, "A-2a poll_event expected 1");
+            check(ev[0] == k && ev[1] == k * 10 && ev[2] == k * 20 && ev[3] == (k & 7u), "A-2a event payload mismatch");
+        }
+        uint64_t empty_ev[4]{};
+        check(w.poll_event(empty_ev) == 0, "A-2a event queue should be empty");
+        std::vector<int16_t> pcm(4800, 0);
+        const auto t0 = std::chrono::steady_clock::now();
+        check(w.write_audio(pcm.data(), pcm.size()) == pcm.size(), "A-2a headless write_audio count mismatch");
+        const auto dt_fast_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t0).count();
+        check(dt_fast_ms < 80, "A-2a headless audio unexpectedly paced: " + std::to_string(dt_fast_ms) + " ms");
+        w.close();
+
+        // flags=3 (headless + pace_audio): 4800 samples @ 48 kHz = 100 ms real-time pacing
+        check(w.open("s109_pace", 64, 64, 3u /* headless | pace */) == nullptr, "A-2a NativeWindow paced open failed");
+        const auto t1 = std::chrono::steady_clock::now();
+        check(w.write_audio(pcm.data(), pcm.size()) == pcm.size(), "A-2a paced write_audio count mismatch");
+        const auto dt_pace_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - t1).count();
+        check(dt_pace_ms >= 60, "A-2a paced audio did not pace (>=60ms expected), got " + std::to_string(dt_pace_ms) + " ms");
+        w.close();
+        passed += 3;
+
+        // Standalone zero-libc AOT paced audio test via pure jotbuild + pure jothybrid
+        const std::string pace_src =
+            "@unit audio_pace_s109\n"
+            "@cap.grant(win, clock)\n"
+            "@const bytes TITLE = utf8(\"pace\")\n"
+            "@axiom spec(Audio:region_mut<i16, 4800>) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n"
+            "  axiom.grounding(dim: Audio -> scalar)\n"
+            "  req proof.align(Audio, 8)\n"
+            "  ensures writes(Audio)\n"
+            "}\n"
+            "@topology topo(Audio) {\n  tier.residency(Audio, l1_stream)\n}\n"
+            "@wave pipe<W=1>(Audio) verifies_algebraic(spec) {\n"
+            "  %z16:i16 = const.i16(0)\n"
+            "  store.scalar(Audio, 0, %z16)\n"
+            "  %h:u64 = cap.win_open(TITLE, 4, 64, 64, 3)\n"
+            "  %t0:u64 = cap.clock_ns()\n"
+            "  %wr:u64 = cap.win_audio_write(%h, Audio, 4800)\n"
+            "  %t1:u64 = cap.clock_ns()\n"
+            "  %cl:u64 = cap.win_close(%h)\n"
+            "  %dt:u64 = isub(%t1, %t0)\n"
+            "  %ok_w:bool = cmp.eq(%wr, 4800)\n"
+            "  %ok_c:bool = cmp.eq(%cl, 0)\n"
+            "  %ok_t:bool = cmp.ge(%dt, 60000000)\n"
+            "  %ok0:bool = bit.and(%ok_w, %ok_c)\n"
+            "  %ok1:bool = bit.and(%ok0, %ok_t)\n"
+            "  %rc:u64 = select.scalar(%ok1, 0, 1)\n"
+            "  wave.return(%rc)\n"
+            "}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(Audio=>rcx, ctx=>r9) out(result=>rax) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=512)\n"
+            "  code.dsb_align(64)\n"
+            "  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n"
+            "}\n";
+        const fs::path p_pace = tmp / "audio_pace_s109.jots";
+        const fs::path p_pace_exe = tmp / ("audio_pace_s109" + exe_ext);
+        write_file_str(p_pace, pace_src);
+        auto [rv, ov] = quote_run_cmd(jotverify_bin.string(), {p_pace.string()});
+        check(rv == 0 && ov.contains("VERIFIED "), "A-2a audio_pace pure jotverify failed: " + ov);
+        auto [rb, ob] = quote_run_cmd(jotbuild_bin.string(), {p_pace.string(), "--format", exe_fmt, "-o", p_pace_exe.string()});
+        check(rb == 0 && fs::exists(p_pace_exe), "A-2a audio_pace pure jotbuild failed: " + ob);
+        auto [rh, oh] = quote_run_cmd(jothybrid_bin.string(), {p_pace.string(), "--binary", p_pace_exe.string(), "--no-cache", "--json"});
+        check(rh == 0 && oh.contains("\"verdict\":\"VERIFIED\"") && !oh.contains("\"diff_runs\":0"),
+              "A-2a audio_pace pure jothybrid failed: " + oh);
+        make_exec_file(p_pace_exe);
+        auto [rx, ox] = quote_run_cmd(p_pace_exe.string(), {});
+        check(rx == 0, "A-2a audio_pace standalone execution failed rc=" + std::to_string(rx) + " out=" + ox);
+        passed += 4;
+    }
+
+    // 2. A-2b & A-2c: Official examples (app_standalone_desktop, app_standalone_bf16_mmap, app_stdlib_pack,
+    //                 app_native_desktop, app_native_llm) + pure jothybrid on win/mmap/atomic + adversarial cap rejection.
+    {
+        // 2a. examples/app_standalone_desktop.jots: verify + build + pure jothybrid (win) + live run + tampered cap reject
+        const fs::path p_desk = root / "examples" / "app_standalone_desktop.jots";
+        const fs::path p_desk_exe = tmp / ("app_standalone_desktop" + exe_ext);
+        auto [rvd, ovd] = quote_run_cmd(jotverify_bin.string(), {p_desk.string()});
+        check(rvd == 0 && ovd.contains("VERIFIED ") && ovd.contains("0 deferred"), "A-2c app_standalone_desktop jotverify failed: " + ovd);
+        auto [rbd, obd] = quote_run_cmd(jotbuild_bin.string(), {p_desk.string(), "--format", exe_fmt, "-o", p_desk_exe.string()});
+        check(rbd == 0 && fs::exists(p_desk_exe), "A-2c app_standalone_desktop jotbuild failed: " + obd);
+        auto [rhd, ohd] = quote_run_cmd(jothybrid_bin.string(), {p_desk.string(), "--binary", p_desk_exe.string(), "--no-cache", "--json"});
+        check(rhd == 0 && ohd.contains("\"verdict\":\"VERIFIED\"") && !ohd.contains("\"diff_runs\":0"),
+              "A-2b app_standalone_desktop pure jothybrid (win) failed: " + ohd);
+        make_exec_file(p_desk_exe);
+        auto [rxd, oxd] = quote_run_cmd(p_desk_exe.string(), {});
+        check(rxd == 0 && oxd.contains("JOT-STANDALONE-DESKTOP") && oxd.contains("PASS"),
+              "A-2c app_standalone_desktop live run failed rc=" + std::to_string(rxd) + " out=" + oxd);
+
+        // Adversarial: remove `win` from @cap.grant and verify pure jothybrid REJECTS
+        std::string desk_src;
+        {
+            std::ifstream ifs(p_desk, std::ios::binary);
+            desk_src.assign(std::istreambuf_iterator<char>(ifs), std::istreambuf_iterator<char>());
+        }
+        const size_t gp = desk_src.find("@cap.grant(win, stdio)");
+        check(gp != std::string::npos, "A-2b expected @cap.grant(win, stdio) in app_standalone_desktop.jots");
+        desk_src.replace(gp, 22, "@cap.grant(stdio)");
+        const fs::path p_desk_tamper = tmp / "app_standalone_desktop_tamper.jots";
+        write_file_str(p_desk_tamper, desk_src);
+        auto [rht, oht] = quote_run_cmd(jothybrid_bin.string(),
+                                        {"-I", root.string(), p_desk_tamper.string(), "--binary", p_desk_exe.string(), "--no-cache"});
+        check(rht != 0 && oht.contains("REJECTED"), "A-2b jothybrid failed to reject tampered missing win cap: " + oht);
+        passed += 5;
+
+        // 2b. Standalone mmap + atomic pure jothybrid VERIFIED + missing-mmap tamper REJECTED
+        const std::string mmap_hyb_src =
+            "@const bytes FNAME = utf8(\"probe.bin\")\n"
+            "@unit mmap_atom_s109\n"
+            "@cap.grant(mmap, parallel)\n"
+            "@axiom spec(B:region_mut<u8, 32>, A:region_mut<u64, 4>) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n"
+            "  axiom.grounding(dim: B -> scalar)\n"
+            "  req proof.align(B, 8)\n  req proof.align(A, 8)\n  req region.disjoint(B, A)\n"
+            "  ensures writes(B, A)\n"
+            "}\n"
+            "@topology topo(B, A) {\n  tier.residency(B, l1_stream)\n}\n"
+            "@wave pipe<W=1>(B, A) verifies_algebraic(spec) {\n"
+            "  %h:u64 = cap.mmap_open_ro(FNAME, 9)\n"
+            "  %sz:u64 = cap.mmap_size(%h)\n"
+            "  %nr:u64 = cap.mmap_read(%h, 0, B, 16)\n"
+            "  %cl:u64 = cap.mmap_close(%h)\n"
+            "  store.scalar(A, 0, 5)\n"
+            "  %a0:u64 = cap.atomic_add(A, 0, 7)\n"
+            "  %a1:u64 = cap.atomic_cas(A, 0, 12, 99)\n"
+            "  %s0:u64 = iadd(%sz, %nr)\n"
+            "  %s1:u64 = iadd(%cl, %a0)\n"
+            "  %s2:u64 = iadd(%s0, %s1)\n"
+            "  %out:u64 = iadd(%s2, %a1)\n"
+            "  wave.return(%out)\n"
+            "}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(B=>rcx, A=>rdx, ctx=>r9) out(result=>rax) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=512)\n"
+            "  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n"
+            "}\n";
+        const fs::path p_mm = tmp / "mmap_atom_s109.jots";
+        const fs::path p_mm_exe = tmp / ("mmap_atom_s109" + exe_ext);
+        write_file_str(p_mm, mmap_hyb_src);
+        auto [rbm, obm] = quote_run_cmd(jotbuild_bin.string(), {p_mm.string(), "--format", exe_fmt, "-o", p_mm_exe.string()});
+        check(rbm == 0 && fs::exists(p_mm_exe), "A-2b mmap_atom jotbuild failed: " + obm);
+        auto [rhm, ohm] = quote_run_cmd(jothybrid_bin.string(), {p_mm.string(), "--binary", p_mm_exe.string(), "--no-cache", "--json"});
+        check(rhm == 0 && ohm.contains("\"verdict\":\"VERIFIED\"") && !ohm.contains("\"diff_runs\":0"),
+              "A-2b mmap_atom pure jothybrid failed: " + ohm);
+        std::string mm_tamper = mmap_hyb_src;
+        mm_tamper.replace(mm_tamper.find("@cap.grant(mmap, parallel)"), 26, "@cap.grant(parallel)");
+        const fs::path p_mm_tamper = tmp / "mmap_atom_tamper.jots";
+        write_file_str(p_mm_tamper, mm_tamper);
+        auto [rhmt, ohmt] = quote_run_cmd(jothybrid_bin.string(), {p_mm_tamper.string(), "--binary", p_mm_exe.string(), "--no-cache"});
+        check(rhmt != 0 && ohmt.contains("REJECTED"), "A-2b jothybrid failed to reject tampered missing mmap cap: " + ohmt);
+        passed += 3;
+
+        // 2c. examples/app_standalone_bf16_mmap.jots: verify + build + live run with 32 bf16(1.0) weights
+        const fs::path p_bf = root / "examples" / "app_standalone_bf16_mmap.jots";
+        const fs::path bf_sbox = tmp / "bf16_sbox";
+        std::string wbytes;
+        wbytes.reserve(64);
+        for (int i = 0; i < 32; ++i) {
+            wbytes.push_back('\x80');
+            wbytes.push_back('\x3F');  // bf16 1.0f
+        }
+        write_file_str(bf_sbox / "bf16_weights.bin", wbytes);
+        const fs::path p_bf_exe = tmp / ("app_standalone_bf16_mmap" + exe_ext);
+        auto [rvbf, ovbf] = quote_run_cmd(jotverify_bin.string(), {p_bf.string()});
+        check(rvbf == 0 && ovbf.contains("VERIFIED ") && ovbf.contains("0 deferred"), "A-2c app_standalone_bf16_mmap jotverify failed: " + ovbf);
+        auto [rbbf, obbf] = quote_run_cmd(jotbuild_bin.string(),
+                                          {p_bf.string(), "--format", exe_fmt, "--sandbox", bf_sbox.string(), "-o", p_bf_exe.string()});
+        check(rbbf == 0 && fs::exists(p_bf_exe), "A-2c app_standalone_bf16_mmap jotbuild failed: " + obbf);
+        make_exec_file(p_bf_exe);
+        const fs::path orig_cwd = fs::current_path();
+        fs::current_path(bf_sbox);
+        auto [rxbf, oxbf] = quote_run_cmd(p_bf_exe.string(), {});
+        fs::current_path(orig_cwd);
+        check(rxbf == 0 && oxbf.contains("PASS mmap=64 atomic=42 cas=99 bf16_ok=1 sb_denied=1"),
+              "A-2c app_standalone_bf16_mmap live run failed rc=" + std::to_string(rxbf) + " out=" + oxbf);
+        passed += 3;
+
+        // 2d. examples/app_stdlib_pack.jots (dll/so + pure jothybrid) + app_native_desktop / app_native_llm (verify)
+        const fs::path p_pack = root / "examples" / "app_stdlib_pack.jots";
+        const fs::path p_pack_lib = tmp / ("app_stdlib_pack" + lib_ext);
+        auto [rvp, ovp] = quote_run_cmd(jotverify_bin.string(), {"-I", root.string(), p_pack.string()});
+        check(rvp == 0 && ovp.contains("VERIFIED ") && ovp.contains("0 deferred"), "A-2c app_stdlib_pack jotverify failed: " + ovp);
+        auto [rbp, obp] = quote_run_cmd(jotbuild_bin.string(),
+                                        {"-I", root.string(), p_pack.string(), "--format", lib_fmt, "-o", p_pack_lib.string()});
+        check(rbp == 0 && fs::exists(p_pack_lib), "A-2c app_stdlib_pack jotbuild failed: " + obp);
+        auto [rhp, ohp] = quote_run_cmd(jothybrid_bin.string(),
+                                        {"-I", root.string(), p_pack.string(), "--binary", p_pack_lib.string(), "--no-cache", "--json"});
+        check(rhp == 0 && ohp.contains("\"verdict\":\"VERIFIED\"") && !ohp.contains("\"diff_runs\":0"),
+              "A-2c app_stdlib_pack pure jothybrid failed: " + ohp);
+        for (const char* ex : {"app_native_desktop.jots", "app_native_llm.jots"}) {
+            const fs::path p_ex = root / "examples" / ex;
+            auto [rv1, ov1] = quote_run_cmd(jotverify_bin.string(), {p_ex.string()});
+            check(rv1 == 0 && ov1.contains("VERIFIED ") && ov1.contains("0 deferred"),
+                  std::string("A-2c pure jotverify failed on ") + ex + ": " + ov1);
+            auto [rv0, ov0] = quote_run_cmd(jot_s0.string(), {"verify", p_ex.string(), "--no-cache"});
+            check(rv0 == 0 && ov0.contains("RESULT: VERIFIED"),
+                  std::string("A-2c Stage 0 verify failed on ") + ex + ": " + ov0);
+        }
+        passed += 5;
+    }
+
+    // 3. A-3: Practical External FFI (cap.ffi_call_ex 12 mixed int/f64/ptr args, cap.ffi_region_ptr,
+    //         cap.ffi_callback_addr C ABI trampolines + live qsort, cap.ffi_call_ptr + adversarial bounds/null/argc checks).
+    {
+        const std::string ffi_ex_src =
+            "@module ffi_ex_s109_mod\n"
+            "@unit ffi_ex_s109\n"
+            "@cap.grant(ffi, stdio)\n"
+            "@const bytes MATH_LIB = utf8(\"" + math_lib + "\")\n"
+            "@const bytes LIBC_LIB = utf8(\"" + libc_lib + "\")\n"
+            "@const bytes SYM_POW = utf8(\"pow\")\n"
+            "@const bytes SYM_SNP = utf8(\"" + snp_sym + "\")\n"
+            "@const bytes SYM_QSORT = utf8(\"qsort\")\n"
+            "@const bytes MSG_OK = utf8(\"FFI_EX_OK\\n\")\n"
+            "@const bytes MSG_BAD = utf8(\"FFI_EX_BAD\\n\")\n"
+            "@fn ffi_test_pow(Args:region_mut<u64, 16>) -> u64 {\n"
+            "  proof.stack_bound(256)\n"
+            "  %mlib:u64 = cap.ffi_open(MATH_LIB, " + std::to_string(math_lib.size()) + ")\n"
+            "  %spow:u64 = cap.ffi_sym(%mlib, SYM_POW, 3)\n"
+            "  %two:u64 = const.u64(4611686018427387904)\n"
+            "  %ten:u64 = const.u64(4621819117588971520)\n"
+            "  store.scalar(Args, 0, %two)\n"
+            "  store.scalar(Args, 1, %ten)\n"
+            "  %fpm:u64 = const.u64(9223372036854775811)\n"
+            "  %pow_bits:u64 = cap.ffi_call_ex(%spow, Args, 2, %fpm)\n"
+            "  %bad_ac:u64 = cap.ffi_call_ex(%spow, Args, 13, 0)\n"
+            "  %clm:u64 = cap.ffi_close(%mlib)\n"
+            "  %pow_exp:u64 = const.u64(4652218415073722368)\n"
+            "  %kfail:u64 = const.u64(18446744073709551615)\n"
+            "  %e0:u64 = bit.xor(%pow_bits, %pow_exp)\n"
+            "  %e1:u64 = bit.xor(%bad_ac, %kfail)\n"
+            "  %m0:u64 = bit.or(%e0, %e1)\n"
+            "  %m1:u64 = bit.or(%m0, %clm)\n"
+            "  wave.return(%m1)\n"
+            "}\n"
+            "@fn ffi_test_snprintf(clib:u64, Args:region_mut<u64, 16>, Out:region_mut<u8, 64>) -> u64 {\n"
+            "  proof.stack_bound(256)\n"
+            "  %fw0:u64 = const.u64(7812660326459796517)\n"
+            "  %fw1:u64 = const.u64(2678644986909895797)\n"
+            "  %fw2:u64 = const.u64(7695468)\n"
+            "  store.scalar(Args, 12, %fw0)\n"
+            "  store.scalar(Args, 13, %fw1)\n"
+            "  store.scalar(Args, 14, %fw2)\n"
+            "  %ssnp:u64 = cap.ffi_sym(clib, SYM_SNP, " + std::to_string(snp_sym.size()) + ")\n"
+            "  %p_out:u64 = cap.ffi_region_ptr(Out, 0, 64)\n"
+            "  %p_fmt:u64 = cap.ffi_region_ptr(Args, 96, 24)\n"
+            "  store.scalar(Args, 0, %p_out)\n"
+            "  store.scalar(Args, 1, 64)\n"
+            "  store.scalar(Args, 2, %p_fmt)\n"
+            "  store.scalar(Args, 3, 11)\n"
+            "  store.scalar(Args, 4, 22)\n"
+            "  store.scalar(Args, 5, 33)\n"
+            "  store.scalar(Args, 6, 44)\n"
+            "  %sn_n:u64 = cap.ffi_call_ex(%ssnp, Args, 7, 0)\n"
+            "  %c0:u8 = load.scalar<u8>(Out, 0)\n"
+            "  %c2:u8 = load.scalar<u8>(Out, 2)\n"
+            "  %c9:u8 = load.scalar<u8>(Out, 9)\n"
+            "  %c10:u8 = load.scalar<u8>(Out, 10)\n"
+            "  %c0u:u64 = cast.zext<u64>(%c0)\n"
+            "  %c2u:u64 = cast.zext<u64>(%c2)\n"
+            "  %c9u:u64 = cast.zext<u64>(%c9)\n"
+            "  %c10u:u64 = cast.zext<u64>(%c10)\n"
+            "  %e0:u64 = bit.xor(%sn_n, 11)\n"
+            "  %e1:u64 = bit.xor(%c0u, 49)\n"
+            "  %e2:u64 = bit.xor(%c2u, 44)\n"
+            "  %e3:u64 = bit.xor(%c9u, 52)\n"
+            "  %e4:u64 = bit.xor(%c10u, 52)\n"
+            "  %m0:u64 = bit.or(%e0, %e1)\n"
+            "  %m1:u64 = bit.or(%m0, %e2)\n"
+            "  %m2:u64 = bit.or(%m1, %e3)\n"
+            "  %m3:u64 = bit.or(%m2, %e4)\n"
+            "  wave.return(%m3)\n"
+            "}\n"
+            "@fn ffi_test_qsort(clib:u64, Args:region_mut<u64, 16>, Arr:region_mut<i64, 8>) -> u64 {\n"
+            "  proof.stack_bound(256)\n"
+            "  %zi64:i64 = const.i64(0)\n"
+            "  %p7:i64 = const.i64(7)\n  %p50:i64 = const.i64(50)\n"
+            "  %v0:i64 = const.i64(42)\n  %v1:i64 = isub(%zi64, %p7)\n  %v2:i64 = const.i64(100)\n"
+            "  %v3:i64 = const.i64(0)\n   %v4:i64 = const.i64(13)\n  %v5:i64 = isub(%zi64, %p50)\n"
+            "  store.scalar(Arr, 0, %v0)\n  store.scalar(Arr, 1, %v1)\n  store.scalar(Arr, 2, %v2)\n"
+            "  store.scalar(Arr, 3, %v3)\n  store.scalar(Arr, 4, %v4)\n  store.scalar(Arr, 5, %v5)\n"
+            "  %sqst:u64 = cap.ffi_sym(clib, SYM_QSORT, 5)\n"
+            "  %p_arr:u64 = cap.ffi_region_ptr(Arr, 0, 48)\n"
+            "  %cb_asc:u64 = cap.ffi_callback_addr(0)\n"
+            "  store.scalar(Args, 0, %p_arr)\n  store.scalar(Args, 1, 6)\n  store.scalar(Args, 2, 8)\n  store.scalar(Args, 3, %cb_asc)\n"
+            "  %q1:u64 = cap.ffi_call_ex(%sqst, Args, 4, 0)\n"
+            "  %a_lo:i64 = load.scalar<i64>(Arr, 0)\n"
+            "  %a_hi:i64 = load.scalar<i64>(Arr, 5)\n"
+            "  %cb_dsc:u64 = cap.ffi_callback_addr(1)\n"
+            "  store.scalar(Args, 3, %cb_dsc)\n"
+            "  %q2:u64 = cap.ffi_call_ex(%sqst, Args, 4, 0)\n"
+            "  %d_lo:i64 = load.scalar<i64>(Arr, 0)\n"
+            "  %d_hi:i64 = load.scalar<i64>(Arr, 5)\n"
+            "  %ok0:bool = cmp.eq(%a_lo, %v5)\n"
+            "  %ok1:bool = cmp.eq(%a_hi, %v2)\n"
+            "  %ok2:bool = cmp.eq(%d_lo, %v2)\n"
+            "  %ok3:bool = cmp.eq(%d_hi, %v5)\n"
+            "  %k01:bool = bit.and(%ok0, %ok1)\n"
+            "  %k23:bool = bit.and(%ok2, %ok3)\n"
+            "  %kall:bool = bit.and(%k01, %k23)\n"
+            "  %zq:u64 = bit.and(%q1, 0)\n  %zq2:u64 = bit.and(%q2, 0)\n  %zz:u64 = bit.or(%zq, %zq2)\n"
+            "  %r0:u64 = select.scalar(%kall, 0, 1)\n"
+            "  %r1:u64 = iadd(%r0, %zz)\n"
+            "  wave.return(%r1)\n"
+            "}\n"
+            "@fn ffi_test_cb_err(Args:region_mut<u64, 16>, Arr:region_mut<i64, 8>) -> u64 {\n"
+            "  proof.stack_bound(256)\n"
+            "  %kfail:u64 = const.u64(18446744073709551615)\n"
+            "  %cb_add:u64 = cap.ffi_callback_addr(2)\n"
+            "  store.scalar(Args, 0, 19)\n  store.scalar(Args, 1, 23)\n"
+            "  %sum_cb:u64 = cap.ffi_call_ptr(%cb_add, Args, 2, 0)\n"
+            "  %cb_sto:u64 = cap.ffi_callback_addr(3)\n"
+            "  %p_ctx:u64 = cap.ffi_region_ptr(Arr, 48, 8)\n"
+            "  store.scalar(Args, 0, %p_ctx)\n  store.scalar(Args, 1, 777)\n"
+            "  %sto_r:u64 = cap.ffi_call_ptr(%cb_sto, Args, 2, 0)\n"
+            "  %ctx_v:i64 = load.scalar<i64>(Arr, 6)\n"
+            "  %k777:i64 = const.i64(777)\n"
+            "  %ok_ctx:bool = cmp.eq(%ctx_v, %k777)\n"
+            "  %e2:u64 = select.scalar(%ok_ctx, 0, 1)\n"
+            "  %bad_cb:u64 = cap.ffi_callback_addr(99)\n"
+            "  %bad_fn:u64 = cap.ffi_call_ptr(0, Args, 0, 0)\n"
+            "  %e0:u64 = bit.xor(%sum_cb, 42)\n"
+            "  %e1:u64 = bit.xor(%sto_r, 777)\n"
+            "  %e3:u64 = bit.xor(%bad_cb, %kfail)\n"
+            "  %e4:u64 = bit.xor(%bad_fn, %kfail)\n"
+            "  %m0:u64 = bit.or(%e0, %e1)\n"
+            "  %m1:u64 = bit.or(%m0, %e2)\n"
+            "  %m2:u64 = bit.or(%m1, %e3)\n"
+            "  %m3:u64 = bit.or(%m2, %e4)\n"
+            "  wave.return(%m3)\n"
+            "}\n"
+            "@axiom spec(Args:region_mut<u64, 16>, Out:region_mut<u8, 64>, Arr:region_mut<i64, 8>) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n"
+            "  axiom.grounding(dim: Args -> scalar)\n"
+            "  req region.disjoint_all(Args, Out, Arr)\n"
+            "  req proof.align(Args, 8)\n  req proof.align(Out, 8)\n  req proof.align(Arr, 8)\n"
+            "  ensures writes(Args, Out, Arr)\n"
+            "}\n"
+            "@topology topo(Args, Out, Arr) {\n  tier.residency(Args, l1_hot)\n}\n"
+            "@wave pipe<W=1>(Args, Out, Arr) verifies_algebraic(spec) {\n"
+            "  %e_pow:u64 = call.direct(ffi_test_pow, Args)\n"
+            "  %clib:u64 = cap.ffi_open(LIBC_LIB, " + std::to_string(libc_lib.size()) + ")\n"
+            "  %e_snp:u64 = call.direct(ffi_test_snprintf, %clib, Args, Out)\n"
+            "  %e_qst:u64 = call.direct(ffi_test_qsort, %clib, Args, Arr)\n"
+            "  %e_cbe:u64 = call.direct(ffi_test_cb_err, Args, Arr)\n"
+            "  %clc:u64 = cap.ffi_close(%clib)\n"
+            "  %m0:u64 = bit.or(%e_pow, %e_snp)\n"
+            "  %m1:u64 = bit.or(%m0, %e_qst)\n"
+            "  %m2:u64 = bit.or(%m1, %e_cbe)\n"
+            "  %m3:u64 = bit.or(%m2, %clc)\n"
+            "  %all:bool = cmp.eq(%m3, 0)\n"
+            "  wave.if (%all) {\n"
+            "    %w0:u64 = cap.stdio_write(MSG_OK, 10)\n"
+            "  }\n"
+            "  wave.else {\n"
+            "    %w1:u64 = cap.stdio_write(MSG_BAD, 11)\n"
+            "  }\n"
+            "  %rc:u64 = select.scalar(%all, 0, 1)\n"
+            "  wave.return(%rc)\n"
+            "}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(Args=>rcx, Out=>rdx, Arr=>r8, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=1024)\n"
+            "  abi.call_graph(max_depth=4, max_stack_bytes=4096, acyclic=true)\n"
+            "  code.dsb_align(64)\n"
+            "  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n"
+            "}\n";
+        const fs::path p_ffi = tmp / "ffi_ex_s109.jots";
+        write_file_str(p_ffi, ffi_ex_src);
+
+        auto [rv0, ov0] = quote_run_cmd(jot_s0.string(), {"verify", p_ffi.string(), "--no-cache"});
+        check(rv0 == 0 && ov0.contains("RESULT: VERIFIED") && ov0.contains("UNTRUSTED FFI BOUNDARY"),
+              "A-3 Stage 0 verify ffi_ex failed: " + ov0);
+        auto [rvp, ovp] = quote_run_cmd(jotverify_bin.string(), {p_ffi.string()});
+        check(rvp == 0 && ovp.contains("VERIFIED ") && ovp.contains("0 deferred") && ovp.contains("UNTRUSTED FFI BOUNDARY"),
+              "A-3 pure jotverify ffi_ex failed: " + ovp);
+        auto [rr0, or0] = quote_run_cmd(jot_s0.string(), {"run", p_ffi.string(), "--allow", "ffi,stdio"});
+        check((rr0 == 0 || rr0 == 6) && or0.contains("FFI_EX_OK") && or0.contains("[result]    0"),
+              "A-3 Stage 0 jot run live ffi_ex failed rc=" + std::to_string(rr0) + " out=" + or0);
+
+        // 3f. Compile-time adversarial rejection: static OOB cap.ffi_region_ptr(Out, 64, 1) must be REJECTED by both Stage 0 & pure jotverify
+        std::string oob_src = ffi_ex_src;
+        const size_t oob_pos = oob_src.find("cap.ffi_region_ptr(Out, 0, 64)");
+        check(oob_pos != std::string::npos, "A-3 expected ffi_region_ptr call");
+        oob_src.replace(oob_pos, 30, "cap.ffi_region_ptr(Out, 64, 1)");
+        const fs::path p_ffi_oob = tmp / "ffi_ex_oob.jots";
+        write_file_str(p_ffi_oob, oob_src);
+        auto [ro0, oo0] = quote_run_cmd(jot_s0.string(), {"verify", p_ffi_oob.string(), "--no-cache"});
+        check(ro0 != 0, "A-3 Stage 0 failed to reject OOB ffi_region_ptr: " + oo0);
+        auto [rop, oop] = quote_run_cmd(jotverify_bin.string(), {p_ffi_oob.string()});
+        check(rop != 0 && oop.contains("REJECTED"), "A-3 pure jotverify failed to reject OOB ffi_region_ptr: " + oop);
+        passed += 5;
+
+#ifdef _WIN32
+        const fs::path p_ffi_exe = tmp / "ffi_ex_s109.exe";
+        auto [rbw, obw] = quote_run_cmd(jotbuild_bin.string(), {p_ffi.string(), "--format", "pe-exe", "-o", p_ffi_exe.string()});
+        check(rbw == 0 && fs::exists(p_ffi_exe), "A-3 pure jotbuild pe-exe ffi_ex failed: " + obw);
+        auto [rhw, ohw] = quote_run_cmd(jothybrid_bin.string(), {p_ffi.string(), "--binary", p_ffi_exe.string(), "--no-cache", "--json"});
+        check(rhw == 0 && ohw.contains("\"verdict\":\"VERIFIED\"") && !ohw.contains("\"diff_runs\":0") &&
+                  ohw.contains("\"trust_boundary\":\"untrusted_ffi\""),
+              "A-3 pure jothybrid ffi_ex.exe failed: " + ohw);
+        auto [rxw, oxw] = quote_run_cmd(p_ffi_exe.string(), {});
+        check(rxw == 0 && oxw.contains("FFI_EX_OK"),
+              "A-3 standalone pure-jots ffi_ex.exe live run failed rc=" + std::to_string(rxw) + " out=" + oxw);
+        passed += 3;
+#endif
+    }
+
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    std::printf("    [v0.4.12] Stage E2: A-2 (9 Win Events/Paced Audio/jothybrid win+mmap+atomic/Official Samples) & A-3 (12-Arg Mixed FFI/Region Ptr/Callbacks/FnPtr) (%u passed, 0 failed)\n", passed);
+}
+
 }  // namespace
 
 void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -6283,6 +6759,9 @@ void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(108, "v0.4.11 Stage E1: A-1 Scale Limits (616 fns/depth 32/900 ops/400 SSA/500 consts/.jotg Link) & A-4 All 31 Hosted Stdlib + Auto-Lib", [] {
         test_phase_7_36_v0411();
+    });
+    suite(109, "v0.4.12 Stage E2: A-2 (9 Win Events/Paced Audio/jothybrid win+mmap+atomic/Official Samples) & A-3 (12-Arg Mixed FFI/Region Ptr/Callbacks/FnPtr)", [] {
+        test_phase_7_37_v0412();
     });
 }
 

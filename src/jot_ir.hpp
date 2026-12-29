@@ -1747,6 +1747,11 @@ enum CapOpId : uint32_t {
     kOpFfiSym = 104,
     kOpFfiCallU64 = 105,
     kOpFfiClose = 106,
+    // ---- v0.4.12: practical external FFI (up to 12 mixed int/f64/ptr args, checked region ptr, C ABI callbacks & fn ptr call) ----
+    kOpFfiCallEx = 107,
+    kOpFfiRegionPtr = 108,
+    kOpFfiCallbackAddr = 109,
+    kOpFfiCallPtr = 110,
 };
 // The Phase 2.4 / S2 range (the standalone S1 permission mask and the Stage 1 runtime are defined over it) ...
 inline constexpr uint32_t kCapOpMin = kOpStdioWrite;
@@ -1760,9 +1765,9 @@ inline constexpr uint32_t kCapOpHalMin = kOpHalSerialWrite;
 inline constexpr uint32_t kCapOpHalLast = kOpHalHalt;
 inline constexpr uint32_t kCapOpHiMin = kOpProcSpawn;
 inline constexpr uint32_t kCapOpAotHiLast = kOpExecFree;  // last hi op supported by standalone zero-linker pe-exe/elf-exe
-inline constexpr uint32_t kCapOpLast = kOpFfiClose;
+inline constexpr uint32_t kCapOpLast = kOpFfiCallPtr;
 static_assert(kCapOpHostedLast == 54 && kCapOpHalMin == kCapOpHostedLast + 1 && kCapOpHalLast == 63 && kCapOpHiMin == 64 &&
-              kCapOpAotHiLast == 71 && kCapOpLast == 106);
+              kCapOpAotHiLast == 71 && kCapOpLast == 110);
 inline constexpr bool cap_op_is_hal(uint32_t op) noexcept {
     return (op >= kCapOpHalMin && op <= kCapOpHalLast) || op == kOpHalRing3Exec ||
            op == kOpHalBlkRw || op == kOpHalFbBlit || op == kOpHalNetTx || op == kOpHalNetRx ||
@@ -1930,6 +1935,11 @@ inline constexpr CapOpInfo kCapOps[] = {
     {kOpFfiSym, "ffi_sym", kCapFfi, "uRu"},
     {kOpFfiCallU64, "ffi_call_u64", kCapFfi, "uuuuu"},
     {kOpFfiClose, "ffi_close", kCapFfi, "u"},
+    // v0.4.12: practical external FFI (1..12 mixed int/f64/ptr args, checked region ptr, C ABI callbacks, fn ptr call)
+    {kOpFfiCallEx, "ffi_call_ex", kCapFfi, "uRuu"},
+    {kOpFfiRegionPtr, "ffi_region_ptr", kCapFfi, "Wuu"},
+    {kOpFfiCallbackAddr, "ffi_callback_addr", kCapFfi, "u"},
+    {kOpFfiCallPtr, "ffi_call_ptr", kCapFfi, "uRuu"},
 };
 static_assert([] {
     uint32_t id = kCapOpMin;
@@ -1974,6 +1984,8 @@ inline constexpr CapExtent cap_extent(uint32_t op_id, std::string_view sig, size
     if (op_id == kOpGpuDispatchPtx && k == 2) return {.len = 3, .shift = 4u};   // u64[2] (kind, val) arg records (16 B each)
     if (op_id == kOpIoRingWait && k == 1) return {.len = 2, .shift = 4u};       // u64[2] (tag, bytes_or_err) completion events (16 B each)
     if ((op_id == kOpAtomicAdd || op_id == kOpAtomicCas) && k == 0) return {.off = 1, .fixed = 8};  // aligned u64 at byte off
+    if ((op_id == kOpFfiCallEx || op_id == kOpFfiCallPtr) && k == 1) return {.len = 2, .shift = 3u};  // u64[argc] args (8 B each)
+    if (op_id == kOpFfiRegionPtr && k == 0) return {.off = 1, .len = 2};  // checked slice [byte_off, byte_off + byte_len)
     if (c == 'r' || c == 'w') return {.off = int(k) + 1, .len = int(k) + 2};
     return {.len = int(k) + 1, .shift = (op_id == kOpNetResolve && k == 2) || op_id == kOpHalIrqStats ? 3u : 0u};
 }
@@ -2119,6 +2131,8 @@ inline constexpr uint64_t kGpuMaxArgs = 16;
 inline constexpr uint64_t kFfiLibSlots = 16;
 inline constexpr uint64_t kFfiSymSlots = 64;
 inline constexpr uint64_t kFfiSymNameMax = 256;
+inline constexpr uint64_t kFfiMaxArgs = 12;
+inline constexpr uint64_t kFfiCallbackModes = 4;
 inline constexpr uint64_t kProcPathMax = 4095;       // cap.proc_spawn: bytes of Exe
 inline constexpr uint64_t kProcPackMax = 28672;      // ... of ArgvPack and of EnvPack
 inline constexpr uint64_t kProcArgsMax = 255;        // ... argv[1..] / environment entries

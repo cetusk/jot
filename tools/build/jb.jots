@@ -940,7 +940,7 @@
     call.direct(jb_ext2_put2, Work, Out, %v16)
     %ff:u64 = bit.and(%s, 1024)
     %bf:bool = cmp.ne(%ff, 0)
-    %k15_f:u64 = const.u64(15)
+    %k15_f:u64 = const.u64(255)
     %v48:u64 = select.scalar(%bf, %k15_f, %k0)
     call.direct(jb_ext2_put2, Work, Out, %v48)
   }

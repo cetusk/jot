@@ -23,6 +23,7 @@
 #include <dlfcn.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #endif
 
@@ -124,11 +125,12 @@ struct MmapView {
 // Native Window + Pixel Framebuffer + Input Events + PCM Audio (cap.win_*)
 // =====================================================================================
 inline constexpr uint64_t kWinEvKeyDown = 1, kWinEvKeyUp = 2, kWinEvMouseMove = 3, kWinEvMouseDown = 4, kWinEvMouseUp = 5,
-                          kWinEvQuit = 6;
+                          kWinEvQuit = 6, kWinEvChar = 7, kWinEvMouseWheel = 8, kWinEvResize = 9;
 
 struct NativeWindow {
     bool used = false;
     bool headless = true;
+    bool pace_audio = false;
     bool closed = false;
     uint64_t gen = 1;
     uint32_t width = 0, height = 0;
@@ -141,8 +143,34 @@ struct NativeWindow {
 #ifdef _WIN32
     HMODULE user32 = nullptr;
     HMODULE gdi32 = nullptr;
+    HMODULE winmm = nullptr;
     HWND hwnd = nullptr;
     HDC hdc = nullptr;
+    void* hwo = nullptr;  // HWAVEOUT (loaded dynamically from winmm.dll)
+    struct WaveFmtEx {
+        uint16_t format_tag, channels;
+        uint32_t samples_per_sec, avg_bytes_per_sec;
+        uint16_t block_align, bits_per_sample, cb_size;
+    };
+    struct WaveHdr {
+        const char* data;
+        uint32_t buf_len, bytes_rec;
+        uintptr_t user;
+        uint32_t flags, loops;
+        void* next;
+        uintptr_t reserved;
+    };
+    using FnWaveOutOpen = uint32_t(WINAPI*)(void**, uint32_t, const WaveFmtEx*, uintptr_t, uintptr_t, uint32_t);
+    using FnWaveOutPrepare = uint32_t(WINAPI*)(void*, WaveHdr*, uint32_t);
+    using FnWaveOutWrite = uint32_t(WINAPI*)(void*, WaveHdr*, uint32_t);
+    using FnWaveOutUnprepare = uint32_t(WINAPI*)(void*, WaveHdr*, uint32_t);
+    using FnWaveOutClose = uint32_t(WINAPI*)(void*);
+    using FnGetKeyState = SHORT(WINAPI*)(int);
+    FnWaveOutOpen pWaveOutOpen = nullptr;
+    FnWaveOutPrepare pWaveOutPrepare = nullptr;
+    FnWaveOutWrite pWaveOutWrite = nullptr;
+    FnWaveOutUnprepare pWaveOutUnprepare = nullptr;
+    FnWaveOutClose pWaveOutClose = nullptr;
     using FnDefWindowProcW = LRESULT(WINAPI*)(HWND, UINT, WPARAM, LPARAM);
     using FnRegisterClassExW = ATOM(WINAPI*)(const WNDCLASSEXW*);
     using FnCreateWindowExW = HWND(WINAPI*)(DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID);
@@ -175,16 +203,38 @@ struct NativeWindow {
             const auto push = [&](uint64_t t, uint64_t c, uint64_t x, uint64_t y) {
                 if (self->events.size() < 256) self->events.push_back({t, c, x, y});
             };
+            const auto get_mods = [&]() -> uint64_t {
+                auto pKey = u32 ? reinterpret_cast<FnGetKeyState>(reinterpret_cast<void*>(GetProcAddress(u32, "GetKeyState"))) : nullptr;
+                if (!pKey) return 0;
+                uint64_t m = 0;
+                if ((pKey(VK_SHIFT) & 0x8000) != 0) m |= 1u;
+                if ((pKey(VK_CONTROL) & 0x8000) != 0) m |= 2u;
+                if ((pKey(VK_MENU) & 0x8000) != 0) m |= 4u;
+                return m;
+            };
             switch (msg) {
                 case WM_CLOSE:
                     self->closed = true;
                     push(kWinEvQuit, 0, 0, 0);
                     return 0;
-                case WM_KEYDOWN: push(kWinEvKeyDown, uint64_t(wp), 0, 0); return 0;
-                case WM_KEYUP: push(kWinEvKeyUp, uint64_t(wp), 0, 0); return 0;
+                case WM_KEYDOWN: push(kWinEvKeyDown, uint64_t(wp), get_mods(), 0); return 0;
+                case WM_KEYUP: push(kWinEvKeyUp, uint64_t(wp), get_mods(), 0); return 0;
+                case WM_CHAR: push(kWinEvChar, uint64_t(wp), get_mods(), 0); return 0;
                 case WM_MOUSEMOVE: push(kWinEvMouseMove, uint64_t(wp), uint64_t(int16_t(LOWORD(lp))), uint64_t(int16_t(HIWORD(lp)))); return 0;
                 case WM_LBUTTONDOWN: push(kWinEvMouseDown, 1, uint64_t(int16_t(LOWORD(lp))), uint64_t(int16_t(HIWORD(lp)))); return 0;
                 case WM_LBUTTONUP: push(kWinEvMouseUp, 1, uint64_t(int16_t(LOWORD(lp))), uint64_t(int16_t(HIWORD(lp)))); return 0;
+                case WM_RBUTTONDOWN: push(kWinEvMouseDown, 2, uint64_t(int16_t(LOWORD(lp))), uint64_t(int16_t(HIWORD(lp)))); return 0;
+                case WM_RBUTTONUP: push(kWinEvMouseUp, 2, uint64_t(int16_t(LOWORD(lp))), uint64_t(int16_t(HIWORD(lp)))); return 0;
+                case WM_MBUTTONDOWN: push(kWinEvMouseDown, 3, uint64_t(int16_t(LOWORD(lp))), uint64_t(int16_t(HIWORD(lp)))); return 0;
+                case WM_MBUTTONUP: push(kWinEvMouseUp, 3, uint64_t(int16_t(LOWORD(lp))), uint64_t(int16_t(HIWORD(lp)))); return 0;
+                case WM_MOUSEWHEEL: {
+                    const int16_t delta = static_cast<int16_t>(HIWORD(wp));
+                    push(kWinEvMouseWheel, uint64_t(int64_t(delta)), uint64_t(int16_t(LOWORD(lp))), uint64_t(int16_t(HIWORD(lp))));
+                    return 0;
+                }
+                case WM_SIZE:
+                    push(kWinEvResize, uint64_t(LOWORD(lp)), uint64_t(HIWORD(lp)), 0);
+                    return 0;
                 default: break;
             }
         }
@@ -195,23 +245,34 @@ struct NativeWindow {
     void* x11_dpy = nullptr;
     unsigned long x11_win = 0;
     void* x11_gc = nullptr;
+    void* alsa_lib = nullptr;
+    void* alsa_pcm = nullptr;
     using FnXOpenDisplay = void* (*)(const char*);
     using FnXCloseDisplay = int (*)(void*);
     using FnXDefaultScreen = int (*)(void*);
     using FnXRootWindow = unsigned long (*)(void*, int);
     using FnXCreateSimpleWindow = unsigned long (*)(void*, unsigned long, int, int, unsigned int, unsigned int, unsigned int, unsigned long, unsigned long);
     using FnXStoreName = int (*)(void*, unsigned long, const char*);
+    using FnXSelectInput = int (*)(void*, unsigned long, long);
     using FnXMapWindow = int (*)(void*, unsigned long);
     using FnXDestroyWindow = int (*)(void*, unsigned long);
     using FnXDefaultGC = void* (*)(void*, int);
     using FnXFlush = int (*)(void*);
     using FnXPending = int (*)(void*);
     using FnXNextEvent = int (*)(void*, void*);
+    using FnAlsaOpen = int (*)(void**, const char*, int, int);
+    using FnAlsaSetParams = int (*)(void*, int, int, unsigned int, unsigned int, int, unsigned int);
+    using FnAlsaWritei = long (*)(void*, const void*, unsigned long);
+    using FnAlsaPrepare = int (*)(void*);
+    using FnAlsaClose = int (*)(void*);
     FnXCloseDisplay pXCloseDisplay = nullptr;
     FnXDestroyWindow pXDestroyWindow = nullptr;
     FnXFlush pXFlush = nullptr;
     FnXPending pXPending = nullptr;
     FnXNextEvent pXNextEvent = nullptr;
+    FnAlsaWritei pAlsaWritei = nullptr;
+    FnAlsaPrepare pAlsaPrepare = nullptr;
+    FnAlsaClose pAlsaClose = nullptr;
 #endif
 
     NativeWindow() = default;
@@ -227,7 +288,15 @@ struct NativeWindow {
         }
         width = w;
         height = h;
-        headless = (flags & 1u) != 0;
+        bool env_hl = false;
+#ifdef _WIN32
+        char hl_buf[16]{};
+        if (GetEnvironmentVariableA("JOT_HEADLESS", hl_buf, sizeof(hl_buf)) > 0 && hl_buf[0] == '1') env_hl = true;
+#else
+        if (const char* p = std::getenv("JOT_HEADLESS"); p != nullptr && p[0] == '1') env_hl = true;
+#endif
+        headless = ((flags & 1u) != 0) || env_hl;
+        pace_audio = (flags & 2u) != 0;
         closed = false;
         frames = 0;
         last_frame_hash = 0;
@@ -296,6 +365,7 @@ struct NativeWindow {
                     auto pRoot = reinterpret_cast<FnXRootWindow>(::dlsym(x11_lib, "XRootWindow"));
                     auto pCreate = reinterpret_cast<FnXCreateSimpleWindow>(::dlsym(x11_lib, "XCreateSimpleWindow"));
                     auto pName = reinterpret_cast<FnXStoreName>(::dlsym(x11_lib, "XStoreName"));
+                    auto pSel = reinterpret_cast<FnXSelectInput>(::dlsym(x11_lib, "XSelectInput"));
                     auto pMap = reinterpret_cast<FnXMapWindow>(::dlsym(x11_lib, "XMapWindow"));
                     pXDestroyWindow = reinterpret_cast<FnXDestroyWindow>(::dlsym(x11_lib, "XDestroyWindow"));
                     auto pGc = reinterpret_cast<FnXDefaultGC>(::dlsym(x11_lib, "XDefaultGC"));
@@ -310,6 +380,10 @@ struct NativeWindow {
                             if (pName) {
                                 std::string t(title);
                                 pName(x11_dpy, x11_win, t.c_str());
+                            }
+                            if (pSel) {
+                                // KeyPress(1)|KeyRelease(2)|ButtonPress(4)|ButtonRelease(8)|PointerMotion(64)|StructureNotify(131072)
+                                pSel(x11_dpy, x11_win, 1L | 2L | 4L | 8L | 64L | 131072L);
                             }
                             x11_gc = pGc(x11_dpy, scr);
                             pMap(x11_dpy, x11_win);
@@ -371,7 +445,43 @@ struct NativeWindow {
         if (!headless && x11_dpy && pXPending && pXNextEvent) {
             alignas(8) uint8_t ev_buf[256]{};
             int budget = 64;
-            while (budget-- > 0 && pXPending(x11_dpy) > 0) pXNextEvent(x11_dpy, ev_buf);
+            while (budget-- > 0 && pXPending(x11_dpy) > 0) {
+                pXNextEvent(x11_dpy, ev_buf);
+                int32_t etype = 0;
+                std::memcpy(&etype, ev_buf, sizeof(etype));
+                const auto push = [&](uint64_t t, uint64_t c, uint64_t x, uint64_t y) {
+                    if (events.size() < 256) events.push_back({t, c, x, y});
+                };
+                // X11 64-bit event offsets: x/y at +64/+68 (int32), state at +80 (uint32), keycode/button at +84 (uint32)
+                int32_t ex = 0, ey = 0;
+                uint32_t estate = 0, ecode = 0;
+                std::memcpy(&ex, ev_buf + 64, 4);
+                std::memcpy(&ey, ev_buf + 68, 4);
+                std::memcpy(&estate, ev_buf + 80, 4);
+                std::memcpy(&ecode, ev_buf + 84, 4);
+                const uint64_t mods = ((estate & 1u) ? 1u : 0u) | ((estate & 4u) ? 2u : 0u) | ((estate & 8u) ? 4u : 0u);
+                if (etype == 2) {  // KeyPress
+                    push(kWinEvKeyDown, ecode, mods, 0);
+                } else if (etype == 3) {  // KeyRelease
+                    push(kWinEvKeyUp, ecode, mods, 0);
+                } else if (etype == 4) {  // ButtonPress
+                    if (ecode == 4) push(kWinEvMouseWheel, uint64_t(int64_t(120)), uint64_t(ex), uint64_t(ey));
+                    else if (ecode == 5) push(kWinEvMouseWheel, uint64_t(int64_t(-120)), uint64_t(ex), uint64_t(ey));
+                    else push(kWinEvMouseDown, ecode, uint64_t(ex), uint64_t(ey));
+                } else if (etype == 5) {  // ButtonRelease
+                    if (ecode != 4 && ecode != 5) push(kWinEvMouseUp, ecode, uint64_t(ex), uint64_t(ey));
+                } else if (etype == 6) {  // MotionNotify
+                    push(kWinEvMouseMove, estate, uint64_t(ex), uint64_t(ey));
+                } else if (etype == 22) {  // ConfigureNotify: width at +56, height at +60
+                    int32_t cw = 0, ch = 0;
+                    std::memcpy(&cw, ev_buf + 56, 4);
+                    std::memcpy(&ch, ev_buf + 60, 4);
+                    push(kWinEvResize, uint64_t(cw > 0 ? cw : 0), uint64_t(ch > 0 ? ch : 0), 0);
+                } else if (etype == 33) {  // ClientMessage (WM_DELETE_WINDOW)
+                    closed = true;
+                    push(kWinEvQuit, 0, 0, 0);
+                }
+            }
         }
 #endif
         if (!events.empty()) {
@@ -383,13 +493,101 @@ struct NativeWindow {
         return closed ? 2 : 0;
     }
 
-    uint64_t write_audio(const int16_t* /*samples*/, uint64_t count) noexcept {
+    uint64_t write_audio(const int16_t* samples, uint64_t count) noexcept {
         audio_samples += count;
+        if (count == 0) return 0;
+        bool played_hw = false;
+#ifdef _WIN32
+        if (!headless && samples != nullptr) {
+            if (!winmm) {
+                winmm = LoadLibraryA("winmm.dll");
+                if (winmm) {
+                    pWaveOutOpen = reinterpret_cast<FnWaveOutOpen>(reinterpret_cast<void*>(GetProcAddress(winmm, "waveOutOpen")));
+                    pWaveOutPrepare = reinterpret_cast<FnWaveOutPrepare>(reinterpret_cast<void*>(GetProcAddress(winmm, "waveOutPrepareHeader")));
+                    pWaveOutWrite = reinterpret_cast<FnWaveOutWrite>(reinterpret_cast<void*>(GetProcAddress(winmm, "waveOutWrite")));
+                    pWaveOutUnprepare = reinterpret_cast<FnWaveOutUnprepare>(reinterpret_cast<void*>(GetProcAddress(winmm, "waveOutUnprepareHeader")));
+                    pWaveOutClose = reinterpret_cast<FnWaveOutClose>(reinterpret_cast<void*>(GetProcAddress(winmm, "waveOutClose")));
+                }
+            }
+            if (!hwo && pWaveOutOpen && pWaveOutPrepare && pWaveOutWrite && pWaveOutUnprepare && pWaveOutClose) {
+                WaveFmtEx fmt{1, 1, 48000, 96000, 2, 16, 0};
+                if (pWaveOutOpen(&hwo, UINT_MAX /* WAVE_MAPPER */, &fmt, 0, 0, 0) != 0) hwo = nullptr;
+            }
+            if (hwo && pWaveOutPrepare && pWaveOutWrite && pWaveOutUnprepare) {
+                const uint32_t nbytes = uint32_t(std::min<uint64_t>(count, 1048576ULL) * 2ULL);
+                WaveHdr hdr{};
+                hdr.data = reinterpret_cast<const char*>(samples);
+                hdr.buf_len = nbytes;
+                if (pWaveOutPrepare(hwo, &hdr, sizeof(hdr)) == 0) {
+                    if (pWaveOutWrite(hwo, &hdr, sizeof(hdr)) == 0) {
+                        const uint32_t max_ms = uint32_t(std::min<uint64_t>((count * 1000ULL) / 48000ULL + 500ULL, 10000ULL));
+                        for (uint32_t waited = 0; waited < max_ms && (hdr.flags & 1u /* WHDR_DONE */) == 0; ++waited) {
+                            Sleep(1);
+                        }
+                        played_hw = true;
+                    }
+                    pWaveOutUnprepare(hwo, &hdr, sizeof(hdr));
+                }
+            }
+        }
+        if (!played_hw && (pace_audio || !headless)) {
+            const uint32_t ms = uint32_t(std::min<uint64_t>((count * 1000ULL) / 48000ULL, 5000ULL));
+            if (ms > 0) Sleep(ms);
+        }
+#else
+        if (!headless && samples != nullptr) {
+            if (!alsa_lib) {
+                alsa_lib = ::dlopen("libasound.so.2", RTLD_LAZY);
+                if (alsa_lib) {
+                    auto pOpen = reinterpret_cast<FnAlsaOpen>(::dlsym(alsa_lib, "snd_pcm_open"));
+                    auto pSet = reinterpret_cast<FnAlsaSetParams>(::dlsym(alsa_lib, "snd_pcm_set_params"));
+                    pAlsaWritei = reinterpret_cast<FnAlsaWritei>(::dlsym(alsa_lib, "snd_pcm_writei"));
+                    pAlsaPrepare = reinterpret_cast<FnAlsaPrepare>(::dlsym(alsa_lib, "snd_pcm_prepare"));
+                    pAlsaClose = reinterpret_cast<FnAlsaClose>(::dlsym(alsa_lib, "snd_pcm_close"));
+                    if (pOpen && pSet && pAlsaWritei && pAlsaClose) {
+                        // SND_PCM_STREAM_PLAYBACK=0, SND_PCM_FORMAT_S16_LE=2, SND_PCM_ACCESS_RW_INTERLEAVED=3
+                        if (pOpen(&alsa_pcm, "default", 0, 0) == 0) {
+                            if (pSet(alsa_pcm, 2, 3, 1, 48000, 1, 50000) != 0) {
+                                pAlsaClose(alsa_pcm);
+                                alsa_pcm = nullptr;
+                            }
+                        } else {
+                            alsa_pcm = nullptr;
+                        }
+                    }
+                }
+            }
+            if (alsa_pcm && pAlsaWritei) {
+                long r = pAlsaWritei(alsa_pcm, samples, static_cast<unsigned long>(count));
+                if (r < 0 && pAlsaPrepare) {
+                    pAlsaPrepare(alsa_pcm);
+                    r = pAlsaWritei(alsa_pcm, samples, static_cast<unsigned long>(count));
+                }
+                if (r >= 0) played_hw = true;
+            }
+        }
+        if (!played_hw && (pace_audio || !headless)) {
+            const uint64_t ms = std::min<uint64_t>((count * 1000ULL) / 48000ULL, 5000ULL);
+            if (ms > 0) {
+                struct timespec ts{time_t(ms / 1000ULL), long((ms % 1000ULL) * 1000000ULL)};
+                (void)::nanosleep(&ts, nullptr);
+            }
+        }
+#endif
         return count;
     }
 
     void close() noexcept {
 #ifdef _WIN32
+        if (hwo && pWaveOutClose) pWaveOutClose(hwo);
+        hwo = nullptr;
+        if (winmm) FreeLibrary(winmm);
+        winmm = nullptr;
+        pWaveOutOpen = nullptr;
+        pWaveOutPrepare = nullptr;
+        pWaveOutWrite = nullptr;
+        pWaveOutUnprepare = nullptr;
+        pWaveOutClose = nullptr;
         if (hdc && hwnd && pReleaseDC) pReleaseDC(hwnd, hdc);
         if (hwnd && pDestroyWindow) pDestroyWindow(hwnd);
         hwnd = nullptr;
@@ -399,6 +597,13 @@ struct NativeWindow {
         gdi32 = nullptr;
         user32 = nullptr;
 #else
+        if (alsa_pcm && pAlsaClose) pAlsaClose(alsa_pcm);
+        alsa_pcm = nullptr;
+        if (alsa_lib) ::dlclose(alsa_lib);
+        alsa_lib = nullptr;
+        pAlsaWritei = nullptr;
+        pAlsaPrepare = nullptr;
+        pAlsaClose = nullptr;
         if (x11_dpy) {
             if (x11_win && pXDestroyWindow) pXDestroyWindow(x11_dpy, x11_win);
             if (pXCloseDisplay) pXCloseDisplay(x11_dpy);
@@ -414,6 +619,7 @@ struct NativeWindow {
         width = height = 0;
         closed = false;
         headless = true;
+        pace_audio = false;
         if (used) {
             used = false;
             ++gen;

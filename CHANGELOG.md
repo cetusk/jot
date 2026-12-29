@@ -6,6 +6,28 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.4.12] - 2026-12-29 — Stage E2: Rich Native GUI/Audio, `jothybrid` `win`/`mmap`/`atomic` & Practical External FFI (`A-2`, `A-3`)
+
+`v0.4.12` completes Stage E2 of the `JOT_FEEDBACK_V049.md` roadmap (**`A-2`** full native window input events, real-time OS PCM audio playback & pacing, pure-`.jots` `jothybrid` verification of `win`/`mmap`/`atomic`, and official example parity; **`A-3`** practical external C ABI FFI with 12 mixed int/`f64`/pointer arguments, bounds-checked region pointers, C ABI callback trampolines, and function-pointer calls), preserving cross-OS Stage 1 fixed-point parity and Minimal TCB / `JOT-HYBRID/8` soundness.
+
+### Highlights
+
+- **`A-2` Rich Native GUI/Audio, `jothybrid` `win`/`mmap`/`atomic` & Official Samples**:
+  - Extended `cap.win_*` across both Stage 0 (`src/jot_cap_native.hpp`) and standalone zero-libc AOT (`src/jot_aot_exe_runtime.hpp`, regenerated `DISPATCH_EXT2_{WIN,LINUX}` in `tools/build/emit_exe.jots`) with 9 input event kinds (`KeyDown`, `KeyUp`, `MouseMove`, `MouseDown` L/R/M, `MouseUp`, `Quit`, `Char` via `WM_CHAR`/`TranslateMessage`, `MouseWheel`, `Resize` + Shift/Ctrl/Alt modifiers) and real OS 48 kHz 16-bit mono PCM audio playback (Windows lazy `winmm.dll` `waveOut*`, Linux lazy `libasound.so.2` ALSA `snd_pcm_*`) with deterministic real-time pacing (`flags & 2`, Win32 `Sleep` / Linux `SYS_nanosleep` while keeping `flags == 1` headless fast).
+  - Extended pure-`.jots` `jothybrid` (`tools/hybrid/{bin_extract,x64_dec,tier1_emu,tier2_smt}.jots`) to verify `win` (`1<<18`, ops `72..76`), `mmap` (`1<<19`, ops `77..80`), `gpu` (`1<<20`), `atomic` (`kCapParallel`, ops `81..82`), and FFI ops `107..110` across all 3 tiers (Tier 1 differential, Tier 2 QF_BV capability proofs, Tier 3 CFG/loop termination) while rejecting missing/tampered `@cap.grant(...)` headers.
+  - Added `cast.bf16_to_f32` / `cast.f32_to_bf16` codegen (`gen_bf16` in `tools/build/codegen_x64.jots`) so pure `jotbuild` compiles `examples/app_standalone_bf16_mmap.jots` end-to-end; verified all 5 official examples (`app_standalone_desktop`, `app_standalone_bf16_mmap`, `app_stdlib_pack`, `app_native_desktop`, `app_native_llm`).
+- **`A-3` Practical External C ABI FFI (`CapOpId 107..110`, Explicit Untrusted Boundary)**:
+  - Added 4 new FFI capability ops across Stage 0 (`src/jot_ir.hpp`, `src/jot_aot_emit.hpp`, `src/jot_cap_io.hpp`, `src/jot_hybrid_verify.hpp`, `src/jot_aot_exe_runtime.hpp`) and pure-`.jots` toolchain (`tools/verify/{vlib,verify_ir,sat_smt}.jots`, `tools/hybrid/`, `tools/build/{lexer,emit_exe,jb}.jots`):
+    - `cap.ffi_call_ex(sym, Args, argc, fp_mask)` & `cap.ffi_call_ptr(fn_ptr, Args, argc, fp_mask)`: up to 12 mixed integer/`f64` XMM/pointer arguments (Win64 + SysV AMD64) and optional `f64` XMM return (`fp_mask >> 63`), plus standalone zero-libc Win64 AOT dispatch.
+    - `cap.ffi_region_ptr(Reg, byte_off, byte_len)`: strict writable bounds-checked pointer extraction (including empty-slice region validation + static bit-precise SMT slice bounds verification in both Stage 0 and pure `jotverify`).
+    - `cap.ffi_callback_addr(mode)`: 4 certified C ABI callback trampolines (`0: cmp_i64_asc`, `1: cmp_i64_desc`, `2: cb_add2`, `3: cb_store_ctx`) usable directly with OS `qsort` and callback-driven C APIs.
+  - Fixed a real soundness gap caught by Suite 109 in `tools/verify/sat_smt.jots` (stale `VL_TEXT` upper bound `22294 -> 23385` and unconditional SMT slice bounds queries for `'r'`/`'w'` signatures including `cap.ffi_region_ptr`).
+- **Adversarial Suite 109 (`kTotalSuites = 109`)**:
+  - Added **Suite 109** (`tests/jot_tests_phase7.cpp`: 31 checks Win / 28 checks Linux covering all 9 window events, headless vs paced PCM audio in Stage 0 and standalone AOT, pure `jothybrid` on `win`/`mmap`/`atomic` + missing-cap tamper rejection, all 5 official examples, and live OS `pow`/`snprintf`/`qsort`/callback/`ffi_call_ptr`/static OOB rejection across Stage 0 + standalone pure-`.jots` `pe-exe`).
+  - Verified on Windows MSVC (`/W4 /WX`, 0 warnings) and Linux WSL2 GCC 14.3 (`-Wall -Wextra -Werror`, 0 warnings, Suites 109/108/105/99/57 PASS, `bootstrap_pure.sh` **76/76 PASS**, bit-identical cross-OS Stage 1 fixed points).
+
+---
+
 ## [v0.4.11] - 2026-12-29 — Stage E1: Scale Limits, Multi-Unit Linked Exe & All 32 Stdlib Modules Green (`A-1`, `A-4`)
 
 `v0.4.11` completes Stage E1 of the `JOT_FEEDBACK_V049.md` roadmap (**`A-1`** scale limits & multi-unit `.jotg` single-executable builds, **`A-4`** all 31 hosted `lib/*.jots` modules verified with 0 deferred + `net_baremetal` fixed + auto-relative `<exe_dir>/lib/` + `vfont`/`gfx2d` fixes), keeping `stage1/` untouched to preserve cross-OS Stage 1 fixed-point parity and Linux Peak RSS budgets, and without relaxing any Minimal TCB or `JOT-HYBRID/8` obligation.

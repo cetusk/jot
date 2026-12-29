@@ -6,6 +6,28 @@
 
 ---
 
+## [v0.4.12] - 2026-12-29 — Stage E2: ネイティブ GUI/音声拡充・`jothybrid` `win`/`mmap`/`atomic` 対応・実用外部 FFI（`A-2`, `A-3`）
+
+`v0.4.12` では `JOT_FEEDBACK_V049.md` ロードマップの Stage E2（**`A-2`** 9 種ネイティブ入力イベント・リアルタイム OS PCM 音声再生＆ペーシング・純 `.jots` `jothybrid` の `win`/`mmap`/`atomic` 検証・公式サンプル全対応、**`A-3`** 12 引数混合型 FFI・境界検査付きリージョンポインタ・C ABI コールバック・関数ポインタ呼び出し）を完遂しました。Stage 1 クロス OS 不動点および Minimal TCB / `JOT-HYBRID/8` の厳格基準を一切緩和していません。
+
+### 主な変更点
+
+- **`A-2` リッチ GUI/音声・`jothybrid` の `win`/`mmap`/`atomic` 検証・公式サンプル全対応**:
+  - `cap.win_*` を Stage 0（`src/jot_cap_native.hpp`）およびスタンドアロン零 libc AOT（`src/jot_aot_exe_runtime.hpp`、`tools/build/emit_exe.jots` の `DISPATCH_EXT2_{WIN,LINUX}` 再生成）の双方で拡張：9 種入力イベント（`KeyDown`/`KeyUp`/`MouseMove`/`MouseDown`(L/R/M)/`MouseUp`/`Quit`/`Char`(`WM_CHAR`+`TranslateMessage`)/`MouseWheel`/`Resize`＋Shift/Ctrl/Alt 修飾キー）および 48 kHz 16-bit モノラル実 OS 音声再生（Windows 遅延ロード `winmm.dll` `waveOut*`、Linux 遅延ロード `libasound.so.2` ALSA `snd_pcm_*`）＋決定論リアルタイムペーシング（`flags & 2`、Win32 `Sleep` / Linux `SYS_nanosleep`、`flags == 1` ヘッドレス高速維持）。
+  - 純 `.jots` `jothybrid`（`tools/hybrid/{bin_extract,x64_dec,tier1_emu,tier2_smt}.jots`）に `win`（`1<<18`, ops `72..76`）・`mmap`（`1<<19`, ops `77..80`）・`gpu`（`1<<20`）・`atomic`（`kCapParallel`, ops `81..82`）・FFI 拡張 ops `107..110` を全 3 層（Tier 1 差分・Tier 2 QF_BV 権限証明・Tier 3 CFG/停止性）へ統合し、未付与・改ざん `@cap.grant` を確実に拒否。
+  - `tools/build/codegen_x64.jots` に `cast.bf16_to_f32` / `cast.f32_to_bf16`（`gen_bf16`）を実装し、`examples/app_standalone_bf16_mmap.jots` を純 `jotbuild` でエンドツーエンド生成・実行可能化。公式 5 サンプル（`app_standalone_desktop`, `app_standalone_bf16_mmap`, `app_stdlib_pack`, `app_native_desktop`, `app_native_llm`）すべてを検証。
+- **`A-3` 実用外部 C ABI FFI（`CapOpId 107..110`・明示的アンタラスト境界）**:
+  - Stage 0（`src/{jot_ir,jot_aot_emit,jot_cap_io,jot_hybrid_verify,jot_aot_exe_runtime}.hpp`）および純 `.jots` ツール群（`tools/verify/{vlib,verify_ir,sat_smt}.jots`, `tools/hybrid/`, `tools/build/{lexer,emit_exe,jb}.jots`）へ 4 命令を追加：
+    - `cap.ffi_call_ex(sym, Args, argc, fp_mask)` / `cap.ffi_call_ptr(fn_ptr, Args, argc, fp_mask)`：最大 12 引数の整数/`f64` XMM/ポインタ混在呼び出し（Win64 + SysV AMD64）および `f64` XMM 戻り値（`fp_mask >> 63`）＋スタンドアロン零 libc Win64 AOT ディスパッチ。
+    - `cap.ffi_region_ptr(Reg, byte_off, byte_len)`：書込み可能リージョン境界検査付き生ポインタ抽出（空スライス時の領域帰属検証＋Stage 0・純 `jotverify` 双方でのビット精密 SMT スライス境界証明）。
+    - `cap.ffi_callback_addr(mode)`：OS の `qsort` 等へ直接渡せる認定 C ABI トランポリン 4 種（`0: cmp_i64_asc`, `1: cmp_i64_desc`, `2: cb_add2`, `3: cb_store_ctx`）。
+  - Suite 109 で捕捉した `tools/verify/sat_smt.jots` の実健全性ギャップ（`VL_TEXT` 上限 `22294 -> 23385` 残存および `'r'`/`'w'` スライス署名に対する無条件 SMT 境界クエリ発行）を根本修正。
+- **敵対的 Suite 109（全 109 スイート）**:
+  - **Suite 109**（Windows 31 項目・Linux 28 項目：9 種ウィンドウイベント、Stage 0 / スタンドアロン AOT リアルタイム音声ペーシング、純 `jothybrid` の `win`/`mmap`/`atomic` 検証＆権限改ざん拒否、公式 5 サンプル、実 OS `pow`/`snprintf`/`qsort`/コールバック/`ffi_call_ptr`/静的 OOB 拒否＋純 `.jots` スタンドアロン FFI `pe-exe` 実行）を追加。
+  - Windows MSVC（`/W4 /WX` 警告 0）および Linux WSL2 GCC 14.3（`-Wall -Wextra -Werror` 警告 0・Suites 109/108/105/99/57 PASS・`bootstrap_pure.sh` **76/76 PASS**・クロス OS Stage 1 不動点一致）を確認。
+
+---
+
 ## [v0.4.11] - 2026-12-29 — Stage E1: スケール上限拡張・マルチユニット `.jotg` 単一バイナリ結合・全 32 標準ライブラリ検証合格（`A-1`, `A-4`）
 
 `v0.4.11` では `JOT_FEEDBACK_V049.md` ロードマップの Stage E1（**`A-1`** スケール上限＆マルチユニット `.jotg` 単一実行ファイルビルド、**`A-4`** ホスト向け `lib/*.jots` 全 31 モジュール 0-deferred 合格＋`net_baremetal` 修正＋`<exe_dir>/lib/` 自動解決＋`vfont`/`gfx2d` 修正）を完遂しました。`stage1/` は無変更のまま維持し、クロス OS 不動点および Linux Peak RSS 予算を完全保持しています。
