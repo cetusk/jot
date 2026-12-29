@@ -6,6 +6,22 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.4.4] - 2026-12-29 — Generic Pure-`.jots` GPU Structured Control Flow, Shared Memory & Loops (`jotc_spirv` + `jotc_ptx`)
+
+`v0.4.4` elevates the pure-`.jots` Vulkan SPIR-V 1.3 compiler (`tools/jotc_spirv.jots`) to full parity with pure-`.jots` `jotc_ptx` on structured GPU kernels: arbitrary unseen `@wave` kernels combining `gpu.block(BX, 1, 1)`, workgroup shared memory (`gpu.shared` + `shared.load/store`), uniform `gpu.barrier()`, nested value-yielding `wave.if`/`wave.else`, and bounded `wave.for ... iter(...)` loops now lower generically to `JOT-SPIRV-CERT/1`-verified SPIR-V 1.3 and `JOT-PTX-CERT/1`-verified PTX with bit-exact 3-way 0-ULP parity (CPU == SPIR-V 1.3 == PTX, zero GPU execution).
+
+### Highlights
+
+- **Generic Structured GPU Lowering in Pure-`.jots` `tools/jotc_spirv.jots`**:
+  - Parses `@topology` `gpu.block(BX, 1, 1)` and `gpu.shared(Name, f32, K)` declarations, automatically emitting `OpExecutionMode LocalSize BX 1 1`, `OpTypeArray`/`OpTypePointer Workgroup`/`OpVariable Workgroup` (bound into `OpEntryPoint`), and PushConstant scalar parameter bindings.
+  - Added single-pass structured control-flow & integer/float lowering (`spv_parse_struct_line`, `spv_parse_struct_assign`, `spv_parse_struct_for`, `spv_emit_struct_hdr`, `spv_emit_struct_op`): `gpu.tid_x/bid_x/bdim_x`, integer ALU/bitwise (`iadd`/`isub`/`imul`/`bit.*`), typed `cmp.*` (`OpFOrd*` vs `OpU*`/`OpI*`), `shared.load/store`, `gpu.barrier` (`OpControlBarrier Workgroup`), nested `wave.if`/`wave.else` (`OpSelectionMerge` + Function-scope slots), and bounded `wave.for ... iter(...)` (`OpLoopMerge` + `OpBranchConditional`), while preserving the straight-line elementwise path untouched.
+  - Verified `tools/jotc_spirv.jots` itself under Stage 0 `JOT-CERT/6` + `JOT-HYBRID/8` (6,326/6,326 SMT bounds witnesses proved) and pure-`.jots` `jotc2` self-compilation.
+- **Unseen Structured Kernel & Adversarial Suite 101 (`kTotalSuites = 101`)**:
+  - Added **`kernels/gpu_custom_loop_shared_f32.jots`** (3 SSBOs, `gpu.shared(Tile, f32, 32)`, nested `wave.if`/`wave.else` with `f32` `cmp.gt`, `gpu.barrier()`, `wave.for 0..32 iter(%acc)`).
+  - Added **Suite 101** (`tests/jot_tests_phase7.cpp`) proving 3-way 0-ULP parity (CPU C++ reference == pure-`.jots` `jotc_spirv` via `emulate_spirv_compute` == pure-`.jots` `jotc_ptx` via `emulate_ptx_grid`) on BOTH `kernels/gpu_custom_loop_shared_f32.jots` AND a runtime-synthesized unseen kernel (`dyn_shared_weighted_f32.jots`, `block=16`, `shared=64 B`, `loop=16`, `cmp.lt`, `fsub`/`fmax`) with strictly zero GPU execution, plus Suite 98 regression check.
+
+---
+
 ## [v0.4.3] - 2026-12-29 — Practical Pure-`.jots` Stdlib (`regex`, `csv_toml`, `https_client`), Spec-Driven `jot migrate` & Multi-Node `jot build <graph.jotg>`
 
 `v0.4.3` expands the pure-`.jots` `@import` standard library to **29 modules** and adds end-to-end spec-driven migration scaffolding plus single-command compositional graph building in the unified pure-`.jots` `jot` driver.

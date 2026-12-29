@@ -3832,6 +3832,259 @@ static void test_phase_7_28_v043() {
                 passed);
 }
 
+// ============================================================================
+// Suite 101 (v0.4.4): Generic Pure-.jots GPU Compiler Structured Control Flow,
+// Workgroup Shared Memory (`gpu.shared` + `gpu.barrier`) & Bounded `wave.for`
+// Loops in `jotc_spirv` + `jotc_ptx` — 3-Way 0-ULP Parity (Zero GPU Execution)
+// ============================================================================
+static void test_phase_7_29_v044() {
+    using namespace jot;
+    auto& pt = PureToolsCache::get();
+    (void)pt.ensure_tool("jotc_spirv");
+    (void)pt.ensure_tool("jotc_ptx");
+    const fs::path& jot_bin = pt.ensure_unified_jot();
+    const fs::path work = pt.dir / "v044_work";
+    fs::create_directories(work);
+    unsigned passed = 0;
+
+    auto read_u32_words = [](const fs::path& p) -> std::vector<uint32_t> {
+        const std::string raw = read_text(p);
+        check(!raw.empty() && (raw.size() % 4) == 0, "SPIR-V file size not multiple of 4: " + p.string());
+        std::vector<uint32_t> w(raw.size() / 4);
+        std::memcpy(w.data(), raw.data(), raw.size());
+        return w;
+    };
+
+    // 1. Stage 0 JOT-CERT/6 + JOT-HYBRID/8 on updated pure-.jots tools/jotc_spirv.jots
+    {
+        const UnitIR ir = load_with_imports(repo_root() / "tools/jotc_spirv.jots");
+        check(verify_ir(ir).ok, "v0.4.4 verify_ir(tools/jotc_spirv.jots) failed");
+        const auto cu = compile_wave_unit(ir);
+        check(cu.has_value(), "v0.4.4 compile_wave_unit(tools/jotc_spirv.jots) failed");
+        const auto cert = certify_unit(ir, cu->kernel.code, cu->fn_spans);
+        check(cert.verified, "v0.4.4 JOT-CERT/6 failed on tools/jotc_spirv.jots");
+        const auto hv = verify_hybrid(ir, cu->kernel.code, cert);
+        check(hv.verified, "v0.4.4 JOT-HYBRID/8 failed on tools/jotc_spirv.jots");
+        ++passed;
+    }
+
+    // 2. Unseen structured kernel #1 (`kernels/gpu_custom_loop_shared_f32.jots`):
+    //    3 SSBOs + gpu.shared(Tile, f32, 32) + nested wave.if/else (f32 cmp.gt) +
+    //    gpu.barrier() + wave.for (k=0..32, iter acc) -> 3-way 0-ULP parity (CPU == SPIR-V == PTX).
+    {
+        const fs::path k_src = repo_root() / "kernels/gpu_custom_loop_shared_f32.jots";
+        const fs::path k_spv = work / "gpu_custom_loop_shared_f32.spv";
+        const fs::path k_ptx = work / "gpu_custom_loop_shared_f32.ptx";
+        auto [rs, os] = quote_run_cmd(
+            jot_bin.string(),
+            {"build", k_src.string(), "--arch", "spirv", "-o", k_spv.string(), "--json"});
+        check(rs == 0 && os.contains("\"verdict\":\"VERIFIED\"") &&
+              os.contains("\"barriers\":1") && os.contains("\"shared_bytes\":128"),
+              "v0.4.4 pure jot build --arch spirv failed: rc=" + std::to_string(rs) + " out=" + os);
+        auto [rp, op] = quote_run_cmd(
+            jot_bin.string(),
+            {"build", k_src.string(), "--arch", "ptx", "-o", k_ptx.string(), "--json"});
+        check(rp == 0 && fs::exists(k_ptx),
+              "v0.4.4 pure jot build --arch ptx failed: rc=" + std::to_string(rp) + " out=" + op);
+
+        const auto spv_words = read_u32_words(k_spv);
+        spirv::SpirvPolicy spol;
+        const auto scert = spirv::verify_spirv_kernel(spv_words, spol);
+        check(scert.verified && scert.binding_count == 3 && scert.barrier_count == 1 &&
+              scert.shared_bytes == 128 && scert.loop_count == 1 && scert.local_size[0] == 32,
+              "v0.4.4 Stage 0 JOT-SPIRV-CERT/1 rejected gpu_custom_loop_shared_f32");
+        const std::string ptx_txt = read_text(k_ptx);
+        const auto pcert = verify_ptx_kernel(ptx_txt);
+        check(pcert.verified, "v0.4.4 Stage 0 JOT-PTX-CERT/1 rejected gpu_custom_loop_shared_f32");
+
+        constexpr uint32_t kN = 115;  // 4 workgroups x 32 threads (partial 4th block tests tail guard)
+        std::vector<float> A(128, 0.0f), B(128, 0.0f);
+        std::vector<uint32_t> a_u(128, 0), b_u(128, 0), out_s(32, 0);
+        for (uint32_t i = 0; i < 128; ++i) {
+            A[i] = float(int(i % 9) - 4) * 0.5f;
+            B[i] = float(int((i * 3) % 7) - 3) * 0.5f;
+            a_u[i] = std::bit_cast<uint32_t>(A[i]);
+            b_u[i] = std::bit_cast<uint32_t>(B[i]);
+        }
+        std::vector<std::vector<uint32_t>> sbufs = {a_u, b_u, out_s};
+        const std::vector<uint32_t> push = {kN};
+        const auto semu = spirv::emulate_spirv_compute(spv_words, {4, 1, 1}, sbufs, push);
+        check(semu.ok, "v0.4.4 SPIR-V emulate failed on gpu_custom_loop_shared_f32: " + semu.error);
+
+        std::vector<float> out_p(32, 0.0f);
+        std::vector<PtxEmuArg> pargs = {
+            PtxEmuArg::u64(kN),
+            PtxEmuArg::region(std::span<const float>(A)),
+            PtxEmuArg::region(std::span<const float>(B)),
+            PtxEmuArg::region(std::span<float>(out_p)),
+        };
+        const auto pemu = emulate_ptx_grid(pcert, ptx_txt, PtxLaunchDims{{4, 1, 1}, {32, 1, 1}}, pargs);
+        check(pemu.ok, "v0.4.4 PTX emulate failed on gpu_custom_loop_shared_f32: " + pemu.message);
+
+        for (uint32_t bx = 0; bx < 4; ++bx) {
+            float ref = 0.0f;
+            for (uint32_t k = 0; k < 32; ++k) {
+                const uint32_t gid = bx * 32 + k;
+                float v = 0.0f;
+                if (gid < kN) {
+                    const float prod = A[gid] * B[gid];
+                    v = (prod > 0.0f) ? (prod + 0.5f) : 0.0f;
+                }
+                ref += v * 0.25f;
+            }
+            const uint32_t ref_bits = std::bit_cast<uint32_t>(ref);
+            const uint32_t spv_bits = sbufs[2][bx];
+            const uint32_t ptx_bits = std::bit_cast<uint32_t>(out_p[bx]);
+            check(spv_bits == ref_bits && ptx_bits == ref_bits,
+                  std::format("v0.4.4 gpu_custom_loop_shared_f32[bx={}] 3-way 0-ULP mismatch: ref=0x{:08x} spv=0x{:08x} ptx=0x{:08x}",
+                              bx, ref_bits, spv_bits, ptx_bits));
+        }
+        ++passed;
+    }
+
+    // 3. Anti-hardcoding runtime-synthesized unseen structured kernel #2 (`dyn_shared_weighted_f32.jots`):
+    //    DIFFERENT workgroup size (16), shared size (64 B), loop bound (16), cmp.lt, fsub + fmax!
+    {
+        const fs::path dyn_src = work / "dyn_shared_weighted_f32.jots";
+        const fs::path dyn_spv = work / "dyn_shared_weighted_f32.spv";
+        const fs::path dyn_ptx = work / "dyn_shared_weighted_f32.ptx";
+        {
+            std::ofstream f(dyn_src, std::ios::binary);
+            f << R"jot(@unit dyn_shared_weighted_f32
+@cap.grant(none)
+@axiom spec(N:u64, X:region<f32,512>, Out:region_mut<f32,32>) -> void {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: X -> Out, oracle: spec(N, X, Out) == Out)
+  req region.disjoint(X, Out)
+  req proof.align(X, 4)
+  req proof.align(Out, 4)
+  req proof.barrier_uniform()
+  req proof.zero_alloc()
+  ensures writes(Out)
+}
+@topology topo(N, X, Out) {
+  gpu.block(16, 1, 1)
+  gpu.grid(3, 1, 1)
+  gpu.shared(BufS, f32, 16)
+  tier.residency(X, gpu_global)
+  tier.residency(Out, gpu_global)
+  tier.residency(BufS, gpu_shared)
+}
+@wave pipe<W=16>(N, X, Out) verifies_algebraic(spec) {
+  %tx:u64 = gpu.tid_x()
+  %bx:u64 = gpu.bid_x()
+  %bdx:u64 = gpu.bdim_x()
+  %base:u64 = imul(%bx, %bdx)
+  %gid:u64 = iadd(%base, %tx)
+  %zero:f32 = const.f32(0.0)
+  %bias:f32 = const.f32(1.5)
+  %lim:f32 = const.f32(2.0)
+  %in_range:bool = cmp.lt(%gid, N)
+  wave.if (%in_range) -> (%val:f32) {
+    %x:f32 = load.scalar<f32>(X, %gid)
+    %d:f32 = fsub(%x, %bias)
+    %small:bool = cmp.lt(%d, %lim)
+    wave.if (%small) -> (%sel:f32) {
+      %cl:f32 = fmax(%d, %zero)
+      wave.yield(%cl)
+    }
+    wave.else {
+      wave.yield(%lim)
+    }
+    wave.yield(%sel)
+  }
+  wave.else {
+    wave.yield(%zero)
+  }
+  shared.store<f32>(BufS, %tx, %val)
+  gpu.barrier()
+  %is_root:bool = cmp.eq(%tx, 0)
+  wave.if (%is_root) {
+    wave.for %j = 0 to 16 step 1 unroll(1) iter(%acc = %zero) -> (%tot) {
+      proof.terminates(steps = 16)
+      proof.affine_bounds(%j < 16)
+      %sv:f32 = shared.load<f32>(BufS, %j)
+      %na:f32 = fadd(%acc, %sv)
+      wave.yield(%na)
+    }
+    store.scalar(Out, %bx, %tot)
+  }
+  wave.return_void
+}
+@silicon[nvidia.ptx_sm75] lowers(pipe<W=16>) verifies_hybrid(spec) {
+  gpu.max_regs(32)
+  proof.hazard_free(no_trap, no_syscall, no_indirect_branch, barrier_uniform, shared_bounds)
+}
+)jot";
+        }
+        auto [rs, os] = quote_run_cmd(
+            jot_bin.string(),
+            {"build", dyn_src.string(), "--arch", "spirv", "-o", dyn_spv.string(), "--json"});
+        check(rs == 0 && os.contains("\"verdict\":\"VERIFIED\"") &&
+              os.contains("\"barriers\":1") && os.contains("\"shared_bytes\":64"),
+              "v0.4.4 pure jot build --arch spirv (dyn) failed: rc=" + std::to_string(rs) + " out=" + os);
+        auto [rp, op] = quote_run_cmd(
+            jot_bin.string(),
+            {"build", dyn_src.string(), "--arch", "ptx", "-o", dyn_ptx.string(), "--json"});
+        check(rp == 0 && fs::exists(dyn_ptx),
+              "v0.4.4 pure jot build --arch ptx (dyn) failed: rc=" + std::to_string(rp) + " out=" + op);
+
+        const auto spv_words = read_u32_words(dyn_spv);
+        spirv::SpirvPolicy spol;
+        const auto scert = spirv::verify_spirv_kernel(spv_words, spol);
+        check(scert.verified && scert.binding_count == 2 && scert.barrier_count == 1 &&
+              scert.shared_bytes == 64 && scert.loop_count == 1 && scert.local_size[0] == 16,
+              "v0.4.4 Stage 0 JOT-SPIRV-CERT/1 rejected dyn_shared_weighted_f32");
+        const std::string ptx_txt = read_text(dyn_ptx);
+        const auto pcert = verify_ptx_kernel(ptx_txt);
+        check(pcert.verified, "v0.4.4 Stage 0 JOT-PTX-CERT/1 rejected dyn_shared_weighted_f32");
+
+        constexpr uint32_t kN = 41;
+        std::vector<float> X(48, 0.0f);
+        std::vector<uint32_t> x_u(48, 0), out_s(32, 0);
+        for (uint32_t i = 0; i < 48; ++i) {
+            X[i] = float(int(i % 11) - 1) * 0.5f;
+            x_u[i] = std::bit_cast<uint32_t>(X[i]);
+        }
+        std::vector<std::vector<uint32_t>> sbufs = {x_u, out_s};
+        const std::vector<uint32_t> push = {kN};
+        const auto semu = spirv::emulate_spirv_compute(spv_words, {3, 1, 1}, sbufs, push);
+        check(semu.ok, "v0.4.4 SPIR-V emulate failed on dyn_shared_weighted_f32: " + semu.error);
+
+        std::vector<float> out_p(32, 0.0f);
+        std::vector<PtxEmuArg> pargs = {
+            PtxEmuArg::u64(kN),
+            PtxEmuArg::region(std::span<const float>(X)),
+            PtxEmuArg::region(std::span<float>(out_p)),
+        };
+        const auto pemu = emulate_ptx_grid(pcert, ptx_txt, PtxLaunchDims{{3, 1, 1}, {16, 1, 1}}, pargs);
+        check(pemu.ok, "v0.4.4 PTX emulate failed on dyn_shared_weighted_f32: " + pemu.message);
+
+        for (uint32_t bx = 0; bx < 3; ++bx) {
+            float ref = 0.0f;
+            for (uint32_t j = 0; j < 16; ++j) {
+                const uint32_t gid = bx * 16 + j;
+                float v = 0.0f;
+                if (gid < kN) {
+                    const float d = X[gid] - 1.5f;
+                    v = (d < 2.0f) ? std::max(d, 0.0f) : 2.0f;
+                }
+                ref += v;
+            }
+            const uint32_t ref_bits = std::bit_cast<uint32_t>(ref);
+            const uint32_t spv_bits = sbufs[1][bx];
+            const uint32_t ptx_bits = std::bit_cast<uint32_t>(out_p[bx]);
+            check(spv_bits == ref_bits && ptx_bits == ref_bits,
+                  std::format("v0.4.4 dyn_shared_weighted_f32[bx={}] 3-way 0-ULP mismatch: ref=0x{:08x} spv=0x{:08x} ptx=0x{:08x}",
+                              bx, ref_bits, spv_bits, ptx_bits));
+        }
+        ++passed;
+    }
+
+    std::printf("    [v0.4.4] Generic Pure-.jots SPIR-V 1.3 + PTX Structured Control Flow, Shared Memory & Loops (%u/3 PASS)\n",
+                passed);
+}
+
 }  // namespace
 
 void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -3897,6 +4150,9 @@ void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(100, "v0.4.3 Practical Pure-.jots Stdlib (regex, csv_toml, https_client), Spec-Driven Migrate & Multi-Node Graph Build", [] {
         test_phase_7_28_v043();
+    });
+    suite(101, "v0.4.4 Generic Pure-.jots GPU Control Flow, Shared Memory & Loops (jotc_spirv + jotc_ptx, 3-Way 0-ULP Parity)", [] {
+        test_phase_7_29_v044();
     });
 }
 

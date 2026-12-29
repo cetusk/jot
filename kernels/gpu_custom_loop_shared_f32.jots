@@ -1,0 +1,71 @@
+@unit gpu_custom_loop_shared_f32
+@cap.grant(none)
+@axiom spec(N:u64, A:region<f32,1024>, B:region<f32,1024>, Out:region_mut<f32,32>) -> void {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: (A, B) -> Out, oracle: spec(N, A, B, Out) == Out)
+  req region.disjoint(A, B)
+  req region.disjoint(A, Out)
+  req region.disjoint(B, Out)
+  req proof.align(A, 4)
+  req proof.align(B, 4)
+  req proof.align(Out, 4)
+  req proof.barrier_uniform()
+  req proof.zero_alloc()
+  ensures writes(Out)
+}
+@topology topo(N, A, B, Out) {
+  gpu.block(32, 1, 1)
+  gpu.grid(4, 1, 1)
+  gpu.shared(Tile, f32, 32)
+  tier.residency(A, gpu_global)
+  tier.residency(B, gpu_global)
+  tier.residency(Out, gpu_global)
+  tier.residency(Tile, gpu_shared)
+}
+@wave pipe<W=32>(N, A, B, Out) verifies_algebraic(spec) {
+  %tx:u64 = gpu.tid_x()
+  %bx:u64 = gpu.bid_x()
+  %bdx:u64 = gpu.bdim_x()
+  %base:u64 = imul(%bx, %bdx)
+  %gid:u64 = iadd(%base, %tx)
+  %zero:f32 = const.f32(0.0)
+  %half:f32 = const.f32(0.5)
+  %qtr:f32 = const.f32(0.25)
+  %in_range:bool = cmp.lt(%gid, N)
+  wave.if (%in_range) -> (%val:f32) {
+    %a:f32 = load.scalar<f32>(A, %gid)
+    %b:f32 = load.scalar<f32>(B, %gid)
+    %prod:f32 = fmul(%a, %b)
+    %pos:bool = cmp.gt(%prod, %zero)
+    wave.if (%pos) -> (%clamped:f32) {
+      %sh:f32 = fadd(%prod, %half)
+      wave.yield(%sh)
+    }
+    wave.else {
+      wave.yield(%zero)
+    }
+    wave.yield(%clamped)
+  }
+  wave.else {
+    wave.yield(%zero)
+  }
+  shared.store<f32>(Tile, %tx, %val)
+  gpu.barrier()
+  %is_root:bool = cmp.eq(%tx, 0)
+  wave.if (%is_root) {
+    wave.for %k = 0 to 32 step 1 unroll(1) iter(%acc = %zero) -> (%sum) {
+      proof.terminates(steps = 32)
+      proof.affine_bounds(%k < 32)
+      %sv:f32 = shared.load<f32>(Tile, %k)
+      %w:f32 = fmul(%sv, %qtr)
+      %na:f32 = fadd(%acc, %w)
+      wave.yield(%na)
+    }
+    store.scalar(Out, %bx, %sum)
+  }
+  wave.return_void
+}
+@silicon[nvidia.ptx_sm75] lowers(pipe<W=32>) verifies_hybrid(spec) {
+  gpu.max_regs(32)
+  proof.hazard_free(no_trap, no_syscall, no_indirect_branch, barrier_uniform, shared_bounds)
+}

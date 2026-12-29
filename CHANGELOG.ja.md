@@ -6,6 +6,22 @@
 
 ---
 
+## [v0.4.4] - 2026-12-29 — 純 `.jots` GPU コンパイラの汎用制御フロー・共有メモリ・ループ降下（`jotc_spirv` + `jotc_ptx`）
+
+`v0.4.4` では純 `.jots` Vulkan SPIR-V 1.3 コンパイラ（`tools/jotc_spirv.jots`）を構造化 GPU カーネルの汎用降下へ拡張し、未知の `@wave` カーネル（`gpu.block`・共有メモリ `gpu.shared` + `shared.load/store`・均一バリア `gpu.barrier()`・ネスト `wave.if`/`wave.else`・有界 `wave.for ... iter(...)`）を純 `.jots` `jotc_spirv` / `jotc_ptx` 双方でコンパイルして **3 系統 0-ULP 完全一致（CPU == SPIR-V 1.3 == PTX、GPU 非実行）** を実証しました。
+
+### 主な変更点
+
+- **純 `.jots` `tools/jotc_spirv.jots` 構造化 GPU 汎用降下**:
+  - `@topology` の `gpu.block(BX, 1, 1)` と `gpu.shared(Name, f32, K)` を解析し、`OpExecutionMode LocalSize BX 1 1`・`OpTypeArray`/`OpTypePointer Workgroup`/`OpVariable Workgroup`（`OpEntryPoint` 紐付け）・PushConstant スカラー引数を自動出力。
+  - 構造化制御フロー・整数／浮動小数点降下（`spv_parse_struct_line`, `spv_parse_struct_assign`, `spv_parse_struct_for`, `spv_emit_struct_hdr`, `spv_emit_struct_op`）を実装し、`gpu.tid_x/bid_x/bdim_x`・整数/ビット演算・型別 `cmp.*`・`shared.load/store`・`gpu.barrier()`（`OpControlBarrier`）・ネスト値返し `wave.if`/`wave.else`（`OpSelectionMerge`）・有界 `wave.for iter(...)`（`OpLoopMerge`）を汎用処理（既存の要素単位高速経路も完全維持）。
+  - `tools/jotc_spirv.jots` 自身も Stage 0 `JOT-CERT/6` + `JOT-HYBRID/8`（SMT 境界証明 6,326/6,326）および純 `.jots` `jotc2` 自己コンパイルを完全通過。
+- **新規未知カーネル ＆ 敵対的 Suite 101（全 101 スイート）**:
+  - **`kernels/gpu_custom_loop_shared_f32.jots`**（3 SSBO・`gpu.shared(Tile, f32, 32)`・ネスト `wave.if/else`・`gpu.barrier()`・`wave.for 0..32`）を追加。
+  - **Suite 101**（`tests/jot_tests_phase7.cpp`）を追加し、`gpu_custom_loop_shared_f32.jots` と実行時動的合成カーネル `dyn_shared_weighted_f32.jots`（`block=16`・`shared=64 B`・`loop=16`・`cmp.lt`・`fsub`/`fmax`）の両方で、GPU 非実行のまま CPU == 純 `.jots` SPIR-V 1.3 == 純 `.jots` PTX の **3 系統 0-ULP ビット完全一致** と両 TCB 検証通過を実証（Windows MSVC / Linux GCC 14.3 警告 0）。
+
+---
+
 ## [v0.4.3] - 2026-12-29 — 実用純 `.jots` 標準ライブラリ拡張（`regex`, `csv_toml`, `https_client`）・仕様駆動 `jot migrate`・複数ノード `jot build <graph.jotg>`
 
 `v0.4.3` では純 `.jots` `@import` 標準ライブラリを **29 モジュール** へ拡張し、JSON 仕様から検証済み 4 層 `.jots` ユニットを自動生成する `jot migrate --scaffold-spec` と、合成グラフ `.jotg` を一括リンク＆ビルドする統一純 `.jots` `jot build <graph.jotg>` を実装しました。
