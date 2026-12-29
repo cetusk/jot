@@ -5,6 +5,7 @@
 
 @const bytes JDS_USAGE = utf8("usage: jotdesugar <in.jots> [-o <out.jots> | --check-needs]\n")
 @const bytes JDS_ERR = utf8("jotdesugar: io error\n")
+@const bytes JDS_SYN = utf8("jotdesugar: syntax error in eval(...)\n")
 
 @fn jds_main(P:region_mut<u8,4096>, S:region_mut<u8,4194304>, O:region_mut<u8,4096>) -> u64 {
   proof.stack_bound(7168)
@@ -66,6 +67,15 @@
         }
         wave.else {
           %olen:u64 = call.direct(ds_desugar, S, %flen)
+          %derr:u64 = call.direct(ds_r64, S, 1605656)
+          %has_err:bool = cmp.ne(%derr, 0)
+          wave.if (%has_err) -> (%rc4_all:u64) {
+            %wsyn:u64 = cap.stdio_write(JDS_SYN, 38)
+            %zsyn:u64 = bit.and(%wsyn, 0)
+            %rsyn:u64 = bit.or(%k2, %zsyn)
+            wave.yield(%rsyn)
+          }
+          wave.else {
           %ol_c:bool = cmp.le(%olen, 524288)
           %olen_s:u64 = select.scalar(%ol_c, %olen, %k0)
           %is_wr:bool = cmp.eq(%mode, 1)
@@ -85,6 +95,8 @@
             wave.yield(%zws)
           }
           wave.yield(%rc4)
+          }
+          wave.yield(%rc4_all)
         }
         wave.yield(%rc3)
       }

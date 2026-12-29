@@ -6029,6 +6029,9 @@
             }
           }
         }
+        wave.else {
+          call.direct(vl_diag1, S, W, 23068, 17, c, 23085, 31)
+        }
       }
     }
   }

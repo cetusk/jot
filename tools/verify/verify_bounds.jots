@@ -801,6 +801,7 @@
         %t22:u64 = load.scalar<u64>(W, 196)
         %t23:u64 = load.scalar<u64>(W, 197)
         %r24:u64 = call.direct(vl_kw, H, W, %t22, %t23, 15590, 104, 0)
+        %r24s:u64 = call.direct(vl_kw, H, W, %t22, %t23, 23032, 36, 0)
         %c25:bool = cmp.lt(%r24, 2)
         %t26:u64 = load.scalar<u64>(W, 202)
         %t27:u64 = iadd(4, %r24)
@@ -812,11 +813,12 @@
           %c34:bool = cmp.eq(%t33, 37)
           wave.if (%c34) {
             call.direct(vx_elem, S, H, W, X, %t8)
+            %r20_re:u64 = call.direct(vl_stmt, H, W, %t8)
           }
         }
-        %c36:bool = cmp.ge(%r24, 2)
-        %c37:bool = cmp.ne(%r24, 1073741824)
-        %c38:bool = bit.and(%c36, %c37)
+        %c37a:bool = cmp.ne(%r24, 1073741824)
+        %c37b:bool = cmp.ne(%r24s, 1073741824)
+        %c38:bool = bit.or(%c37a, %c37b)
         %t39:u64 = load.scalar<u64>(W, 202)
         %c40:bool = cmp.ge(%t39, 2)
         %c41:bool = bit.and(%c38, %c40)

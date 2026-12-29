@@ -3444,6 +3444,7 @@
       call.direct(mo_nlit, W, N, 2622, 9)
       call.direct(pl_nm, P, H, W, N, 0)
       call.direct(mo_nlit, W, N, 2631, 18)
+      call.direct(mo_nlit, W, N, 9700, 17)
       call.direct(mj_spawn, P, H, W, E, N, 3)
     }
     wave.if (%t6) {

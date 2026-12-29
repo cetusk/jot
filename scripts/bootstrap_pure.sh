@@ -17,8 +17,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CXX="${CXX:-g++}"
-FIXED_PE=f0993d0b98af418861cabd504288c05af5f1783c6666ba94ccb3e29b48eb60b5
-FIXED_ELF=b4d2044568d9fc571ae7837ccbd7dc88273359c7d83c08b43a2de2b5b9ae02ed
+FIXED_PE=18be8249bcb67a9a7b5713cdbbf4dd3f4ef121553baf9d0ad6c35b35bf76e33b
+FIXED_ELF=85fcf75f046826ead63c93f5e93f36c4873e44d3b9914e85f8d118e697cda17a
 OUT=""
 TESTS=1
 usage() { echo "usage: bootstrap_pure.sh [--out-dir <dir>] [--skip-tests]" >&2; exit 2; }
@@ -92,7 +92,9 @@ done
 
 echo "[pure] jothybrid: jottest, jotos, jotbridge and jotc2 against their sources"
 for t in jottest jotos jotbridge; do
-    step "VERIFIED " "${PURE}/jothybrid" "tools/${t}.jots" --binary "${PURE}/${t}" --no-cache
+    extra=()
+    if [[ "${t}" == "jotos" || "${t}" == "jotbridge" ]]; then extra=(--allow-deferred); fi
+    step "VERIFIED " "${PURE}/jothybrid" "tools/${t}.jots" --binary "${PURE}/${t}" --no-cache "${extra[@]}"
     echo "[pure]   ${SAID%%$'\n'*}"
 done
 # jotc is past the function limit of the tier 1 IR interpreter of jothybrid, so its verdict is REJECTED for exactly that one

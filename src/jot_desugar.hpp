@@ -214,8 +214,10 @@ struct EvalParser {
     std::string ensure_fp_atom(const std::string& a) {
         if (!is_fp || !is_num_lit(a)) return a;
         std::string lit = a;
-        if (lit.find('.') == std::string::npos && lit.find('e') == std::string::npos && lit.find('E') == std::string::npos) {
-            lit += ".0";
+        const size_t epos = lit.find_first_of("eE");
+        if (lit.find('.') == std::string::npos) {
+            if (epos != std::string::npos) lit.insert(epos, ".0");
+            else lit += ".0";
         }
         const std::string t = next_tmp();
         emitted.push_back(std::format("{}{}:{} = const.{}({})", indent, t, ty, ty, lit));
@@ -231,6 +233,15 @@ struct EvalParser {
             emitted.push_back(std::format("{}{}:{} = {}({}, {})", indent, t, ty, jop, a, b));
             return t;
         }
+        const bool is_signed = (ty == "i64" || ty == "i32" || ty == "i16" || ty == "i8");
+        if (op == "/") {
+            emitted.push_back(std::format("{}{}:{} = {}({}, {}, 0)", indent, t, ty, is_signed ? "sdiv.checked" : "udiv.checked", lhs, rhs));
+            return t;
+        }
+        if (op == "%") {
+            emitted.push_back(std::format("{}{}:{} = {}({}, {}, 0)", indent, t, ty, is_signed ? "srem.checked" : "urem.checked", lhs, rhs));
+            return t;
+        }
         const char* jop = "iadd";
         if (op == "+") jop = "iadd";
         else if (op == "-") jop = "isub";
@@ -240,6 +251,7 @@ struct EvalParser {
         else if (op == "^") jop = "bit.xor";
         else if (op == "<<") jop = "bit.shl";
         else if (op == ">>") jop = "bit.shr";
+        else { ok = false; return {}; }
         emitted.push_back(std::format("{}{}:{} = {}({}, {})", indent, t, ty, jop, lhs, rhs));
         return t;
     }
@@ -300,8 +312,11 @@ struct EvalParser {
         std::string v = parse_unary();
         while (ok) {
             if (consume("*")) v = emit_bin("*", v, parse_unary());
-            else if (is_fp && consume("/")) v = emit_bin("/", v, parse_unary());
-            else break;
+            else if (consume("/")) v = emit_bin("/", v, parse_unary());
+            else if (consume("%")) {
+                if (is_fp) { ok = false; break; }
+                v = emit_bin("%", v, parse_unary());
+            } else break;
         }
         return v;
     }

@@ -6,6 +6,32 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.4.10] - 2026-12-29 — Stage D: P0 Verification & Codegen Soundness (`V-1`..`V-5`)
+
+`v0.4.10` resolves all five P0 soundness & verifier-parity findings (`V-1`..`V-5`) from the external real-world `jot-test` feedback audit (`JOT_FEEDBACK_V049.md`), closing every silent bypass across both Stage 0 (`src/`) and the pure-`.jots` self-hosted toolchain (`stage1/`, `tools/`) without relaxing any Minimal TCB or `JOT-HYBRID/8` obligation.
+
+### Highlights
+
+- **`V-1` Struct Region Bounds Verification (`ir.elem_bounds`)**:
+  - Extended scalar bounds checking in Stage 0 (`src/jot_tcb.hpp`) and pure-`.jots` `tools/verify/{verify_bounds,verify_scalar_bounds,vlib}.jots` to statically check row indices of `struct.load_field`, `struct.store_field`, `struct.load_elem`, and `struct.store_elem` against `region<StructTy, N>` extent `N` (both constant and dynamic indices, rejecting unguarded or out-of-bounds accesses).
+  - Caught and fixed a genuine missing `proof.bounds(%i < M)` / `proof.bounds(%j < M)` witness on `Bd:region<Body, M>` inside `kernels/ode_rk4_nbody_f64.jots`.
+- **`V-2` `local_arg` Stale Slot Stack-Window Rejection (`stage1/`, `tools/build/`)**:
+  - Fixed `local_arg` in `stage1/codegen_x64.jots` and `tools/build/codegen_x64.jots` by passing `OP_OPERANDS[kw]` rules, adding `id == 74` (`cap.win_poll_event`) to fixed-size locals, and gating length-slot reads (`%has_len`) so ops without a length operand never consume stale leftover constants from `Work[96..100]`.
+  - Verified new cross-OS bit-identical Stage 1 fixed points (`SHA-256(jotc2) == SHA-256(jotc3)`): `pe-exe: 18be8249...`, `elf-exe: 85fcf75f...`.
+- **`V-3` Strict `eval(...)` Desugarer Parity (`/` & `%`, Scientific Notation, Fail-Closed Syntax Errors)**:
+  - Added integer `/` (`udiv.checked`/`sdiv.checked`) and `%` (`urem.checked`/`srem.checked`, rejected on floats) at multiplicative precedence, plus `1e-3 -> 1.0e-3` scientific-notation normalization in both Stage 0 (`src/jot_desugar.hpp`) and pure-`.jots` (`tools/common/desugar.jots`, `tools/jotdesugar.jots`).
+  - Made pure `jotdesugar` fail closed (exit 2) on unsupported operators (`&&`, `||`, `==`, `!=`, `<`, `>`), float `%`, unmatched parentheses, and malformed expressions instead of silently emitting broken IR.
+- **`V-4` Strict `ensures` Contract Verification & Rare-Input Concrete Refutation**:
+  - Extended Stage 0 (`src/jot_tcb.hpp`) and pure-`.jots` (`tools/verify/{verify_scalar_bounds,vlib}.jots`) `ensures` checking to reject unknown bare identifiers in pure-unit implications (`=>`) and `<ident> <relop>` clauses (`ir.ensures_unknown_ident`), concretely refute false `ensures result <relop> <num>` postconditions (`ir.ensures_false`), and seed the `@wave` simulator with literal constants appearing in `@wave` (catching rare-input triggers like `12345.5`).
+- **`V-5` Unknown Callee Rejection, Standalone `jothybrid` Zero-Deferred Default & `.jotmap` Verdict Invariance**:
+  - Added `ir.unknown_callee` in Stage 0 (`src/jot_tcb.hpp`) and pure `tools/verify/verify_ir.jots` for `call.direct` targeting an undeclared `@fn` (even in dead/unreachable functions).
+  - Updated standalone `tools/jothybrid.jots` to reject `deferred > 0` by default (matching `jotverify`, with explicit `--allow-deferred` opt-in), populated `@cap.grant` (`vb_scan_caps`) and `@const` (`vb_scan_consts`) metadata in `verify_scalar_bounds.jots` so `jothybrid` matches `jotverify` 0-deferred proofs on `@const`/capability units, and moved `.jotmap` auto-loading (`hm_auto`) after `hy_tiers` so loading a `.jotmap` never clobbers the `O` binary `.rodata` buffer read by `tier1_emu`.
+- **Adversarial Suite 107 (`kTotalSuites = 107`)**:
+  - Added **Suite 107** (`tests/jot_tests_phase7.cpp`, 44 checks across Stage 0 and pure-`.jots` tools covering `V-1`..`V-5`).
+  - Verified on Windows MSVC (`/W4 /WX`, 0 warnings, **107/107 suites PASS**) and Linux WSL2 GCC 14.3 (`-Wall -Wextra -Werror`, 0 warnings, Suites 107/106/103/56 PASS, `bootstrap_pure.sh` **76/76 PASS**, bit-identical cross-OS Stage 1 fixed points).
+
+---
+
 ## [v0.4.9] - 2026-12-29 — Stage C: Maintainability Sugar (`L-1`), Ergonomics & Spec Clarity (`L-2`), LICM + Practical Stdlib (`linalg`/`strbuf`/`fft`) + Debug Trace (`L-3`)
 
 `v0.4.9` completes Stage C — the final stage of the external real-world migration feedback roadmap (**`L-1`**, **`L-2`**, **`L-3`**) — across both Stage 0 (`src/`) and the pure-`.jots` self-hosted toolchain (`tools/`, `lib/`), without relaxing any Minimal TCB or `JOT-HYBRID/8` obligation.

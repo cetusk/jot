@@ -20,8 +20,8 @@ $ErrorActionPreference = 'Stop'
 
 $Root = Split-Path -Parent $PSScriptRoot
 $Tmp  = Join-Path $env:TEMP ('jot_pure_' + [guid]::NewGuid().ToString('N'))
-$FixedPe  = 'f0993d0b98af418861cabd504288c05af5f1783c6666ba94ccb3e29b48eb60b5'
-$FixedElf = 'b4d2044568d9fc571ae7837ccbd7dc88273359c7d83c08b43a2de2b5b9ae02ed'
+$FixedPe  = '18be8249bcb67a9a7b5713cdbbf4dd3f4ef121553baf9d0ad6c35b35bf76e33b'
+$FixedElf = '85fcf75f046826ead63c93f5e93f36c4873e44d3b9914e85f8d118e697cda17a'
 if ($OutDir) { $OutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir) }
 
 function Get-Sha([string]$Path) {
@@ -141,7 +141,9 @@ try {
 
     Write-Host '[pure] jothybrid: jottest.exe, jotos.exe, jotbridge.exe and jotc2.exe against their sources'
     foreach ($t in 'jottest', 'jotos', 'jotbridge') {
-        $said = Invoke-Step (Join-Path $Pure 'jothybrid.exe') @("tools/$t.jots", '--binary', (Join-Path $Pure "$t.exe"), '--no-cache') 'VERIFIED '
+        $hyArgs = @("tools/$t.jots", '--binary', (Join-Path $Pure "$t.exe"), '--no-cache')
+        if ($t -eq 'jotos' -or $t -eq 'jotbridge') { $hyArgs += '--allow-deferred' }
+        $said = Invoke-Step (Join-Path $Pure 'jothybrid.exe') $hyArgs 'VERIFIED '
         Write-Host "[pure]   $(($said -split "`n")[0])"
     }
     # jotc is past the function limit of the tier 1 IR interpreter of jothybrid, so its verdict is REJECTED for exactly that

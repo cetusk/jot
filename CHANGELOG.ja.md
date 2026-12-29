@@ -6,6 +6,31 @@
 
 ---
 
+## [v0.4.10] - 2026-12-29 — Stage D: P0 検証・コード生成サウンドネス修正（`V-1`..`V-5`）
+
+`v0.4.10` では外部実戦検証レポート（`JOT_FEEDBACK_V049.md`）で報告された P0 サウンドネス＆ツール間パリティ課題 **5 件すべて（`V-1`..`V-5`）** を、Minimal TCB・`JOT-HYBRID/8` の検証基準を一切緩和することなく Stage 0（`src/`）および純 `.jots` 自己ホストツール群（`stage1/`, `tools/`）の双方で根本修正しました。
+
+### 主な変更点
+
+- **`V-1` 構造体リージョン境界検証（`ir.elem_bounds`）**:
+  - Stage 0（`src/jot_tcb.hpp`）および純 `.jots`（`tools/verify/{verify_bounds,verify_scalar_bounds,vlib}.jots`）のスカラ境界検査に `struct.load_field` / `struct.store_field` / `struct.load_elem` / `struct.store_elem` を統合し、`region<StructTy, N>` の行添字（定数・動的とも）に対する静的境界検査を厳格化。
+  - 新設検査により `kernels/ode_rk4_nbody_f64.jots` 内の `Bd:region<Body, M>` に対する `proof.bounds(%i < M)` / `proof.bounds(%j < M)` 欠落（実バグ）を自動検出し補完。
+- **`V-2` `local_arg` 残留スロット誤参照によるスタック窓誤判定の修正（`stage1/`, `tools/build/`）**:
+  - `stage1/codegen_x64.jots` および `tools/build/codegen_x64.jots` の `local_arg` に `OP_OPERANDS[kw]` ルールを渡すよう修正し、`id == 74`（`cap.win_poll_event`）を固定長ローカルに追加するとともに、長さオペランドを持たない命令が `Work[96..100]` の前命令残留定数を誤読しないよう `%has_len` でゲート。
+  - クロス OS ビット完全一致の新 Stage 1 不動点（`SHA-256(jotc2) == SHA-256(jotc3)`）を確認：`pe-exe: 18be8249...` / `elf-exe: 85fcf75f...`。
+- **`V-3` `eval(...)` デシュガラ厳格化（`/`・`%`・指数表記・構文エラーのフェイルクローズ）**:
+  - Stage 0（`src/jot_desugar.hpp`）および純 `.jots`（`tools/common/desugar.jots`, `tools/jotdesugar.jots`）双方で整数 `/`（`udiv.checked`/`sdiv.checked`）と `%`（`urem.checked`/`srem.checked`、浮動小数点では拒否）および `1e-3 -> 1.0e-3` 指数表記正規化を実装。
+  - 純 `jotdesugar` で未対応演算子（`&&`, `||`, `==`, `!=`, `<`, `>`）・浮動小数点 `%`・括弧不一致等をサイレント変換せず終了コード `2` で明確に拒否するよう厳格化。
+- **`V-4` `ensures` 事後条件の厳格検証＆希少入力トリガ反証**:
+  - Stage 0（`src/jot_tcb.hpp`）および純 `.jots`（`tools/verify/{verify_scalar_bounds,vlib}.jots`）の `ensures` 検証を強化し、純粋ユニットの含意（`=>`）および `<ident> <relop>` における未定義識別子を拒否（`ir.ensures_unknown_ident`）、`ensures result <relop> <num>` の虚偽契約を反証（`ir.ensures_false`）、さらに `@wave` 内リテラル定数（例：`12345.5`）をシミュレータ初期入力へ自動シードして希少分岐バグを検出。
+- **`V-5` 未知呼び出し先拒否・単体 `jothybrid` 0-deferred 既定化・`.jotmap` 判定不変性**:
+  - Stage 0（`src/jot_tcb.hpp`）および純 `tools/verify/verify_ir.jots` で未宣言 `@fn` を指す `call.direct` を到達不能関数内も含め `ir.unknown_callee` で拒否。
+  - 単体 `tools/jothybrid.jots` でも `jotverify` と同様に `deferred > 0` を既定拒否（明示的 `--allow-deferred` 指定時のみ許可）とし、`verify_scalar_bounds.jots` に `vb_scan_caps` / `vb_scan_consts` を追加して `@cap.grant`・`@const` 解決を `jotverify` と完全一致化。さらに `.jotmap` 自動読込（`hm_auto`）を `hy_tiers` 完了後へ移設し、`.jotmap` 有無で `tier1_emu` が参照する `O` バッファ（`.rodata`）が破壊され判定が反転するバグを根絶。
+- **敵対的 Suite 107（全 107 スイート）**:
+  - `V-1`..`V-5` を Stage 0・純 `.jots` 双方で網羅検証する **Suite 107**（44 項目）を追加。Windows MSVC（`/W4 /WX` 警告 0・**107/107 全スイート PASS**）・Linux WSL2 GCC 14.3（`-Wall -Wextra -Werror` 警告 0・Suites 107/106/103/56 PASS・`bootstrap_pure.sh` **76/76 PASS**・クロス OS 不動点ビット完全一致）を確認。
+
+---
+
 ## [v0.4.9] - 2026-12-29 — Stage C: 保守性シュガー（`L-1`）・記述性＆仕様明確化（`L-2`）・LICM ＆実用標準ライブラリ（`linalg`/`strbuf`/`fft`）＆実行トレース（`L-3`）
 
 `v0.4.9` では外部実装フィードバックに基づくロードマップの最終段階 Stage C（**`L-1`・`L-2`・`L-3`**）を、Minimal TCB・`JOT-HYBRID/8` の検証基準を一切緩和することなく Stage 0（`src/`）および純 `.jots` 自己ホストツール群（`tools/`, `lib/`）の双方で完遂しました。

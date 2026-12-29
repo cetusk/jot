@@ -2324,8 +2324,10 @@ inline bool check_scalar_guards(const UnitIR& ir, Diag&& diag) {
             // Phase 4.7.5: every store form (store.scalar( / store.scalar<T>( / store.vec( / store.vec<N>( / store.vec_nt<N>( /
             // store.masked<N>( -- the masked tail answers for its first lane, the mask for the others)
             const bool vstore = starts_with(h, "store.vec(") || starts_with(h, "store.vec<") || starts_with(h, "store.vec_nt<");
-            const bool store = vstore || starts_with(h, "store.scalar(") || starts_with(h, "store.scalar<") || starts_with(h, "store.masked<");
-            const bool load = !store && rhs != h && (starts_with(rhs, "load.scalar<") || starts_with(rhs, "load.vec<"));
+            const bool store = vstore || starts_with(h, "store.scalar(") || starts_with(h, "store.scalar<") || starts_with(h, "store.masked<") ||
+                               starts_with(h, "struct.store_field(") || starts_with(h, "struct.store_elem(");
+            const bool load = !store && rhs != h && (starts_with(rhs, "load.scalar<") || starts_with(rhs, "load.vec<") ||
+                                                     starts_with(rhs, "struct.load_field<") || starts_with(rhs, "struct.load_elem<"));
             if (load || store) {
                 const auto c = parse_call(rhs, true);
                 if (c && c->args.size() >= 2) {
@@ -2562,7 +2564,10 @@ struct EnsuresWaveSim {
     std::map<std::string, std::vector<double>, std::less<>> init_reg, cur_reg;
     std::map<std::string, double, std::less<>> fval;
     std::map<std::string, uint64_t, std::less<>> uval;
+    std::map<std::string, bool, std::less<>> bval;
     std::set<std::string, std::less<>> written;
+    std::optional<double> ret_f;
+    std::optional<uint64_t> ret_u;
     bool ok = true;
     size_t steps = 0;
 
@@ -2581,11 +2586,26 @@ struct EnsuresWaveSim {
         const double d = std::strtod(s_num.c_str(), &endp);
         return (endp != s_num.c_str() && *endp == '\0') ? std::optional<double>(d) : std::nullopt;
     }
+    std::optional<bool> eval_b(std::string_view t) const {
+        t = trim(t);
+        if (t == "true") return true;
+        if (t == "false") return false;
+        const auto it = bval.find(t);
+        return it == bval.end() ? std::nullopt : std::optional<bool>(it->second);
+    }
     JOT_TCB_NOINLINE void exec(const std::vector<Stmt>& body) {
         for (const Stmt& st : body) {
-            if (!ok || ++steps > 512) { ok = false; return; }
+            if (!ok || ++steps > 1024) { ok = false; return; }
             const std::string_view h = st.head;
             if (starts_with(h, "proof.") || starts_with(h, "hint.") || h == "wave.return_void") continue;
+            if (starts_with(h, "wave.return(")) {
+                const auto cl = parse_call(h, true);
+                if (!cl || cl->args.size() != 1) { ok = false; return; }
+                if (const auto u = eval_u(cl->args[0])) { ret_u = *u; ret_f = double(*u); }
+                else if (const auto f = eval_f(cl->args[0])) { ret_f = *f; }
+                else { ok = false; }
+                return;
+            }
             if (starts_with(h, "wave.for ")) {
                 const size_t eqp = h.find(" = "), top = h.find(" to "), stp = h.find(" step ");
                 if (eqp == std::string_view::npos || top == std::string_view::npos || stp == std::string_view::npos) { ok = false; return; }
@@ -2622,7 +2642,7 @@ struct EnsuresWaveSim {
                     const auto v = eval_f(cl->args[0]);
                     if (!v) { ok = false; return; }
                     fval[lhs] = *v;
-                } else if (cl->name == "const.u64" && cl->args.size() == 1) {
+                } else if ((cl->name == "const.u64" || cl->name == "const.u32" || cl->name == "const.i64" || cl->name == "const.i32") && cl->args.size() == 1) {
                     const auto v = eval_u(cl->args[0]);
                     if (!v) { ok = false; return; }
                     uval[lhs] = *v;
@@ -2645,6 +2665,23 @@ struct EnsuresWaveSim {
                     const auto a = eval_f(cl->args[0]), b = eval_f(cl->args[1]), c = eval_f(cl->args[2]);
                     if (!a || !b || !c) { ok = false; return; }
                     fval[lhs] = (*a) * (*b) + (*c);
+                } else if ((cl->name == "cmp.eq" || cl->name == "cmp.ne" || cl->name == "cmp.lt" ||
+                            cl->name == "cmp.le" || cl->name == "cmp.gt" || cl->name == "cmp.ge") && cl->args.size() == 2) {
+                    const auto af = eval_f(cl->args[0]), bf = eval_f(cl->args[1]);
+                    if (!af || !bf) { ok = false; return; }
+                    if (cl->name == "cmp.eq") bval[lhs] = (*af == *bf);
+                    else if (cl->name == "cmp.ne") bval[lhs] = (*af != *bf);
+                    else if (cl->name == "cmp.lt") bval[lhs] = (*af < *bf);
+                    else if (cl->name == "cmp.le") bval[lhs] = (*af <= *bf);
+                    else if (cl->name == "cmp.gt") bval[lhs] = (*af > *bf);
+                    else bval[lhs] = (*af >= *bf);
+                } else if (cl->name == "select.scalar" && cl->args.size() == 3) {
+                    const auto cond = eval_b(cl->args[0]);
+                    if (!cond) { ok = false; return; }
+                    const std::string_view chosen = *cond ? cl->args[1] : cl->args[2];
+                    if (const auto f = eval_f(chosen)) fval[lhs] = *f;
+                    if (const auto u = eval_u(chosen)) uval[lhs] = *u;
+                    if (!fval.count(lhs) && !uval.count(lhs)) { ok = false; return; }
                 } else if (cl->name == "iadd" && cl->args.size() == 2) {
                     const auto a = eval_u(cl->args[0]), b = eval_u(cl->args[1]);
                     if (!a || !b) { ok = false; return; }
@@ -2742,8 +2779,18 @@ JOT_TCB_NOINLINE inline void check_ensures_contracts(const UnitIR& ir, const IrC
         const bool is_formal = is_pure_unit || clause.find("==") != std::string_view::npos ||
                                clause.find("<=") != std::string_view::npos || clause.find(">=") != std::string_view::npos ||
                                starts_with(clause, "forall(");
+        const auto is_known_bare_ident = [&](std::string_view tok) -> bool {
+            if (tok == "result" || tok == "and" || tok == "or" || tok == "not" || tok == "in" || tok == "where" ||
+                tok == "true" || tok == "false" || tok == "empty" || tok == "implies" || tok == "forall" ||
+                tok == "exists" || tok == "before" || tok == "return" || tok == "pi" || tok == "acc" ||
+                tok == "beta_is_zero") {
+                return true;
+            }
+            return is_known_ensures_call(tok, c);
+        };
         if (is_formal) {
             bool in_str = false;
+            const bool has_arrow = is_pure_unit && (clause.find("=>") != std::string_view::npos);
             for (size_t i = 0; i < clause.size(); ++i) {
                 if (clause[i] == '"') { in_str = !in_str; continue; }
                 if (in_str) continue;
@@ -2758,6 +2805,98 @@ JOT_TCB_NOINLINE inline void check_ensures_contracts(const UnitIR& ir, const IrC
                 if (i < clause.size() && clause[i] == '(' && (start == 0 || clause[start - 1] != '.')) {
                     if (!is_known_ensures_call(tok, c)) {
                         add("ir.ensures_unknown_ident", where, std::format("unknown function identifier '{}' in ensures postcondition", tok));
+                    }
+                } else if (has_arrow && tok.size() >= 2 && (start == 0 || clause[start - 1] != '.') && !is_known_bare_ident(tok)) {
+                    add("ir.ensures_unknown_ident", where, std::format("unknown identifier '{}' in ensures implication", tok));
+                }
+            }
+            // V-4: bare `<ident> <relop> <rhs>` in pure units (e.g. `ensures cheese == 42`)
+            if (is_pure_unit && !starts_with(clause, "writes(") && !starts_with(clause, "forall(") && !has_arrow) {
+                size_t p = 0;
+                while (p < clause.size() && ((clause[p] >= 'A' && clause[p] <= 'Z') || (clause[p] >= 'a' && clause[p] <= 'z') ||
+                                             (clause[p] >= '0' && clause[p] <= '9') || clause[p] == '_')) ++p;
+                if (p > 0) {
+                    const std::string_view lhs_id = clause.substr(0, p);
+                    const std::string_view rest = trim(clause.substr(p));
+                    const bool is_rel = starts_with(rest, "==") || starts_with(rest, "!=") || starts_with(rest, "<=") ||
+                                        starts_with(rest, ">=") || starts_with(rest, "<") || starts_with(rest, ">");
+                    if (is_rel && !is_known_bare_ident(lhs_id)) {
+                        add("ir.ensures_unknown_ident", where, std::format("unknown identifier '{}' in ensures postcondition", lhs_id));
+                    }
+                }
+            }
+        }
+        // Helper to seed EnsuresWaveSim with standard values + literal constants appearing in @wave (catches rare-input triggers like V-4 e_rare)
+        const auto collect_wave_lits = [&](const auto& self, const std::vector<Stmt>& body, std::vector<double>& out) -> void {
+            for (const Stmt& st : body) {
+                const size_t eq = st.head.find(" = ");
+                if (eq != std::string::npos) {
+                    const auto cl = parse_call(std::string_view(st.head).substr(eq + 3), true);
+                    if (cl && (cl->name == "const.f32" || cl->name == "const.f64") && cl->args.size() == 1) {
+                        char* ep = nullptr;
+                        const double dv = std::strtod(cl->args[0].c_str(), &ep);
+                        if (ep != cl->args[0].c_str() && *ep == '\0' && std::isfinite(dv) && out.size() < 8) {
+                            if (std::find(out.begin(), out.end(), dv) == out.end()) out.push_back(dv);
+                        }
+                    }
+                }
+                self(self, st.body, out);
+            }
+        };
+        const auto run_wave_sim = [&]() -> EnsuresWaveSim {
+            EnsuresWaveSim sim;
+            std::vector<double> seeds = {1.0, 2.0, 3.0, 4.0};
+            if (const Directive* wv = ir.find("wave")) collect_wave_lits(collect_wave_lits, wv->body, seeds);
+            const size_t kN = seeds.size();
+            for (const auto& p : c.params) {
+                if (p.is_region) {
+                    std::vector<double> buf(kN, 0.0);
+                    for (size_t k = 0; k < kN; ++k) buf[k] = p.is_mut ? (0.5 + double(k)) : seeds[k];
+                    sim.init_reg[p.name] = buf;
+                    sim.cur_reg[p.name] = std::move(buf);
+                } else if (p.scalar == ScalarTy::F64 || p.scalar == ScalarTy::F32) {
+                    sim.fval[p.name] = 1.5;
+                } else if (p.scalar == ScalarTy::U64 || p.scalar == ScalarTy::U32) {
+                    sim.uval[p.name] = kN;
+                }
+            }
+            if (const Directive* wv = ir.find("wave")) sim.exec(wv->body);
+            else sim.ok = false;
+            return sim;
+        };
+        // V-4: concrete refutation of `ensures result <relop> <number>` (e.g. `ensures result == 5`)
+        if (is_pure_unit && starts_with(clause, "result") && clause.size() > 6 &&
+            (clause[6] == ' ' || clause[6] == '=' || clause[6] == '!' || clause[6] == '<' || clause[6] == '>') &&
+            ir.find("wave") != nullptr && c.fns.empty()) {
+            const std::string_view rest = trim(clause.substr(6));
+            std::string op;
+            size_t oplen = 0;
+            if (starts_with(rest, "==")) { op = "=="; oplen = 2; }
+            else if (starts_with(rest, "!=")) { op = "!="; oplen = 2; }
+            else if (starts_with(rest, "<=")) { op = "<="; oplen = 2; }
+            else if (starts_with(rest, ">=")) { op = ">="; oplen = 2; }
+            else if (starts_with(rest, "<")) { op = "<"; oplen = 1; }
+            else if (starts_with(rest, ">")) { op = ">"; oplen = 1; }
+            if (oplen > 0) {
+                const std::string rhs_s(trim(rest.substr(oplen)));
+                char* ep = nullptr;
+                const double exp_v = std::strtod(rhs_s.c_str(), &ep);
+                if (ep != rhs_s.c_str() && *ep == '\0') {
+                    EnsuresWaveSim sim = run_wave_sim();
+                    if (sim.ok && sim.ret_f) {
+                        const double act = *sim.ret_f;
+                        bool ok_c = true;
+                        if (op == "==") ok_c = std::abs(act - exp_v) <= 1e-6 * (1.0 + std::abs(exp_v));
+                        else if (op == "!=") ok_c = std::abs(act - exp_v) > 1e-6 * (1.0 + std::abs(exp_v));
+                        else if (op == "<=") ok_c = act <= exp_v + 1e-6;
+                        else if (op == "<") ok_c = act < exp_v + 1e-6;
+                        else if (op == ">=") ok_c = act >= exp_v - 1e-6;
+                        else if (op == ">") ok_c = act > exp_v - 1e-6;
+                        if (!ok_c) {
+                            add("ir.ensures_refuted", where,
+                                std::format("ensures postcondition '{}' is refuted on concrete @wave execution (actual result={} vs {} {})",
+                                            clause, act, op, exp_v));
+                        }
                     }
                 }
             }
@@ -2809,25 +2948,12 @@ JOT_TCB_NOINLINE inline void check_ensures_contracts(const UnitIR& ir, const IrC
                 if (out_ok) checks.push_back(ConjSpec{out_reg, op, std::string(trim(rest.substr(oplen))), std::string(cj)});
             }
             if (checks.empty()) continue;
-            constexpr size_t kN = 4;
-            EnsuresWaveSim sim;
-            for (const auto& p : c.params) {
-                if (p.is_region) {
-                    std::vector<double> buf(kN, 0.0);
-                    for (size_t k = 0; k < kN; ++k) buf[k] = p.is_mut ? (0.5 + double(k)) : (1.0 + double(k));
-                    sim.init_reg[p.name] = buf;
-                    sim.cur_reg[p.name] = std::move(buf);
-                } else if (p.scalar == ScalarTy::F64 || p.scalar == ScalarTy::F32) {
-                    sim.fval[p.name] = 1.5;
-                } else if (p.scalar == ScalarTy::U64 || p.scalar == ScalarTy::U32) {
-                    sim.uval[p.name] = kN;
-                }
-            }
-            sim.exec(ir.find("wave")->body);
+            EnsuresWaveSim sim = run_wave_sim();
             if (!sim.ok) continue;
             for (const ConjSpec& ck : checks) {
                 if (!sim.written.count(ck.out_reg)) continue;
                 const auto& out_v = sim.cur_reg[ck.out_reg];
+                const size_t kN = out_v.size();
                 for (size_t idx = 0; idx < kN; ++idx) {
                     EnsuresRhsEval ev{ck.rhs, ivar, idx, sim.init_reg, sim.fval, sim.uval, 0};
                     const auto exp_v = ev.run();
@@ -3787,10 +3913,12 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                     if (auto c = parse_call(std::string_view(st.head).substr(at)); c && !c->args.empty()) {
                         const std::string_view callee = trim(c->args[0]);
                         const auto it = std::find_if(res.contract.fns.begin(), res.contract.fns.end(), [&](const auto& f) { return f.name == callee; });
-                        if (it != res.contract.fns.end() && c->args.size() - 1 != it->params.size()) {
+                        if (it == res.contract.fns.end()) {
+                            add("ir.unknown_callee", where, std::format("call.direct({}): '{}' is not a declared @fn of this unit", callee, callee));
+                        } else if (c->args.size() - 1 != it->params.size()) {
                             add("ir.fn_call_arity", where, std::format("call.direct({}): {} argument(s) for {} parameter(s)", callee,
                                                                        c->args.size() - 1, it->params.size()));
-                        } else if (it != res.contract.fns.end()) {
+                        } else {
                             check_region_args(*c, *it, regions, where + ": " + st.head);
                         }
                     }

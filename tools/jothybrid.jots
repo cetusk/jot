@@ -11,7 +11,7 @@
 @module jothybrid_mod
 @unit jothybrid
 @cap.grant(stdio, fs_read, fs_write, args, clock, env, random)
-@const bytes HY_V48 = utf8("--step-limit--fn--map.jotmapJOT-MAP/1\0entry  [trust] UNTRUSTED FFI BOUNDARY (@cap.grant(ffi): external native library code is outside TCB)\n,\"trust_boundary\":\"untrusted_ffi\",\"trust_boundary\":\"certified\",\"mode\":\"modular\",\"target_fn\":\"\" modular fn= (: in ),\"fn\":\"\",\"file\":\"\",\"line\":")
+@const bytes HY_V48 = utf8("--step-limit--fn--map.jotmapJOT-MAP/1\0entry  [trust] UNTRUSTED FFI BOUNDARY (@cap.grant(ffi): external native library code is outside TCB)\n,\"trust_boundary\":\"untrusted_ffi\",\"trust_boundary\":\"certified\",\"mode\":\"modular\",\"target_fn\":\"\" modular fn= (: in ),\"fn\":\"\",\"file\":\"\",\"line\":--allow-deferred")
 @fn hm_lit(O:region_mut<u8,4194304>, W:region_mut<u64,4194304>, off:u64, n:u64) -> void {
   proof.stack_bound(256)
   %k0:u64 = const.u64(0)
@@ -58,7 +58,7 @@
     %hm:u64 = bit.and(%hp, 4194303)
     %hb:u8 = load.scalar<u8>(H, %hm)
     %vp:u64 = iadd(vo, %i)
-    %vok:bool = cmp.lt(%vp, 279)
+    %vok:bool = cmp.lt(%vp, 295)
     %vs:u64 = select.scalar(%vok, %vp, %k0)
     %vb:u8 = const.load<u8>(HY_V48, %vs)
     %eqb:bool = cmp.eq(%hb, %vb)
@@ -1474,6 +1474,8 @@
     store.scalar(W, 205, 0)
     store.scalar(W, 206, 0)
     store.scalar(W, 207, 0)
+    store.scalar(W, 212, 0)
+    store.scalar(W, 213, 0)
     store.scalar(W, 219, 0)
     store.scalar(W, 220, 0)
     store.scalar(W, 227, 0)
@@ -1483,10 +1485,16 @@
     store.scalar(W, 232, 0)
     store.scalar(W, 233, 0)
     store.scalar(W, 437, 0)
+    store.scalar(W, 477, 0)
     call.direct(vb_run_scalar, S, H, W, X)
     call.direct(so_run, S, H, W, X)
     %t_ir_d:u64 = load.scalar<u64>(W, 206)
-    store.scalar(W, 898, %t_ir_d)
+    %t_ir_def:u64 = load.scalar<u64>(W, 229)
+    %t_ir_ad:u64 = load.scalar<u64>(W, 916)
+    %c_allow_d:bool = cmp.ne(%t_ir_ad, 0)
+    %t_def_eff:u64 = select.scalar(%c_allow_d, 0, %t_ir_def)
+    %t_ir_tot:u64 = bit.or(%t_ir_d, %t_def_eff)
+    store.scalar(W, 898, %t_ir_tot)
     call.direct(hy_reset, W)
     %t6:u64 = load.scalar<u64>(W, 76)
     call.direct(jc_merkle, H, W, E, G, 0, %t6)
@@ -1527,7 +1535,6 @@
     store.scalar(W, 892, %r41)
   }
   wave.else {
-    call.direct(hm_auto, P, O, H, W)
     call.direct(hm_check_fn, H, W, E)
     %v42:u64 = const.u64(3604480)
     %t43:u64 = load.scalar<u64>(W, 474)
@@ -1585,6 +1592,7 @@
       call.direct(pc_put, P, H, W, E, G)
     }
     call.direct(hf_561, W, %c80)
+    call.direct(hm_auto, P, O, H, W)
     store.scalar(W, 64, 0)
     %c89:bool = call.direct(hf_132, W)
     wave.if (%c89) {
@@ -1644,6 +1652,7 @@
   store.scalar(W, 903, 0)
   store.scalar(W, 904, 0)
   store.scalar(W, 905, 0)
+  store.scalar(W, 916, 0)
   wave.while iter(%w8 = %hk0) -> (%w8e) {
     proof.terminates(max_steps = 1099511627776)
     %c9:bool = cmp.lt(%w8, 16)
@@ -1753,18 +1762,25 @@
             }
           }
           wave.else {
-            %c28:bool = cmp.gt(%t24, 1)
-            %t31:u64 = call.direct(hf_11, H, %t21)
-            %c33:bool = call.direct(hf_19, %c28, %t31, 45)
-            %c34:bool = call.direct(hf_35, %t24, 0, %c33)
-            %t35:u64 = load.scalar<u64>(W, 894)
-            %c37:bool = call.direct(hf_60, %c34, %t35, 0)
-            wave.if (%c37) {
-              store.scalar(W, 895, 1)
+            %is_ad:u64 = call.direct(hm_eq, H, %t21, %t24, 279, 16)
+            %b_ad:bool = cmp.eq(%is_ad, 1)
+            wave.if (%b_ad) {
+              store.scalar(W, 916, 1)
             }
             wave.else {
-              %t38:u64 = iadd(%w14, 1)
-              store.scalar(W, 894, %t38)
+              %c28:bool = cmp.gt(%t24, 1)
+              %t31:u64 = call.direct(hf_11, H, %t21)
+              %c33:bool = call.direct(hf_19, %c28, %t31, 45)
+              %c34:bool = call.direct(hf_35, %t24, 0, %c33)
+              %t35:u64 = load.scalar<u64>(W, 894)
+              %c37:bool = call.direct(hf_60, %c34, %t35, 0)
+              wave.if (%c37) {
+                store.scalar(W, 895, 1)
+              }
+              wave.else {
+                %t38:u64 = iadd(%w14, 1)
+                store.scalar(W, 894, %t38)
+              }
             }
           }
         }
