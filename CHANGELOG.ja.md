@@ -6,6 +6,27 @@
 
 ---
 
+## [v0.4.3] - 2026-12-29 — 実用純 `.jots` 標準ライブラリ拡張（`regex`, `csv_toml`, `https_client`）・仕様駆動 `jot migrate`・複数ノード `jot build <graph.jotg>`
+
+`v0.4.3` では純 `.jots` `@import` 標準ライブラリを **29 モジュール** へ拡張し、JSON 仕様から検証済み 4 層 `.jots` ユニットを自動生成する `jot migrate --scaffold-spec` と、合成グラフ `.jotg` を一括リンク＆ビルドする統一純 `.jots` `jot build <graph.jotg>` を実装しました。
+
+### 主な変更点
+
+- **実用ゼロアロケーション標準ライブラリ 3 モジュール追加（`lib/` → 全 29 モジュール）**:
+  - **`lib/regex.jots`**: バックトラック一切なし（ReDoS 耐性・線形時間）の Thompson NFA ビットセット正規表現エンジン（`regex_compile`, `regex_match_at`, `regex_search`, `regex_glob_match`、`^`/`$`/`.`/`[a-z]`/`[^x]`/`\d`/`\w`/`\s`/`*`/`+`/`?` 対応）。
+  - **`lib/csv_toml.jots`**: ゼロアロケーション RFC 4180 CSV フィールド解析／アンエスケープ（`csv_next_field`, `csv_unescape`）および TOML セクション／キー解析（`toml_find_key`：コメント・`[section]`・引用文字列・整数・真偽値）。
+  - **`lib/https_client.jots`**: `lib/http.jots` と `lib/tls13.jots`（ChaCha20-Poly1305 AEAD 復号）を組み合わせた純 `.jots` HTTPS リクエスト生成・応答検証ライブラリ（`https_build_get_request`, `https_parse_response`, `https_tls13_open_response`）。
+  - **`examples/app_stdlib_pack.jots`**: 全 3 モジュールを `proof.zero_alloc()` 下で一括検証・実行する統合サンプル（`JOT-CERT/6` + `JOT-HYBRID/8` PASS、実機 W^X 実行 200 µs）。
+- **JSON 仕様駆動の検証済み雛形生成（`tools/jotmigrate.jots --scaffold-spec <spec.json>`）**:
+  - `unit` / `wcet` / `scale` / `bias` を JSON 仕様から読み取り、`proof.zero_alloc()` + `proof.wcet_cycles(<wcet>)` 付き 4 層 `.jots` ユニットを自動生成（`JOT-MIGRATE/1` `SCAFFOLD_SPEC` JSON 出力）。
+- **統一ドライバー複数ノードグラフビルド（`tools/jot.jots`: `jot build <graph.jotg>`）**:
+  - `.jotg` マニフェストを自動判別し、まず純 `.jots` `jotlink`（`JOT-COMP-CERT/1`）を fail-closed で検証した後、全 `@node <name> <relpath>` を純 `.jots` `jotbuild` で一括ビルド（`JOT-GRAPH-BUILD/1 BUILT nodes=<k>`）。
+- **敵対的 Suite 100（全 100 スイート）＆ Dual-OS 検証**:
+  - **Suite 100**（`tests/jot_tests_phase7.cpp`）を追加し、`app_stdlib_pack.jots`・`jot migrate --scaffold-spec` 生成ユニットの検証＋W^X 実実行・`jot build examples/app_modular_tick.jotg`・不正 `.jotg` の fail-closed 拒否をすべて実証。
+  - Windows MSVC（`/W4 /WX` 警告 0）・Linux GCC 14.3.0（`-Wall -Wextra -Werror` 警告 0）双方で Suite 100 / Suite 58 / `bootstrap_pure` 不動点（`pe-exe: a72036de...`, `elf-exe: 20c3272a...`）完全通過。
+
+---
+
 ## [v0.4.2] - 2026-12-29 — 純 `.jots` ツールチェーン完全同期：`tools/jotbuild.jots` への `cap.win_*` ＆ `cap.io_ring_*` スタンドアロン AOT 統合
 
 `v0.4.2` では Stage 0 C++ と純 `.jots` 自己ホスト版ツールチェーン（`tools/jotbuild.jots`）の間に残っていたスタンドアロン AOT 機能差を解消しました。ゼロ C++ `jotc2` でビルドした純 `.jots` `jotbuild` / 統一 `jot build` 単体で、ネイティブ GUI/音声（`cap.win_*`, `CapOpId 72..76`, `@cap.grant(win)`）およびゼロ libc カーネル非同期 I/O リング（`cap.io_ring_*`, `CapOpId 94..101`, Win32 IOCP / Linux `io_uring 425/426/427`）の PE32+ / ELF64 実行ファイルを `JOT-S1-CERT/1` 認定付きで直接出力できます。`stage1/jotc.jots` の不動点 SHA-256 および `jot_os_pure.elf`（`66851ff99d...`）は 1 バイトも変わらず完全維持されます。

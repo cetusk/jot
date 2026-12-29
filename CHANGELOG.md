@@ -6,6 +6,27 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.4.3] - 2026-12-29 — Practical Pure-`.jots` Stdlib (`regex`, `csv_toml`, `https_client`), Spec-Driven `jot migrate` & Multi-Node `jot build <graph.jotg>`
+
+`v0.4.3` expands the pure-`.jots` `@import` standard library to **29 modules** and adds end-to-end spec-driven migration scaffolding plus single-command compositional graph building in the unified pure-`.jots` `jot` driver.
+
+### Highlights
+
+- **3 New Zero-Alloc Pure-`.jots` `@import` Standard Library Modules (`lib/` → 29 modules)**:
+  - **`lib/regex.jots`**: Zero-alloc linear-time Thompson NFA bitset regex engine (`regex_compile`, `regex_match_at`, `regex_search`, `regex_glob_match`) supporting `^`, `$`, `.`, `[a-z]`, `[^x]`, `\d`/`\w`/`\s`/`\D`, `*`, `+`, `?` with zero backtracking (ReDoS-proof even on pathological `a*a*a*a*a*a*b`).
+  - **`lib/csv_toml.jots`**: Zero-alloc RFC 4180 CSV field scanner/unescaper (`csv_next_field`, `csv_unescape`) and TOML section/key parser (`toml_find_key` supporting `#` comments, `[section]`, quoted strings, `u64`, and booleans).
+  - **`lib/https_client.jots`**: Pure-`.jots` HTTPS request/response composition layer (`https_build_get_request`, `https_parse_response`, `https_tls13_open_response`) composing `lib/http.jots` + `lib/tls13.jots` ChaCha20-Poly1305 AEAD decryption.
+  - **`examples/app_stdlib_pack.jots`**: Verified `proof.zero_alloc()` integration unit exercising all 3 modules under `JOT-CERT/6` + `JOT-HYBRID/8` (200 µs live W^X run).
+- **Spec-Driven Verified Scaffolding (`tools/jotmigrate.jots --scaffold-spec <spec.json>`)**:
+  - Parses JSON specs (`unit`, `wcet`, `scale`, `bias`) and emits ready-to-verify 4-layer `.jots` units (`Out[i] = In[i] * scale + bias`) with `proof.zero_alloc()` and `proof.wcet_cycles(<wcet>)`, reporting `JOT-MIGRATE/1` `SCAFFOLD_SPEC` JSON metadata.
+- **Unified Multi-Node Graph Build (`tools/jot.jots`: `jot build <graph.jotg>`)**:
+  - Detects `.jotg` manifests in `jot build`, runs pure-`.jots` `jotlink` (`JOT-COMP-CERT/1`) fail-closed first, then iterates every `@node <name> <relpath>` and invokes pure-`.jots` `jotbuild` to emit every verified node binary (`JOT-GRAPH-BUILD/1 BUILT nodes=<k>`).
+- **Adversarial Suite 100 (`kTotalSuites = 100`) & Dual-OS Verification**:
+  - Added **Suite 100** (`tests/jot_tests_phase7.cpp`) verifying `examples/app_stdlib_pack.jots`, pure-`.jots` `jot migrate --scaffold-spec` end-to-end verification + live W^X execution, pure-`.jots` `jot build examples/app_modular_tick.jotg`, and fail-closed rejection on malformed `.jotg` manifests.
+  - Verified on both Windows MSVC (`/W4 /WX`, 0 warnings) and Linux GCC 14.3.0 (`-Wall -Wextra -Werror`, 0 warnings), with `bootstrap_pure` fixed points (`pe-exe: a72036de...`, `elf-exe: 20c3272a...`) and Suite 58 (`154/154`) intact.
+
+---
+
 ## [v0.4.2] - 2026-12-29 — Complete Pure-`.jots` Toolchain Sync: `cap.win_*` & `cap.io_ring_*` Standalone AOT in `jotbuild`
 
 `v0.4.2` closes the standalone AOT capability gap between Stage 0 C++ and the pure-`.jots` self-hosted toolchain (`tools/jotbuild.jots`): pure-`.jots` `jotbuild` (compiled from zero-C++ `jotc2`) now directly emits `JOT-S1-CERT/1`-certified, zero-libc standalone Windows PE32+ and Linux ELF64 executables for BOTH native GUI/audio (`cap.win_*`, `CapOpId 72..76`, `@cap.grant(win)`) and kernel async I/O rings (`cap.io_ring_*`, `CapOpId 94..101`, Win32 IOCP / Linux `io_uring` syscalls `425/426/427`) — with zero changes to `stage1/jotc.jots` (preserving the cross-OS fixed point `SHA-256(jotc2) == SHA-256(jotc3)`) and byte-identical `jot_os_pure.elf` (`66851ff99d...`).

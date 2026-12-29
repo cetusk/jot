@@ -4,13 +4,32 @@
 @unit jotmigrate
 @cap.grant(stdio, fs_read, fs_write, args)
 
-@const bytes JM_USAGE = utf8("usage: jotmigrate --diff <ref> <cand> [--json] | --scaffold <unit> -o <out.jots> [--json]\n")
+@const bytes JM_USAGE = utf8("usage: jotmigrate --diff <ref> <cand> [--json] | --scaffold <unit> -o <out.jots> [--json] | --scaffold-spec <spec.json> -o <out.jots> [--json]\n")
 @const bytes JM_ERR_IO = utf8("JOT-MIGRATE/1 ERROR cannot read/write file\n")
 @const bytes JM_FLAG_SCAF = utf8("--scaffold")
+@const bytes JM_FLAG_SPEC = utf8("--scaffold-spec")
 @const bytes JM_FLAG_DIFF = utf8("--diff")
 @const bytes JM_FLAG_JSON = utf8("--json")
 @const bytes JM_FLAG_O = utf8("-o")
 @const bytes JM_HEX_DIG = utf8("0123456789abcdef")
+@const bytes JM_K_UNIT = utf8("\"unit\"")
+@const bytes JM_K_WCET = utf8("\"wcet\"")
+@const bytes JM_K_SCALE = utf8("\"scale\"")
+@const bytes JM_K_BIAS = utf8("\"bias\"")
+@const bytes JM_TXT_SP0 = utf8("JOT-MIGRATE/1 SCAFFOLD-SPEC unit=")
+@const bytes JM_TXT_SP1 = utf8(" wcet=")
+@const bytes JM_TXT_SP2 = utf8(" scale=")
+@const bytes JM_TXT_SP3 = utf8(" bias=")
+@const bytes JM_JS_SP0 = utf8("{\"schema\":\"JOT-MIGRATE/1\",\"verdict\":\"SCAFFOLD_SPEC\",\"unit\":\"")
+@const bytes JM_JS_SP1 = utf8("\",\"wcet\":")
+@const bytes JM_JS_SP2 = utf8(",\"scale\":")
+@const bytes JM_JS_SP3 = utf8(",\"bias\":")
+@const bytes JM_JS_SP4 = utf8(",\"bytes\":")
+@const bytes JM_SP_P2 = utf8("\n@cap.grant(none)\n@axiom spec(N:u64, In:region<u64,N>, Out:region_mut<u64,N>) -> u64 {\n  fp.mode(strict_ieee, ftz_daz=off)\n  axiom.grounding(dim: In -> Out, map: ")
+@const bytes JM_SP_P3 = utf8("(N, In, Out), oracle: spec(0, In, Out) == 0)\n  req region.disjoint(In, Out)\n  req proof.align(In, 32)\n  req proof.align(Out, 32)\n  req proof.size(N <= 4096)\n  req proof.zero_alloc()\n  req proof.wcet_cycles(")
+@const bytes JM_SP_P4 = utf8(")\n  ensures writes(Out)\n}\n@topology topo(N, In, Out) {\n  tier.residency(In, l2_stream)\n  tier.residency(Out, l2_stream)\n  layout.synthesize(In, contiguous<align=32>)\n  layout.synthesize(Out, contiguous<align=32>)\n  core.pin(pcore, efficiency_class > 0)\n}\n@wave pipe<W=1>(N, In, Out) verifies_algebraic(spec) {\n  %sc:u64 = const.u64(")
+@const bytes JM_SP_P5 = utf8(")\n  %bs:u64 = const.u64(")
+@const bytes JM_SP_P6 = utf8(")\n  wave.for %i = 0 to N step 1 unroll(1) {\n    proof.terminates(steps = N)\n    proof.affine_bounds(%i < N)\n    %x:u64 = load.scalar<u64>(In, %i)\n    %m:u64 = imul(%x, %sc)\n    %y:u64 = iadd(%m, %bs)\n    store.scalar(Out, %i, %y)\n  }\n  %z:u64 = const.u64(0)\n  wave.return(%z)\n}\n@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n  abi.reg_graph in(ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)\n  abi.spill_frame(auto, max_scratch=512)\n  code.dsb_align(64)\n  uop.lower(wave_ssa)\n  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n")
 
 @const bytes JM_TXT_EQ0 = utf8("JOT-MIGRATE/1 EQUIVALENT bytes=")
 @const bytes JM_TXT_EQ1 = utf8(" sha256=")
@@ -129,6 +148,443 @@
     wave.yield(%p2)
   }
   wave.return(%pE)
+}
+
+@fn jm_eq_spec(Arg:region<u8,512>, alen:u64) -> u64 {
+  proof.stack_bound(256)
+  %tl:u64 = const.len(JM_FLAG_SPEC)
+  %eq_l:bool = cmp.eq(alen, %tl)
+  wave.if (%eq_l) -> (%res:u64) {
+    %z0:u64 = const.u64(0)
+    %o1:u64 = const.u64(1)
+    wave.while iter(%i = %z0, %ok = %o1) -> (%iE, %okE) {
+      proof.terminates(max_steps = 24)
+      %g0:bool = cmp.lt(%i, %tl)
+      %g1:bool = cmp.lt(%i, 512)
+      %g2:bool = cmp.eq(%ok, 1)
+      %ga:bool = bit.and(%g0, %g1)
+      %go:bool = bit.and(%ga, %g2)
+      wave.cond(%go)
+      proof.bounds(%i < 512)
+      %a:u8 = load.scalar<u8>(Arg, %i)
+      proof.bounds(%i < %tl)
+      %b:u8 = const.load<u8>(JM_FLAG_SPEC, %i)
+      %m:bool = cmp.eq(%a, %b)
+      %nok:u64 = select.scalar(%m, 1, 0)
+      %ni:u64 = iadd(%i, 1)
+      wave.yield(%ni, %nok)
+    }
+    %zi:u64 = bit.and(%iE, 0)
+    %r:u64 = bit.or(%okE, %zi)
+    wave.yield(%r)
+  }
+  wave.else {
+    %z:u64 = const.u64(0)
+    wave.yield(%z)
+  }
+  wave.return(%res)
+}
+
+@fn jm_put_c_sp2(Out:region_mut<u8,65536>, pos:u64) -> u64 {
+  proof.stack_bound(256)
+  %l:u64 = const.len(JM_SP_P2)
+  %z0:u64 = const.u64(0)
+  wave.while iter(%i = %z0, %p = pos) -> (%iE, %pE) {
+    proof.terminates(max_steps = 256)
+    %g0:bool = cmp.lt(%i, %l)
+    %g1:bool = cmp.lt(%p, 65536)
+    %go:bool = bit.and(%g0, %g1)
+    wave.cond(%go)
+    proof.bounds(%i < %l)
+    %ch:u8 = const.load<u8>(JM_SP_P2, %i)
+    proof.bounds(%p < 65536)
+    store.scalar(Out, %p, %ch)
+    %ni:u64 = iadd(%i, 1)
+    %np:u64 = iadd(%p, 1)
+    wave.yield(%ni, %np)
+  }
+  %zi:u64 = bit.and(%iE, 0)
+  %out:u64 = bit.or(%pE, %zi)
+  wave.return(%out)
+}
+
+@fn jm_put_c_sp3(Out:region_mut<u8,65536>, pos:u64) -> u64 {
+  proof.stack_bound(256)
+  %l:u64 = const.len(JM_SP_P3)
+  %z0:u64 = const.u64(0)
+  wave.while iter(%i = %z0, %p = pos) -> (%iE, %pE) {
+    proof.terminates(max_steps = 512)
+    %g0:bool = cmp.lt(%i, %l)
+    %g1:bool = cmp.lt(%p, 65536)
+    %go:bool = bit.and(%g0, %g1)
+    wave.cond(%go)
+    proof.bounds(%i < %l)
+    %ch:u8 = const.load<u8>(JM_SP_P3, %i)
+    proof.bounds(%p < 65536)
+    store.scalar(Out, %p, %ch)
+    %ni:u64 = iadd(%i, 1)
+    %np:u64 = iadd(%p, 1)
+    wave.yield(%ni, %np)
+  }
+  %zi:u64 = bit.and(%iE, 0)
+  %out:u64 = bit.or(%pE, %zi)
+  wave.return(%out)
+}
+
+@fn jm_put_c_sp4(Out:region_mut<u8,65536>, pos:u64) -> u64 {
+  proof.stack_bound(256)
+  %l:u64 = const.len(JM_SP_P4)
+  %z0:u64 = const.u64(0)
+  wave.while iter(%i = %z0, %p = pos) -> (%iE, %pE) {
+    proof.terminates(max_steps = 512)
+    %g0:bool = cmp.lt(%i, %l)
+    %g1:bool = cmp.lt(%p, 65536)
+    %go:bool = bit.and(%g0, %g1)
+    wave.cond(%go)
+    proof.bounds(%i < %l)
+    %ch:u8 = const.load<u8>(JM_SP_P4, %i)
+    proof.bounds(%p < 65536)
+    store.scalar(Out, %p, %ch)
+    %ni:u64 = iadd(%i, 1)
+    %np:u64 = iadd(%p, 1)
+    wave.yield(%ni, %np)
+  }
+  %zi:u64 = bit.and(%iE, 0)
+  %out:u64 = bit.or(%pE, %zi)
+  wave.return(%out)
+}
+
+@fn jm_put_c_sp5(Out:region_mut<u8,65536>, pos:u64) -> u64 {
+  proof.stack_bound(256)
+  %l:u64 = const.len(JM_SP_P5)
+  %z0:u64 = const.u64(0)
+  wave.while iter(%i = %z0, %p = pos) -> (%iE, %pE) {
+    proof.terminates(max_steps = 64)
+    %g0:bool = cmp.lt(%i, %l)
+    %g1:bool = cmp.lt(%p, 65536)
+    %go:bool = bit.and(%g0, %g1)
+    wave.cond(%go)
+    proof.bounds(%i < %l)
+    %ch:u8 = const.load<u8>(JM_SP_P5, %i)
+    proof.bounds(%p < 65536)
+    store.scalar(Out, %p, %ch)
+    %ni:u64 = iadd(%i, 1)
+    %np:u64 = iadd(%p, 1)
+    wave.yield(%ni, %np)
+  }
+  %zi:u64 = bit.and(%iE, 0)
+  %out:u64 = bit.or(%pE, %zi)
+  wave.return(%out)
+}
+
+@fn jm_put_c_sp6(Out:region_mut<u8,65536>, pos:u64) -> u64 {
+  proof.stack_bound(256)
+  %l:u64 = const.len(JM_SP_P6)
+  %z0:u64 = const.u64(0)
+  wave.while iter(%i = %z0, %p = pos) -> (%iE, %pE) {
+    proof.terminates(max_steps = 1024)
+    %g0:bool = cmp.lt(%i, %l)
+    %g1:bool = cmp.lt(%p, 65536)
+    %go:bool = bit.and(%g0, %g1)
+    wave.cond(%go)
+    proof.bounds(%i < %l)
+    %ch:u8 = const.load<u8>(JM_SP_P6, %i)
+    proof.bounds(%p < 65536)
+    store.scalar(Out, %p, %ch)
+    %ni:u64 = iadd(%i, 1)
+    %np:u64 = iadd(%p, 1)
+    wave.yield(%ni, %np)
+  }
+  %zi:u64 = bit.and(%iE, 0)
+  %out:u64 = bit.or(%pE, %zi)
+  wave.return(%out)
+}
+
+@fn jm_find_json_key(Buf:region<u8,262144>, blen:u64, kid:u64) -> u64 {
+  proof.stack_bound(256)
+  %z0:u64 = const.u64(0)
+  %none:u64 = const.u64(18446744073709551615)
+  %k0:bool = cmp.eq(kid, 0)
+  %k1:bool = cmp.eq(kid, 1)
+  %k2:bool = cmp.eq(kid, 2)
+  %l0:u64 = const.len(JM_K_UNIT)
+  %l1:u64 = const.len(JM_K_WCET)
+  %l2:u64 = const.len(JM_K_SCALE)
+  %l3:u64 = const.len(JM_K_BIAS)
+  %la:u64 = select.scalar(%k2, %l2, %l3)
+  %lb:u64 = select.scalar(%k1, %l1, %la)
+  %kl:u64 = select.scalar(%k0, %l0, %lb)
+  %lim_ok:bool = cmp.ge(blen, %kl)
+  %lim0:u64 = isub(blen, %kl)
+  %lim:u64 = select.scalar(%lim_ok, %lim0, %z0)
+  wave.while iter(%i = %z0, %hit = %none) -> (%iE, %hE) {
+    proof.terminates(max_steps = 16384)
+    %c0:bool = cmp.le(%i, %lim)
+    %c1:bool = cmp.lt(%i, 262144)
+    %c2:bool = cmp.eq(%hit, %none)
+    %ca:bool = bit.and(%c0, %c1)
+    %go:bool = bit.and(%ca, %c2)
+    wave.cond(%go)
+    %o1:u64 = const.u64(1)
+    wave.while iter(%j = %z0, %ok = %o1) -> (%jE, %okE) {
+      proof.terminates(max_steps = 16)
+      %jc0:bool = cmp.lt(%j, %kl)
+      %jc1:bool = cmp.eq(%ok, 1)
+      %idx:u64 = iadd(%i, %j)
+      %jc2:bool = cmp.lt(%idx, 262144)
+      %jca:bool = bit.and(%jc0, %jc1)
+      %jgo:bool = bit.and(%jca, %jc2)
+      wave.cond(%jgo)
+      proof.bounds(%idx < 262144)
+      %ch:u8 = load.scalar<u8>(Buf, %idx)
+      %s0:bool = cmp.lt(%j, %l0)
+      %s1:bool = cmp.lt(%j, %l1)
+      %s2:bool = cmp.lt(%j, %l2)
+      %s3:bool = cmp.lt(%j, %l3)
+      %j0:u64 = select.scalar(%s0, %j, %z0)
+      %j1:u64 = select.scalar(%s1, %j, %z0)
+      %j2:u64 = select.scalar(%s2, %j, %z0)
+      %j3:u64 = select.scalar(%s3, %j, %z0)
+      proof.bounds(%j0 < %l0)
+      %b0:u8 = const.load<u8>(JM_K_UNIT, %j0)
+      proof.bounds(%j1 < %l1)
+      %b1:u8 = const.load<u8>(JM_K_WCET, %j1)
+      proof.bounds(%j2 < %l2)
+      %b2:u8 = const.load<u8>(JM_K_SCALE, %j2)
+      proof.bounds(%j3 < %l3)
+      %b3:u8 = const.load<u8>(JM_K_BIAS, %j3)
+      %ba:u8 = select.scalar(%k2, %b2, %b3)
+      %bb:u8 = select.scalar(%k1, %b1, %ba)
+      %bc:u8 = select.scalar(%k0, %b0, %bb)
+      %eq:bool = cmp.eq(%ch, %bc)
+      %nok:u64 = select.scalar(%eq, %o1, %z0)
+      %nj:u64 = iadd(%j, 1)
+      wave.yield(%nj, %nok)
+    }
+    %is_hit:bool = cmp.eq(%okE, 1)
+    %after:u64 = iadd(%i, %kl)
+    %nh:u64 = select.scalar(%is_hit, %after, %hit)
+    %zj:u64 = bit.and(%jE, 0)
+    %ni:u64 = iadd(%i, 1)
+    %ni2:u64 = bit.or(%ni, %zj)
+    wave.yield(%ni2, %nh)
+  }
+  %zi:u64 = bit.and(%iE, 0)
+  %out:u64 = bit.or(%hE, %zi)
+  wave.return(%out)
+}
+
+@fn jm_parse_json_u64(Buf:region<u8,262144>, blen:u64, kid:u64, defv:u64) -> u64 {
+  proof.stack_bound(384)
+  %none:u64 = const.u64(18446744073709551615)
+  %at:u64 = call.direct(jm_find_json_key, Buf, blen, kid)
+  %found:bool = cmp.ne(%at, %none)
+  wave.if (%found) -> (%ret:u64) {
+    %z0:u64 = const.u64(0)
+    wave.while iter(%p = %at, %got = %z0, %val = %z0) -> (%pE, %gE, %vE) {
+      proof.terminates(max_steps = 64)
+      %c0:bool = cmp.lt(%p, blen)
+      %c1:bool = cmp.lt(%p, 262144)
+      %c2:bool = cmp.lt(%got, 2)
+      %ca:bool = bit.and(%c0, %c1)
+      %go:bool = bit.and(%ca, %c2)
+      wave.cond(%go)
+      proof.bounds(%p < 262144)
+      %ch8:u8 = load.scalar<u8>(Buf, %p)
+      %ch:u64 = cast.zext<u64>(%ch8)
+      %g0:bool = cmp.ge(%ch, 48)
+      %l9:bool = cmp.le(%ch, 57)
+      %dig:bool = bit.and(%g0, %l9)
+      %k1:u64 = const.u64(1)
+      %k2:u64 = const.u64(2)
+      %in_num:bool = cmp.eq(%got, 1)
+      %v10:u64 = imul(%val, 10)
+      %dv:u64 = isub(%ch, 48)
+      %v11:u64 = iadd(%v10, %dv)
+      %nv:u64 = select.scalar(%dig, %v11, %val)
+      %ng_stop:u64 = select.scalar(%in_num, %k2, %z0)
+      %ng:u64 = select.scalar(%dig, %k1, %ng_stop)
+      %np:u64 = iadd(%p, 1)
+      wave.yield(%np, %ng, %nv)
+    }
+    %has_v:bool = cmp.ne(%gE, 0)
+    %zp:u64 = bit.and(%pE, 0)
+    %r0:u64 = select.scalar(%has_v, %vE, defv)
+    %r1:u64 = bit.or(%r0, %zp)
+    wave.yield(%r1)
+  }
+  wave.else {
+    wave.yield(defv)
+  }
+  wave.return(%ret)
+}
+
+@fn jm_parse_json_unit(Buf:region<u8,262144>, blen:u64, UnitOut:region_mut<u8,512>) -> u64 {
+  proof.stack_bound(384)
+  %z0:u64 = const.u64(0)
+  %none:u64 = const.u64(18446744073709551615)
+  %at:u64 = call.direct(jm_find_json_key, Buf, blen, %z0)
+  %found:bool = cmp.ne(%at, %none)
+  wave.if (%found) -> (%ret:u64) {
+    wave.while iter(%p = %at, %st = %z0, %ol = %z0) -> (%pE, %stE, %olE) {
+      proof.terminates(max_steps = 128)
+      %c0:bool = cmp.lt(%p, blen)
+      %c1:bool = cmp.lt(%p, 262144)
+      %c2:bool = cmp.lt(%st, 2)
+      %ca:bool = bit.and(%c0, %c1)
+      %go:bool = bit.and(%ca, %c2)
+      wave.cond(%go)
+      proof.bounds(%p < 262144)
+      %ch:u8 = load.scalar<u8>(Buf, %p)
+      %iq:bool = cmp.eq(%ch, 34)
+      %st0:bool = cmp.eq(%st, 0)
+      %st1:bool = cmp.eq(%st, 1)
+      %k1:u64 = const.u64(1)
+      %k2:u64 = const.u64(2)
+      %open:bool = bit.and(%st0, %iq)
+      %close:bool = bit.and(%st1, %iq)
+      %take:bool = bit.and(%st1, %iq)
+      %ntake:bool = bit.xor(%take, 1)
+      %emit_b:bool = bit.and(%st1, %ntake)
+      %room:bool = cmp.lt(%ol, 48)
+      %do_emit:bool = bit.and(%emit_b, %room)
+      wave.if (%do_emit) -> (%nol:u64) {
+        proof.bounds(%ol < 512)
+        store.scalar(UnitOut, %ol, %ch)
+        %ol1:u64 = iadd(%ol, 1)
+        wave.yield(%ol1)
+      }
+      wave.else {
+        wave.yield(%ol)
+      }
+      %ns0:u64 = select.scalar(%close, %k2, %st)
+      %ns:u64 = select.scalar(%open, %k1, %ns0)
+      %np:u64 = iadd(%p, 1)
+      wave.yield(%np, %ns, %nol)
+    }
+    %zp:u64 = bit.and(%pE, 0)
+    %zs:u64 = bit.and(%stE, 0)
+    %zz:u64 = bit.or(%zp, %zs)
+    %r:u64 = bit.or(%olE, %zz)
+    wave.yield(%r)
+  }
+  wave.else {
+    wave.yield(%z0)
+  }
+  wave.return(%ret)
+}
+
+@fn jm_do_scaffold_spec(RefBuf:region_mut<u8,262144>, OutBuf:region_mut<u8,65536>, SpecPath:region<u8,512>, spl:u64, OutPath:region<u8,512>, opl:u64, want_json:u64) -> u64 {
+  proof.stack_bound(1536)
+  %spl_ok:bool = cmp.le(spl, 512)
+  %spl_c:u64 = select.scalar(%spl_ok, spl, 512)
+  %opl_ok:bool = cmp.le(opl, 512)
+  %opl_c:u64 = select.scalar(%opl_ok, opl, 512)
+  %nread:u64 = cap.fs_read(SpecPath, %spl_c, RefBuf, 262144)
+  %none:u64 = const.u64(18446744073709551615)
+  %rd_ok:bool = cmp.ne(%nread, %none)
+  wave.if (%rd_ok) -> (%rc:u64) {
+    %Unit:local_mut<u8,512> = local.buf<u8,512>()
+    %ulen:u64 = call.direct(jm_parse_json_unit, RefBuf, %nread, %Unit)
+    %vok:u64 = call.direct(jm_valid_ident, %Unit, %ulen)
+    %good_u:bool = cmp.eq(%vok, 1)
+    wave.if (%good_u) -> (%r1:u64) {
+      %k1:u64 = const.u64(1)
+      %k2:u64 = const.u64(2)
+      %k3:u64 = const.u64(3)
+      %dw:u64 = const.u64(200000)
+      %z0:u64 = const.u64(0)
+      %wcet:u64 = call.direct(jm_parse_json_u64, RefBuf, %nread, %k1, %dw)
+      %scale:u64 = call.direct(jm_parse_json_u64, RefBuf, %nread, %k2, %k1)
+      %bias:u64 = call.direct(jm_parse_json_u64, RefBuf, %nread, %k3, %z0)
+      %p0:u64 = call.direct(jm_put_const_sc0, OutBuf, %z0)
+      %p1:u64 = call.direct(jm_put_slice, OutBuf, %p0, %Unit, %ulen)
+      %p2:u64 = call.direct(jm_put_const_sc1, OutBuf, %p1)
+      %p3:u64 = call.direct(jm_put_slice, OutBuf, %p2, %Unit, %ulen)
+      %p4:u64 = call.direct(jm_put_c_sp2, OutBuf, %p3)
+      %p5:u64 = call.direct(jm_put_slice, OutBuf, %p4, %Unit, %ulen)
+      %p6:u64 = call.direct(jm_put_c_sp3, OutBuf, %p5)
+      %p7:u64 = call.direct(jm_put_u64, OutBuf, %p6, %wcet)
+      %p8:u64 = call.direct(jm_put_c_sp4, OutBuf, %p7)
+      %p9:u64 = call.direct(jm_put_u64, OutBuf, %p8, %scale)
+      %p10:u64 = call.direct(jm_put_c_sp5, OutBuf, %p9)
+      %p11:u64 = call.direct(jm_put_u64, OutBuf, %p10, %bias)
+      %tot0:u64 = call.direct(jm_put_c_sp6, OutBuf, %p11)
+      %tot_ok:bool = cmp.le(%tot0, 65536)
+      %tot:u64 = select.scalar(%tot_ok, %tot0, 65536)
+      %wr:u64 = cap.fs_write(OutPath, %opl_c, OutBuf, %tot)
+      %wr_ok:bool = cmp.eq(%wr, %tot)
+      wave.if (%wr_ok) -> (%r2:u64) {
+        %N0:local_mut<u8,32> = local.buf<u8,32>()
+        %N1:local_mut<u8,32> = local.buf<u8,32>()
+        %N2:local_mut<u8,32> = local.buf<u8,32>()
+        %N3:local_mut<u8,32> = local.buf<u8,32>()
+        %NlB:local_mut<u8,4> = local.buf<u8,4>()
+        %nl8:u8 = const.u8(10)
+        store.scalar(%NlB, 0, %nl8)
+        %n0s:u64 = call.direct(strconv_fmt_u64, %N0, 32, 0, %wcet)
+        %n1s:u64 = call.direct(strconv_fmt_u64, %N1, 32, 0, %scale)
+        %n2s:u64 = call.direct(strconv_fmt_u64, %N2, 32, 0, %bias)
+        %n3s:u64 = call.direct(strconv_fmt_u64, %N3, 32, 0, %tot)
+        %js:bool = cmp.eq(want_json, 1)
+        wave.if (%js) {
+          %j0:u64 = const.len(JM_JS_SP0)
+          %j1:u64 = const.len(JM_JS_SP1)
+          %j2:u64 = const.len(JM_JS_SP2)
+          %j3:u64 = const.len(JM_JS_SP3)
+          %j4:u64 = const.len(JM_JS_SP4)
+          %j5:u64 = const.len(JM_JS_SC2)
+          %w0:u64 = cap.stdio_write(JM_JS_SP0, %j0)
+          %w1:u64 = cap.stdio_write(%Unit, %ulen)
+          %w2:u64 = cap.stdio_write(JM_JS_SP1, %j1)
+          %w3:u64 = cap.stdio_write(%N0, %n0s)
+          %w4:u64 = cap.stdio_write(JM_JS_SP2, %j2)
+          %w5:u64 = cap.stdio_write(%N1, %n1s)
+          %w6:u64 = cap.stdio_write(JM_JS_SP3, %j3)
+          %w7:u64 = cap.stdio_write(%N2, %n2s)
+          %w8:u64 = cap.stdio_write(JM_JS_SP4, %j4)
+          %w9:u64 = cap.stdio_write(%N3, %n3s)
+          %w10:u64 = cap.stdio_write(JM_JS_SC2, %j5)
+        }
+        wave.else {
+          %t0:u64 = const.len(JM_TXT_SP0)
+          %t1:u64 = const.len(JM_TXT_SP1)
+          %t2:u64 = const.len(JM_TXT_SP2)
+          %t3:u64 = const.len(JM_TXT_SP3)
+          %t4:u64 = const.len(JM_TXT_SC1)
+          %u0:u64 = cap.stdio_write(JM_TXT_SP0, %t0)
+          %u1:u64 = cap.stdio_write(%Unit, %ulen)
+          %u2:u64 = cap.stdio_write(JM_TXT_SP1, %t1)
+          %u3:u64 = cap.stdio_write(%N0, %n0s)
+          %u4:u64 = cap.stdio_write(JM_TXT_SP2, %t2)
+          %u5:u64 = cap.stdio_write(%N1, %n1s)
+          %u6:u64 = cap.stdio_write(JM_TXT_SP3, %t3)
+          %u7:u64 = cap.stdio_write(%N2, %n2s)
+          %u8:u64 = cap.stdio_write(JM_TXT_SC1, %t4)
+          %u9:u64 = cap.stdio_write(%N3, %n3s)
+          %u10:u64 = cap.stdio_write(%NlB, 1)
+        }
+        wave.yield(%z0)
+      }
+      wave.else {
+        %we:u64 = cap.stdio_write(JM_ERR_IO, 43)
+        wave.yield(%k1)
+      }
+      wave.yield(%r2)
+    }
+    wave.else {
+      %we2:u64 = cap.stdio_write(JM_ERR_IO, 43)
+      %e1:u64 = const.u64(1)
+      wave.yield(%e1)
+    }
+    wave.yield(%r1)
+  }
+  wave.else {
+    %we3:u64 = cap.stdio_write(JM_ERR_IO, 43)
+    %e1b:u64 = const.u64(1)
+    wave.yield(%e1b)
+  }
+  wave.return(%rc)
 }
 
 @fn jm_eq_scaf(Arg:region<u8,512>, alen:u64) -> u64 {
@@ -654,31 +1110,74 @@
       wave.yield(%r2)
     }
     wave.else {
-      %is_df:u64 = call.direct(jm_eq_diff, %A0, %l0)
-      %do_df:bool = cmp.eq(%is_df, 1)
-      %has3:bool = cmp.ge(%argc, 3)
-      %df_ok:bool = bit.and(%do_df, %has3)
-      wave.if (%df_ok) -> (%r4:u64) {
-        %l2b:u64 = cap.args_copy(2, %A2, 512)
-        %has4b:bool = cmp.ge(%argc, 4)
-        wave.if (%has4b) -> (%wj2:u64) {
-          %l3b:u64 = cap.args_copy(3, %A3, 512)
-          %jj2:u64 = call.direct(jm_eq_json, %A3, %l3b)
-          wave.yield(%jj2)
+      %is_sp:u64 = call.direct(jm_eq_spec, %A0, %l0)
+      %do_sp:bool = cmp.eq(%is_sp, 1)
+      wave.if (%do_sp) -> (%r4s:u64) {
+        %has4s:bool = cmp.ge(%argc, 4)
+        wave.if (%has4s) -> (%r4s2:u64) {
+          %l2s:u64 = cap.args_copy(2, %A2, 512)
+          %l3s:u64 = cap.args_copy(3, %A3, 512)
+          %is_os:u64 = call.direct(jm_eq_o, %A2, %l2s)
+          %os_ok:bool = cmp.eq(%is_os, 1)
+          wave.if (%os_ok) -> (%r4s3:u64) {
+            %has5s:bool = cmp.ge(%argc, 5)
+            wave.if (%has5s) -> (%wjs:u64) {
+              %l4s:u64 = cap.args_copy(4, %A4, 512)
+              %jjs:u64 = call.direct(jm_eq_json, %A4, %l4s)
+              wave.yield(%jjs)
+            }
+            wave.else {
+              %z0s:u64 = const.u64(0)
+              wave.yield(%z0s)
+            }
+            %srs:u64 = call.direct(jm_do_scaffold_spec, RefBuf, OutBuf, %A1, %l1, %A3, %l3s, %wjs)
+            wave.yield(%srs)
+          }
+          wave.else {
+            %ul_s:u64 = const.len(JM_USAGE)
+            %wus:u64 = cap.stdio_write(JM_USAGE, %ul_s)
+            %e2s:u64 = const.u64(2)
+            wave.yield(%e2s)
+          }
+          wave.yield(%r4s3)
         }
         wave.else {
-          %z0b:u64 = const.u64(0)
-          wave.yield(%z0b)
+          %ul_s2:u64 = const.len(JM_USAGE)
+          %wus2:u64 = cap.stdio_write(JM_USAGE, %ul_s2)
+          %e2s2:u64 = const.u64(2)
+          wave.yield(%e2s2)
         }
-        %dr:u64 = call.direct(jm_do_diff, RefBuf, CanBuf, OutBuf, %A1, %l1, %A2, %l2b, %wj2)
-        wave.yield(%dr)
+        wave.yield(%r4s2)
       }
       wave.else {
-        %wu4:u64 = cap.stdio_write(JM_USAGE, 90)
-        %e2d:u64 = const.u64(2)
-        wave.yield(%e2d)
+        %is_df:u64 = call.direct(jm_eq_diff, %A0, %l0)
+        %do_df:bool = cmp.eq(%is_df, 1)
+        %has3:bool = cmp.ge(%argc, 3)
+        %df_ok:bool = bit.and(%do_df, %has3)
+        wave.if (%df_ok) -> (%r4:u64) {
+          %l2b:u64 = cap.args_copy(2, %A2, 512)
+          %has4b:bool = cmp.ge(%argc, 4)
+          wave.if (%has4b) -> (%wj2:u64) {
+            %l3b:u64 = cap.args_copy(3, %A3, 512)
+            %jj2:u64 = call.direct(jm_eq_json, %A3, %l3b)
+            wave.yield(%jj2)
+          }
+          wave.else {
+            %z0b:u64 = const.u64(0)
+            wave.yield(%z0b)
+          }
+          %dr:u64 = call.direct(jm_do_diff, RefBuf, CanBuf, OutBuf, %A1, %l1, %A2, %l2b, %wj2)
+          wave.yield(%dr)
+        }
+        wave.else {
+          %ul_d:u64 = const.len(JM_USAGE)
+          %wu4:u64 = cap.stdio_write(JM_USAGE, %ul_d)
+          %e2d:u64 = const.u64(2)
+          wave.yield(%e2d)
+        }
+        wave.yield(%r4)
       }
-      wave.yield(%r4)
+      wave.yield(%r4s)
     }
     wave.yield(%r1)
   }

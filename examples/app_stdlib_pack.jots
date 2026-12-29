@@ -1,0 +1,356 @@
+@import "lib/regex.jots"
+@import "lib/csv_toml.jots"
+@import "lib/https_client.jots"
+@module app_stdlib_pack_mod
+@unit app_stdlib_pack
+@cap.grant(none)
+
+
+@const bytes P_PAT = utf8("^jot-[a-z]+-[0-9]+$")
+@const bytes P_OK = utf8("jot-core-42")
+@const bytes P_BAD = utf8("jot-CORE-42")
+@const bytes P_REDOS_PAT = utf8("a*a*a*a*a*a*b")
+@const bytes P_REDOS_TXT = utf8("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+@const bytes P_GLOB = utf8("lib/*.jots")
+@const bytes P_GLOB_T = utf8("lib/regex.jots")
+@const bytes P_CSV = utf8("name,val\n\"jot, \"\"v043\"\"\",42\n")
+@const bytes P_TOML = utf8("# config\n[server]\nport = 8443\ntls = true\nhost = \"localhost\"\n")
+@const bytes P_SEC = utf8("server")
+@const bytes P_K_PORT = utf8("port")
+@const bytes P_K_TLS = utf8("tls")
+@const bytes P_K_HOST = utf8("host")
+@const bytes P_HOST = utf8("example.local")
+@const bytes P_PATH = utf8("/api/v1")
+@const bytes P_RESP = utf8("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nHELLO")
+
+@fn copy_c_pat(Out:region_mut<u8,64>) -> u64 {
+  proof.stack_bound(128)
+  wave.for %i = 0 to 19 step 1 unroll(1) {
+    proof.terminates(steps = 19)
+    proof.affine_bounds(%i < 19)
+    %c:u8 = const.load<u8>(P_PAT, %i)
+    store.scalar(Out, %i, %c)
+  }
+  %n:u64 = const.u64(19)
+  wave.return(%n)
+}
+
+@fn copy_c_ok(Out:region_mut<u8,64>) -> u64 {
+  proof.stack_bound(128)
+  wave.for %i = 0 to 11 step 1 unroll(1) {
+    proof.terminates(steps = 11)
+    proof.affine_bounds(%i < 11)
+    %c:u8 = const.load<u8>(P_OK, %i)
+    store.scalar(Out, %i, %c)
+  }
+  %n:u64 = const.u64(11)
+  wave.return(%n)
+}
+
+@fn copy_c_bad(Out:region_mut<u8,64>) -> u64 {
+  proof.stack_bound(128)
+  wave.for %i = 0 to 11 step 1 unroll(1) {
+    proof.terminates(steps = 11)
+    proof.affine_bounds(%i < 11)
+    %c:u8 = const.load<u8>(P_BAD, %i)
+    store.scalar(Out, %i, %c)
+  }
+  %n:u64 = const.u64(11)
+  wave.return(%n)
+}
+
+@fn copy_c_redos_pat(Out:region_mut<u8,64>) -> u64 {
+  proof.stack_bound(128)
+  wave.for %i = 0 to 13 step 1 unroll(1) {
+    proof.terminates(steps = 13)
+    proof.affine_bounds(%i < 13)
+    %c:u8 = const.load<u8>(P_REDOS_PAT, %i)
+    store.scalar(Out, %i, %c)
+  }
+  %n:u64 = const.u64(13)
+  wave.return(%n)
+}
+
+@fn copy_c_redos_txt(Out:region_mut<u8,64>) -> u64 {
+  proof.stack_bound(128)
+  wave.for %i = 0 to 60 step 1 unroll(1) {
+    proof.terminates(steps = 60)
+    proof.affine_bounds(%i < 60)
+    %c:u8 = const.load<u8>(P_REDOS_TXT, %i)
+    store.scalar(Out, %i, %c)
+  }
+  %n:u64 = const.u64(60)
+  wave.return(%n)
+}
+
+@fn copy_c_glob(Out:region_mut<u8,64>) -> u64 {
+  proof.stack_bound(128)
+  wave.for %i = 0 to 10 step 1 unroll(1) {
+    proof.terminates(steps = 10)
+    proof.affine_bounds(%i < 10)
+    %c:u8 = const.load<u8>(P_GLOB, %i)
+    store.scalar(Out, %i, %c)
+  }
+  %n:u64 = const.u64(10)
+  wave.return(%n)
+}
+
+@fn copy_c_glob_t(Out:region_mut<u8,64>) -> u64 {
+  proof.stack_bound(128)
+  wave.for %i = 0 to 14 step 1 unroll(1) {
+    proof.terminates(steps = 14)
+    proof.affine_bounds(%i < 14)
+    %c:u8 = const.load<u8>(P_GLOB_T, %i)
+    store.scalar(Out, %i, %c)
+  }
+  %n:u64 = const.u64(14)
+  wave.return(%n)
+}
+
+@fn run_regex_tests(Out:region_mut<u64,16>) -> u64 {
+  proof.stack_bound(1280)
+  %Prog:local_mut<u64,64> = local.buf<u64,64>()
+  %B0:local_mut<u8,64> = local.buf<u8,64>()
+  %B1:local_mut<u8,64> = local.buf<u8,64>()
+  %k64:u64 = const.u64(64)
+  %z0:u64 = const.u64(0)
+  %pl:u64 = call.direct(copy_c_pat, %B0)
+  %na:u64 = call.direct(regex_compile, %B0, 64, %pl, %Prog)
+  %tl1:u64 = call.direct(copy_c_ok, %B1)
+  %m1:u64 = call.direct(regex_search, %Prog, %B1, 64, %tl1)
+  %tl2:u64 = call.direct(copy_c_bad, %B1)
+  %m2:u64 = call.direct(regex_search, %Prog, %B1, 64, %tl2)
+  %rp:u64 = call.direct(copy_c_redos_pat, %B0)
+  %na2:u64 = call.direct(regex_compile, %B0, 64, %rp, %Prog)
+  %rt:u64 = call.direct(copy_c_redos_txt, %B1)
+  %k1:u64 = const.u64(1)
+  %m3:u64 = call.direct(regex_match_at, %Prog, %B1, 64, %rt, %z0, %k1)
+  %gp:u64 = call.direct(copy_c_glob, %B0)
+  %gt:u64 = call.direct(copy_c_glob_t, %B1)
+  %g1:u64 = call.direct(regex_glob_match, %B0, 64, %gp, %B1, 64, %gt)
+  store.scalar(Out, 0, %na)
+  store.scalar(Out, 1, %m1)
+  store.scalar(Out, 2, %m2)
+  store.scalar(Out, 3, %m3)
+  store.scalar(Out, 4, %g1)
+  %ok0:bool = cmp.eq(%m1, 0)
+  %none:u64 = const.u64(18446744073709551615)
+  %ok1:bool = cmp.eq(%m2, %none)
+  %ok2:bool = cmp.eq(%m3, 0)
+  %ok3:bool = cmp.eq(%g1, 1)
+  %a0:bool = bit.and(%ok0, %ok1)
+  %a1:bool = bit.and(%ok2, %ok3)
+  %ok:bool = bit.and(%a0, %a1)
+  %zn:u64 = bit.and(%na2, 0)
+  %r0:u64 = cast.zext<u64>(%ok)
+  %res:u64 = bit.or(%r0, %zn)
+  wave.return(%res)
+}
+
+@fn run_csv_toml_tests(Out:region_mut<u64,16>) -> u64 {
+  proof.stack_bound(1280)
+  %Csv:local_mut<u8,128> = local.buf<u8,128>()
+  %Unesc:local_mut<u8,64> = local.buf<u8,64>()
+  %Meta:local_mut<u64,4> = local.buf<u64,4>()
+  %Toml:local_mut<u8,128> = local.buf<u8,128>()
+  %Sec:local_mut<u8,16> = local.buf<u8,16>()
+  %Key:local_mut<u8,16> = local.buf<u8,16>()
+  wave.for %i = 0 to 27 step 1 unroll(1) {
+    proof.terminates(steps = 27)
+    proof.affine_bounds(%i < 27)
+    %c:u8 = const.load<u8>(P_CSV, %i)
+    store.scalar(%Csv, %i, %c)
+  }
+  %k128:u64 = const.u64(128)
+  %k27:u64 = const.u64(27)
+  %z0:u64 = const.u64(0)
+  %p1:u64 = call.direct(csv_next_field, %Csv, 128, %k27, %z0, %Meta)
+  %p2:u64 = call.direct(csv_next_field, %Csv, 128, %k27, %p1, %Meta)
+  %p3:u64 = call.direct(csv_next_field, %Csv, 128, %k27, %p2, %Meta)
+  %fo:u64 = load.scalar<u64>(%Meta, 0)
+  %fl:u64 = load.scalar<u64>(%Meta, 1)
+  %ul:u64 = call.direct(csv_unescape, %Csv, 128, %fo, %fl, %Unesc, 64)
+  store.scalar(Out, 5, %ul)
+  wave.for %ti = 0 to 62 step 1 unroll(1) {
+    proof.terminates(steps = 62)
+    proof.affine_bounds(%ti < 62)
+    %tc:u8 = const.load<u8>(P_TOML, %ti)
+    store.scalar(%Toml, %ti, %tc)
+  }
+  wave.for %si = 0 to 6 step 1 unroll(1) {
+    proof.terminates(steps = 6)
+    proof.affine_bounds(%si < 6)
+    %sc:u8 = const.load<u8>(P_SEC, %si)
+    store.scalar(%Sec, %si, %sc)
+  }
+  wave.for %ki = 0 to 4 step 1 unroll(1) {
+    proof.terminates(steps = 4)
+    proof.affine_bounds(%ki < 4)
+    %kc:u8 = const.load<u8>(P_K_PORT, %ki)
+    store.scalar(%Key, %ki, %kc)
+  }
+  %k62:u64 = const.u64(62)
+  %k16:u64 = const.u64(16)
+  %k6:u64 = const.u64(6)
+  %k4:u64 = const.u64(4)
+  %fp:u64 = call.direct(toml_find_key, %Toml, 128, %k62, %Sec, 16, %k6, %Key, 16, %k4, %Meta)
+  %port:u64 = load.scalar<u64>(%Meta, 3)
+  store.scalar(Out, 6, %port)
+  wave.for %k2 = 0 to 3 step 1 unroll(1) {
+    proof.terminates(steps = 3)
+    proof.affine_bounds(%k2 < 3)
+    %kc2:u8 = const.load<u8>(P_K_TLS, %k2)
+    store.scalar(%Key, %k2, %kc2)
+  }
+  %k3:u64 = const.u64(3)
+  %ft:u64 = call.direct(toml_find_key, %Toml, 128, %k62, %Sec, 16, %k6, %Key, 16, %k3, %Meta)
+  %tls_v:u64 = load.scalar<u64>(%Meta, 3)
+  store.scalar(Out, 7, %tls_v)
+  wave.for %k3i = 0 to 4 step 1 unroll(1) {
+    proof.terminates(steps = 4)
+    proof.affine_bounds(%k3i < 4)
+    %kc3:u8 = const.load<u8>(P_K_HOST, %k3i)
+    store.scalar(%Key, %k3i, %kc3)
+  }
+  %fh:u64 = call.direct(toml_find_key, %Toml, 128, %k62, %Sec, 16, %k6, %Key, 16, %k4, %Meta)
+  %hlen:u64 = load.scalar<u64>(%Meta, 1)
+  store.scalar(Out, 8, %hlen)
+  %ok0:bool = cmp.eq(%ul, 11)
+  %ok1:bool = cmp.eq(%port, 8443)
+  %ok2:bool = cmp.eq(%tls_v, 1)
+  %ok3:bool = cmp.eq(%hlen, 9)
+  %a0:bool = bit.and(%ok0, %ok1)
+  %a1:bool = bit.and(%ok2, %ok3)
+  %ok:bool = bit.and(%a0, %a1)
+  %z1:u64 = bit.and(%fp, 0)
+  %z2:u64 = bit.and(%ft, 0)
+  %z3:u64 = bit.and(%fh, 0)
+  %z4:u64 = bit.and(%p3, 0)
+  %za:u64 = bit.or(%z1, %z2)
+  %zb:u64 = bit.or(%z3, %z4)
+  %zz:u64 = bit.or(%za, %zb)
+  %r0:u64 = cast.zext<u64>(%ok)
+  %res:u64 = bit.or(%r0, %zz)
+  wave.return(%res)
+}
+
+@fn run_https_tests(Out:region_mut<u64,16>) -> u64 {
+  proof.stack_bound(4096)
+  %Host:local_mut<u8,32> = local.buf<u8,32>()
+  %Path:local_mut<u8,32> = local.buf<u8,32>()
+  %Req:local_mut<u8,256> = local.buf<u8,256>()
+  %Resp:local_mut<u8,128> = local.buf<u8,128>()
+  %Key:local_mut<u8,32> = local.buf<u8,32>()
+  %Iv:local_mut<u8,12> = local.buf<u8,12>()
+  %Rec:local_mut<u8,256> = local.buf<u8,256>()
+  %Scr:local_mut<u8,256> = local.buf<u8,256>()
+  %Pln:local_mut<u8,256> = local.buf<u8,256>()
+  %Meta:local_mut<u64,8> = local.buf<u64,8>()
+  wave.for %i = 0 to 13 step 1 unroll(1) {
+    proof.terminates(steps = 13)
+    proof.affine_bounds(%i < 13)
+    %c:u8 = const.load<u8>(P_HOST, %i)
+    store.scalar(%Host, %i, %c)
+  }
+  wave.for %j = 0 to 7 step 1 unroll(1) {
+    proof.terminates(steps = 7)
+    proof.affine_bounds(%j < 7)
+    %cp:u8 = const.load<u8>(P_PATH, %j)
+    store.scalar(%Path, %j, %cp)
+  }
+  %k32:u64 = const.u64(32)
+  %k13:u64 = const.u64(13)
+  %k7:u64 = const.u64(7)
+  %k256:u64 = const.u64(256)
+  %rlen:u64 = call.direct(https_build_get_request, %Host, 32, %k13, %Path, 32, %k7, %Req, 256)
+  store.scalar(Out, 9, %rlen)
+  wave.for %ri = 0 to 43 step 1 unroll(1) {
+    proof.terminates(steps = 43)
+    proof.affine_bounds(%ri < 43)
+    %rc:u8 = const.load<u8>(P_RESP, %ri)
+    store.scalar(%Resp, %ri, %rc)
+  }
+  wave.for %ki = 0 to 32 step 1 unroll(1) {
+    proof.terminates(steps = 32)
+    proof.affine_bounds(%ki < 32)
+    %kb:u8 = cast.trunc<u8>(%ki)
+    store.scalar(%Key, %ki, %kb)
+  }
+  wave.for %ii = 0 to 12 step 1 unroll(1) {
+    proof.terminates(steps = 12)
+    proof.affine_bounds(%ii < 12)
+    %ib:u8 = cast.trunc<u8>(%ii)
+    store.scalar(%Iv, %ii, %ib)
+  }
+  %z0:u64 = const.u64(0)
+  %k23:u64 = const.u64(23)
+  %k128:u64 = const.u64(128)
+  %k43:u64 = const.u64(43)
+  %rec_len:u64 = call.direct(tls13_record_seal, %Key, %Iv, %z0, %k23, %Resp, 128, %k43, %Rec, 256)
+  %open_ok:u64 = call.direct(https_tls13_open_response, %Key, %Iv, %z0, %Rec, 256, %rec_len, %Scr, 256, %Pln, 256, %Meta)
+  %st:u64 = load.scalar<u64>(%Meta, 0)
+  %bl:u64 = load.scalar<u64>(%Meta, 3)
+  %cl:u64 = load.scalar<u64>(%Meta, 4)
+  store.scalar(Out, 10, %st)
+  store.scalar(Out, 11, %bl)
+  store.scalar(Out, 12, %cl)
+  %ok0:bool = cmp.eq(%rlen, 89)
+  %ok1:bool = cmp.eq(%open_ok, 1)
+  %ok2:bool = cmp.eq(%st, 200)
+  %ok3:bool = cmp.eq(%bl, 5)
+  %ok4:bool = cmp.eq(%cl, 5)
+  %a0:bool = bit.and(%ok0, %ok1)
+  %a1:bool = bit.and(%ok2, %ok3)
+  %a2:bool = bit.and(%a0, %a1)
+  %ok:bool = bit.and(%a2, %ok4)
+  %r:u64 = cast.zext<u64>(%ok)
+  wave.return(%r)
+}
+
+@axiom spec(Run:u64, Out:region_mut<u64,16>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: Out -> status, map: app_stdlib_pack(Run, Out), oracle: spec(0, Out) == 0)
+  req proof.align(Out, 64)
+  req proof.size(Run <= 1)
+  req proof.zero_alloc()
+  ensures writes(Out)
+}
+
+@topology topo(Run, Out) {
+  tier.residency(Out, l1_cache)
+  layout.synthesize(Out, contiguous<align=64>)
+  core.pin(pcore, efficiency_class > 0)
+}
+
+@wave pipe<W=1>(Run, Out) verifies_algebraic(spec) {
+  %z0:u64 = const.u64(0)
+  wave.for %i = 0 to 16 step 1 unroll(1) {
+    proof.terminates(steps = 16)
+    proof.affine_bounds(%i < 16)
+    store.scalar(Out, %i, %z0)
+  }
+  %do_run:bool = cmp.gt(Run, 0)
+  wave.if (%do_run) -> (%rc:u64) {
+    %r0:u64 = call.direct(run_regex_tests, Out)
+    %r1:u64 = call.direct(run_csv_toml_tests, Out)
+    %r2:u64 = call.direct(run_https_tests, Out)
+    %b1:u64 = bit.shl(%r1, 1)
+    %b2:u64 = bit.shl(%r2, 2)
+    %m0:u64 = bit.or(%r0, %b1)
+    %mask:u64 = bit.or(%m0, %b2)
+    wave.yield(%mask)
+  }
+  wave.else {
+    wave.yield(%z0)
+  }
+  wave.return(%rc)
+}
+
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(Run=>rcx, Out=>rdx, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=2048)
+  abi.call_graph(max_depth=12, max_stack_bytes=16384, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}

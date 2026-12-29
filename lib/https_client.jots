@@ -1,0 +1,213 @@
+@import "http.jots"
+@import "tls13.jots"
+
+
+@const bytes HC_GET = utf8("GET ")
+@const bytes HC_H11 = utf8(" HTTP/1.1\r\nHost: ")
+@const bytes HC_TAIL = utf8("\r\nUser-Agent: jot-https/1\r\nConnection: close\r\n\r\n")
+@const bytes HC_HTTP_PFX = utf8("HTTP/1.")
+@const bytes HC_CL_HDR = utf8("Content-Length")
+
+@fn hc_put_const_get(Out:region_mut<u8,ON>, ON:u64, at:u64) -> u64 {
+  proof.stack_bound(128)
+  wave.for %i = 0 to 4 step 1 unroll(1) iter(%p = at) -> (%pE) {
+    proof.terminates(steps = 4)
+    proof.affine_bounds(%i < 4)
+    %c:u8 = const.load<u8>(HC_GET, %i)
+    %ok:bool = cmp.lt(%p, ON)
+    wave.if (%ok) -> (%np:u64) {
+      proof.bounds(%p < ON)
+      store.scalar(Out, %p, %c)
+      %p1:u64 = iadd(%p, 1)
+      wave.yield(%p1)
+    }
+    wave.else {
+      wave.yield(%p)
+    }
+    wave.yield(%np)
+  }
+  wave.return(%pE)
+}
+
+@fn hc_put_const_h11(Out:region_mut<u8,ON>, ON:u64, at:u64) -> u64 {
+  proof.stack_bound(128)
+  wave.for %i = 0 to 17 step 1 unroll(1) iter(%p = at) -> (%pE) {
+    proof.terminates(steps = 17)
+    proof.affine_bounds(%i < 17)
+    %c:u8 = const.load<u8>(HC_H11, %i)
+    %ok:bool = cmp.lt(%p, ON)
+    wave.if (%ok) -> (%np:u64) {
+      proof.bounds(%p < ON)
+      store.scalar(Out, %p, %c)
+      %p1:u64 = iadd(%p, 1)
+      wave.yield(%p1)
+    }
+    wave.else {
+      wave.yield(%p)
+    }
+    wave.yield(%np)
+  }
+  wave.return(%pE)
+}
+
+@fn hc_put_const_tail(Out:region_mut<u8,ON>, ON:u64, at:u64) -> u64 {
+  proof.stack_bound(128)
+  wave.for %i = 0 to 48 step 1 unroll(1) iter(%p = at) -> (%pE) {
+    proof.terminates(steps = 48)
+    proof.affine_bounds(%i < 48)
+    %c:u8 = const.load<u8>(HC_TAIL, %i)
+    %ok:bool = cmp.lt(%p, ON)
+    wave.if (%ok) -> (%np:u64) {
+      proof.bounds(%p < ON)
+      store.scalar(Out, %p, %c)
+      %p1:u64 = iadd(%p, 1)
+      wave.yield(%p1)
+    }
+    wave.else {
+      wave.yield(%p)
+    }
+    wave.yield(%np)
+  }
+  wave.return(%pE)
+}
+
+@fn https_build_get_request(Host:region<u8,HN>, HN:u64, hlen:u64, Path:region<u8,PN>, PN:u64, plen:u64, Out:region_mut<u8,ON>, ON:u64) -> u64 {
+  proof.stack_bound(320)
+  %z0:u64 = const.u64(0)
+  %p1:u64 = call.direct(hc_put_const_get, Out, ON, %z0)
+  %p2:u64 = call.direct(http_put_bytes, Out, ON, %p1, Path, PN, plen)
+  %p3:u64 = call.direct(hc_put_const_h11, Out, ON, %p2)
+  %p4:u64 = call.direct(http_put_bytes, Out, ON, %p3, Host, HN, hlen)
+  %p5:u64 = call.direct(hc_put_const_tail, Out, ON, %p4)
+  wave.return(%p5)
+}
+
+@fn https_parse_response(Buf:region<u8,BN>, BN:u64, len:u64, MetaOut:region_mut<u64,8>) -> u64 {
+  proof.stack_bound(512)
+  %z0:u64 = const.u64(0)
+  wave.for %cl = 0 to 8 step 1 unroll(1) {
+    proof.terminates(steps = 8)
+    proof.affine_bounds(%cl < 8)
+    store.scalar(MetaOut, %cl, %z0)
+  }
+  %min_ok:bool = cmp.ge(len, 16)
+  %in_b:bool = cmp.le(len, BN)
+  %pre:bool = bit.and(%min_ok, %in_b)
+  wave.if (%pre) -> (%ret:u64) {
+    %k1:u64 = const.u64(1)
+    wave.for %i = 0 to 7 step 1 unroll(1) iter(%ok = %k1) -> (%okE) {
+      proof.terminates(steps = 7)
+      proof.affine_bounds(%i < 7)
+      %want:u8 = const.load<u8>(HC_HTTP_PFX, %i)
+      %is_lt:bool = cmp.lt(%i, BN)
+      %isafe:u64 = select.scalar(%is_lt, %i, %z0)
+      proof.bounds(%isafe < BN)
+      %got:u8 = load.scalar<u8>(Buf, %isafe)
+      %eq:bool = cmp.eq(%got, %want)
+      %nok:u64 = select.scalar(%eq, %ok, %z0)
+      wave.yield(%nok)
+    }
+    %pfx_ok:bool = cmp.eq(%okE, 1)
+    wave.if (%pfx_ok) -> (%r1:u64) {
+      %k9:u64 = const.u64(9)
+      %k3:u64 = const.u64(3)
+      %st:u64 = call.direct(http_digits, Buf, BN, len, %k9, %k3)
+      %st_ok:bool = cmp.ge(%st, 100)
+      %st_hi:bool = cmp.le(%st, 599)
+      %st_v:bool = bit.and(%st_ok, %st_hi)
+      %len_m3:u64 = isub(len, 3)
+      %bn_m3:u64 = isub(BN, 3)
+      wave.while iter(%p = %k9, %he = %z0) -> (%pE, %heE) {
+        proof.terminates(max_steps = 8192)
+        %c0:bool = cmp.lt(%p, %len_m3)
+        %c1:bool = cmp.lt(%p, %bn_m3)
+        %c2:bool = cmp.eq(%he, 0)
+        %ca:bool = bit.and(%c0, %c1)
+        %go:bool = bit.and(%ca, %c2)
+        wave.cond(%go)
+        %p1:u64 = iadd(%p, 1)
+        %p2:u64 = iadd(%p, 2)
+        %p3:u64 = iadd(%p, 3)
+        proof.bounds(%p < BN)
+        %b0:u8 = load.scalar<u8>(Buf, %p)
+        proof.bounds(%p1 < BN)
+        %b1:u8 = load.scalar<u8>(Buf, %p1)
+        proof.bounds(%p2 < BN)
+        %b2:u8 = load.scalar<u8>(Buf, %p2)
+        proof.bounds(%p3 < BN)
+        %b3:u8 = load.scalar<u8>(Buf, %p3)
+        %m0:bool = cmp.eq(%b0, 13)
+        %m1:bool = cmp.eq(%b1, 10)
+        %m2:bool = cmp.eq(%b2, 13)
+        %m3:bool = cmp.eq(%b3, 10)
+        %ma:bool = bit.and(%m0, %m1)
+        %mb:bool = bit.and(%m2, %m3)
+        %hit:bool = bit.and(%ma, %mb)
+        %boff:u64 = iadd(%p, 4)
+        %nhe:u64 = select.scalar(%hit, %boff, %z0)
+        wave.yield(%p1, %nhe)
+      }
+      %has_he:bool = cmp.ne(%heE, 0)
+      %valid:bool = bit.and(%st_v, %has_he)
+      wave.if (%valid) -> (%r2:u64) {
+        store.scalar(MetaOut, 0, %st)
+        store.scalar(MetaOut, 1, %heE)
+        store.scalar(MetaOut, 2, %heE)
+        %blen:u64 = isub(len, %heE)
+        store.scalar(MetaOut, 3, %blen)
+        %ClName:local_mut<u8,16> = local.buf<u8,16>()
+        wave.for %ci = 0 to 14 step 1 unroll(1) {
+          proof.terminates(steps = 14)
+          proof.affine_bounds(%ci < 14)
+          %cc:u8 = const.load<u8>(HC_CL_HDR, %ci)
+          store.scalar(%ClName, %ci, %cc)
+        }
+        %Vm:local_mut<u64,2> = local.buf<u64,2>()
+        %k14:u64 = const.u64(14)
+        %fcl:u64 = call.direct(http_find_header, Buf, BN, %heE, %ClName, 16, %k14, %Vm)
+        %has_cl:bool = cmp.eq(%fcl, 1)
+        wave.if (%has_cl) {
+          %vo:u64 = load.scalar<u64>(%Vm, 0)
+          %vl:u64 = load.scalar<u64>(%Vm, 1)
+          %cl_val:u64 = call.direct(http_digits, Buf, BN, len, %vo, %vl)
+          store.scalar(MetaOut, 4, %cl_val)
+        }
+        %zp:u64 = bit.and(%pE, 0)
+        %rok:u64 = bit.or(%k1, %zp)
+        wave.yield(%rok)
+      }
+      wave.else {
+        wave.yield(%z0)
+      }
+      wave.yield(%r2)
+    }
+    wave.else {
+      wave.yield(%z0)
+    }
+    wave.yield(%r1)
+  }
+  wave.else {
+    wave.yield(%z0)
+  }
+  wave.return(%ret)
+}
+
+@fn https_tls13_open_response(Key32:region<u8,32>, Iv12:region<u8,12>, seq:u64, Record:region<u8,RN>, RN:u64, rec_len:u64, Scratch:region_mut<u8,SN>, SN:u64, Plain:region_mut<u8,PN>, PN:u64, MetaOut:region_mut<u64,8>) -> u64 {
+  proof.stack_bound(1536)
+  %z0:u64 = const.u64(0)
+  %Type1:local_mut<u8,1> = local.buf<u8,1>()
+  %plen:u64 = call.direct(tls13_record_open_buf, Key32, Iv12, seq, Record, RN, rec_len, Scratch, SN, Plain, PN, %Type1)
+  %none:u64 = const.u64(18446744073709551615)
+  %dec_ok:bool = cmp.ne(%plen, %none)
+  %ct:u8 = load.scalar<u8>(%Type1, 0)
+  %is_app:bool = cmp.eq(%ct, 23)
+  %ok:bool = bit.and(%dec_ok, %is_app)
+  wave.if (%ok) -> (%ret:u64) {
+    %r:u64 = call.direct(https_parse_response, Plain, PN, %plen, MetaOut)
+    wave.yield(%r)
+  }
+  wave.else {
+    wave.yield(%z0)
+  }
+  wave.return(%ret)
+}

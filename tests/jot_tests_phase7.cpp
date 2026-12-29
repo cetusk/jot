@@ -3686,6 +3686,152 @@ static void test_phase_7_27_v042() {
                 passed);
 }
 
+// ============================================================================
+// Suite 100 (v0.4.3): Practical Pure-.jots Stdlib (regex, csv_toml, https_client),
+// Spec-Driven Migration Scaffold (`jot migrate --scaffold-spec`) &
+// Multi-Node Graph Build (`jot build <graph.jotg>`)
+// ============================================================================
+static void test_phase_7_28_v043() {
+    using namespace jot;
+    auto& pt = PureToolsCache::get();
+    (void)pt.ensure_tool("jotbuild");
+    (void)pt.ensure_tool("jotlink");
+    (void)pt.ensure_tool("jotmigrate");
+    const fs::path& jot_bin = pt.ensure_unified_jot();
+    const fs::path work = pt.dir / "v043_work";
+    fs::create_directories(work);
+    unsigned passed = 0;
+
+    // 1. Verify & execute `examples/app_stdlib_pack.jots` (lib/regex + lib/csv_toml + lib/https_client)
+    //    under JOT-CERT/6 (zero_alloc=PASS) + JOT-HYBRID/8 + live W^X execution.
+    {
+        const fs::path unit_path = repo_root() / "examples/app_stdlib_pack.jots";
+        const UnitIR unit = load_with_imports(unit_path);
+        const auto irv = verify_ir(unit);
+        check(irv.ok && irv.contract.zero_alloc, "v0.4.3 app_stdlib_pack verify_ir failed");
+        const auto cu = compile_wave_unit(unit);
+        check(cu.has_value(), "v0.4.3 app_stdlib_pack compile_wave_unit failed");
+        const auto cert = certify_unit(unit, cu->kernel.code, cu->fn_spans);
+        check(cert.verified && cert.rt.zero_alloc, "v0.4.3 app_stdlib_pack JOT-CERT/6 + zero_alloc failed");
+        const auto hv = verify_hybrid(unit, cu->kernel.code, cert);
+        check(hv.verified, "v0.4.3 app_stdlib_pack JOT-HYBRID/8 failed");
+
+        auto exec = ExecutableUnit::load(cu->kernel.code, cert, abi::KernelAbi::WaveGeneric, 64);
+        check(exec.has_value(), "v0.4.3 app_stdlib_pack W^X load failed");
+        alignas(64) uint64_t out[16]{};
+        const GenericArg args[] = {GenericArg::u64(1), GenericArg::region_mut(out, 16, 64)};
+        auto res = ffi_call_wave_generic(*exec, irv.contract, args);
+        check(res.has_value(), "v0.4.3 app_stdlib_pack ffi_call failed");
+        check(res->gpr_bits == 7, "v0.4.3 app_stdlib_pack expected rc==7, got " + std::to_string(res->gpr_bits));
+        check(out[0] == 7 && out[1] == 0 && out[2] == ~uint64_t{0} && out[3] == 0 && out[4] == 1,
+              "v0.4.3 lib/regex results mismatch");
+        check(out[5] == 11 && out[6] == 8443 && out[7] == 1 && out[8] == 9,
+              "v0.4.3 lib/csv_toml results mismatch");
+        check(out[9] == 89 && out[10] == 200 && out[11] == 5 && out[12] == 5,
+              "v0.4.3 lib/https_client TLS 1.3 results mismatch");
+        ++passed;
+    }
+
+    // 2. Pure-.jots `jot migrate --scaffold-spec <spec.json> -o <gen.jots> --json`
+    //    emits a verified 4-layer .jots unit matching scale=3, bias=7, wcet=180000.
+    {
+        const fs::path spec_p = work / "affine_spec.json";
+        const fs::path gen_p = work / "v043_affine_spec.jots";
+        {
+            std::ofstream f(spec_p, std::ios::binary);
+            f << "{\"unit\":\"v043_affine_spec\",\"wcet\":180000,\"scale\":3,\"bias\":7}\n";
+        }
+        auto [rm, om] = quote_run_cmd(
+            jot_bin.string(),
+            {"migrate", "--scaffold-spec", spec_p.string(), "-o", gen_p.string(), "--json"});
+        check(rm == 0 && om.contains("\"schema\":\"JOT-MIGRATE/1\"") &&
+              om.contains("\"verdict\":\"SCAFFOLD_SPEC\"") &&
+              om.contains("\"scale\":3") && om.contains("\"bias\":7") && om.contains("\"wcet\":180000"),
+              "v0.4.3 pure jot migrate --scaffold-spec failed: rc=" + std::to_string(rm) + " out=" + om);
+        check(fs::exists(gen_p), "v0.4.3 scaffold-spec output file missing");
+
+        const UnitIR gen_unit = load_with_imports(gen_p);
+        const auto gir = verify_ir(gen_unit);
+        check(gir.ok && gir.contract.zero_alloc && gir.contract.wcet_budget == 180000,
+              "v0.4.3 scaffold-spec generated unit failed verify_ir / RT contract");
+        const auto gcu = compile_wave_unit(gen_unit);
+        check(gcu.has_value(), "v0.4.3 scaffold-spec compile_wave_unit failed");
+        const auto gcert = certify_unit(gen_unit, gcu->kernel.code, gcu->fn_spans);
+        check(gcert.verified && gcert.rt.zero_alloc,
+              "v0.4.3 scaffold-spec JOT-CERT/6 / RT contract failed");
+        check(verify_hybrid(gen_unit, gcu->kernel.code, gcert).verified,
+              "v0.4.3 scaffold-spec JOT-HYBRID/8 failed");
+
+        auto gexec = ExecutableUnit::load(gcu->kernel.code, gcert, abi::KernelAbi::WaveGeneric, 64);
+        check(gexec.has_value(), "v0.4.3 scaffold-spec W^X load failed");
+        alignas(64) uint64_t in_buf[64]{};
+        alignas(64) uint64_t out_buf[64]{};
+        for (uint64_t i = 0; i < 64; ++i) in_buf[i] = i * 5 + 2;
+        const GenericArg gargs[] = {GenericArg::u64(64), GenericArg::region(in_buf, 64, 64), GenericArg::region_mut(out_buf, 64, 64)};
+        auto gres = ffi_call_wave_generic(*gexec, gir.contract, gargs);
+        check(gres.has_value() && gres->gpr_bits == 0,
+              "v0.4.3 scaffold-spec run rc expected 0");
+        for (uint64_t i = 0; i < 64; ++i) {
+            check(out_buf[i] == in_buf[i] * 3 + 7, "v0.4.3 scaffold-spec Out[i] != In[i]*3+7");
+        }
+        ++passed;
+    }
+
+    // 3. Pure-.jots `jot build <graph.jotg> --format <dll|elf-so> -o <out_dir>`
+    //    verifies compositional Merkle DAG via jotlink then builds every node via jotbuild.
+    {
+        const fs::path gdir = work / "graph_out";
+        std::error_code ec;
+        fs::remove_all(gdir, ec);
+#ifdef _WIN32
+        const std::string sh_fmt = "dll";
+        const std::string sh_ext = ".dll";
+#else
+        const std::string sh_fmt = "elf-so";
+        const std::string sh_ext = ".so";
+#endif
+        auto [rg, og] = quote_run_cmd(
+            jot_bin.string(),
+            {"build", (repo_root() / "examples/app_modular_tick.jotg").string(),
+             "--format", sh_fmt, "-o", gdir.string()});
+        check(rg == 0 && og.contains("JOT-GRAPH-BUILD/1 BUILT nodes=2"),
+              "v0.4.3 pure jot build .jotg failed: rc=" + std::to_string(rg) + " out=" + og);
+        const fs::path n_in = gdir / ("input" + sh_ext);
+        const fs::path n_rn = gdir / ("render" + sh_ext);
+        check(fs::exists(n_in) && fs::file_size(n_in) > 1024, "v0.4.3 graph node input artifact missing");
+        check(fs::exists(n_rn) && fs::file_size(n_rn) > 1024, "v0.4.3 graph node render artifact missing");
+        ++passed;
+    }
+
+    // 4. Adversarial fail-closed: malformed .jotg with missing node fails in jotlink before emitting binaries.
+    {
+        const fs::path bad_g = work / "bad_graph.jotg";
+        const fs::path bad_dir = work / "bad_graph_out";
+        std::error_code ec;
+        fs::remove_all(bad_dir, ec);
+        {
+            std::ofstream f(bad_g, std::ios::binary);
+            f << "@graph broken_app\n"
+                 "@node ghost ./does_not_exist_999.jots\n"
+                 "@budget wcet=100000 stack=4096 zero_alloc=1 allow_caps=none\n";
+        }
+#ifdef _WIN32
+        const std::string sh_fmt = "dll";
+#else
+        const std::string sh_fmt = "elf-so";
+#endif
+        auto [rb, ob] = quote_run_cmd(
+            jot_bin.string(),
+            {"build", bad_g.string(), "--format", sh_fmt, "-o", bad_dir.string()});
+        check(rb != 0 && !fs::exists(bad_dir),
+              "v0.4.3 fail-closed: broken .jotg must fail before creating output dir: " + ob);
+        ++passed;
+    }
+
+    std::printf("    [v0.4.3] stdlib(regex+csv_toml+https_client) + jot migrate --scaffold-spec + jot build .jotg (%u/4 PASS)\n",
+                passed);
+}
+
 }  // namespace
 
 void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -3748,6 +3894,9 @@ void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(99, "v0.4.2 Pure-.jots Toolchain Sync: cap.win_* & cap.io_ring_* Standalone Zero-Libc AOT in jotbuild", [] {
         test_phase_7_27_v042();
+    });
+    suite(100, "v0.4.3 Practical Pure-.jots Stdlib (regex, csv_toml, https_client), Spec-Driven Migrate & Multi-Node Graph Build", [] {
+        test_phase_7_28_v043();
     });
 }
 
