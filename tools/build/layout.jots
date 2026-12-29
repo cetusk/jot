@@ -448,7 +448,7 @@
 @fn nl_1(Work:region_mut<u64, 524288>) -> u64 {
   proof.stack_bound(192)
   %kc:u64 = const.u64(1)
-  %t1:u64 = iadd(57344, %kc)
+  %t1:u64 = iadd(491520, %kc)
   %ret:u64 = call.direct(ld, Work, %t1)
   wave.return(%ret)
 }

@@ -1,5 +1,5 @@
-@import "http.jots"
-@import "tls13.jots"
+@import "lib/http.jots"
+@import "lib/tls13.jots"
 
 
 @const bytes HC_GET = utf8("GET ")

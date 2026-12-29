@@ -6,6 +6,26 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.4.11] - 2026-12-29 — Stage E1: Scale Limits, Multi-Unit Linked Exe & All 32 Stdlib Modules Green (`A-1`, `A-4`)
+
+`v0.4.11` completes Stage E1 of the `JOT_FEEDBACK_V049.md` roadmap (**`A-1`** scale limits & multi-unit `.jotg` single-executable builds, **`A-4`** all 31 hosted `lib/*.jots` modules verified with 0 deferred + `net_baremetal` fixed + auto-relative `<exe_dir>/lib/` + `vfont`/`gfx2d` fixes), keeping `stage1/` untouched to preserve cross-OS Stage 1 fixed-point parity and Linux Peak RSS budgets, and without relaxing any Minimal TCB or `JOT-HYBRID/8` obligation.
+
+### Highlights
+
+- **`A-1` Scale Limits & Multi-Unit `.jotg` Single-Executable Build**:
+  - Raised `tools/build/` (`jotbuild`) scale capacities with mathematically disjoint `Work`/`Out` maps (zero `.jotmap` collision): `slots` `480 -> 2,048`, `ir_alloc` `2,040 -> 3,500`, `new_vreg` `512 -> 1,024` (16-word interference rows), `local.buf` `4 -> 16`, `@const` tables `255 -> 1,024`, const pool `256 KiB -> 1.5 MiB`, `abi.call_graph` `max_depth` `16 -> 64` (synchronized with Stage 0 `src/jot_tcb.hpp` `kCallGraphMaxDepth = 64`), and `e_jump` relocated to `Out[470016]`.
+  - Raised `tools/hybrid/` (`jothybrid`) capacities: `256 -> 2,048` functions (`.jotmap` and Tier 1 function tables), call depth `16 -> 64` (`tc_calls`/`tc_run` & interpreter stack), accurate `tier1.unsupported` classification when static `@axiom` region totals exceed the 7.27 MiB Tier 1 page-table bank (still `REJECTED` exit 1), and sound abstract dataflow meet for `rbp` `fp_valid` at control-flow joins in `tools/hybrid/x64_dec.jots` (preserving strict `sp_depth` `tcb.stack_join` rejection while fixing `elf-so` `std/x509` false positives when `rbp` is reused as a GPR after `local.buf` address calculation).
+  - Implemented multi-unit `.jotg` single-executable linking in `tools/jot.jots` (`jo_graph_link_exe`, `jo_g_merge_pass`): `jot build app.jotg --format pe-exe|elf-exe -o app` verifies the DAG via `jotlink`, merges dependency `@import`/`@const`/`@type`/`@fn` into the entry unit, runs strict `jotverify`, and builds a single certified native executable.
+- **`A-4` All 32 `lib/*.jots` Modules Verified (0 Refuted, 0 Deferred), Auto-Relative `<exe_dir>/lib/` & `vfont`/`gfx2d` Fixes**:
+  - Audited and fixed all 32 `lib/*.jots` modules (`bytes`, `cli`, `deflate`, `regex`, `sort`, `spatial`, `tls13`, `x509`, `fft`, `https_client`, `vfont`, `gfx2d`, plus 6 genuine `u64`-wrap buffer-overflow fixes in freestanding `lib/net_baremetal.jots`): all **31/31 hosted stdlib modules** now pass strict 0-deferred `jotverify` (and key modules pass `jotbuild` + `jothybrid` on both Windows `dll` and Linux `elf-so`). Removed obsolete `--allow-deferred` flags for `jotos`, `cli_zpack`, and `app_kvdb`.
+  - Fixed `lib/vfont.jots` glyph table off-by-1 count on `'3'` (which had shifted `'4'..'M'` and broken `'G'`/`'L'`/`'K'`), closed `'0'`, added `vfont_draw_text_long` (`max_steps = 1024`), and extended `lib/gfx2d.jots` (`gfx_rect` `512 -> 4096`, `gfx_clear` `65536 -> 16777216`, `gfx_line` `1024 -> 4096`, plus `gfx_text`).
+  - Added automatic `<exe_dir>/lib/` and `<parent_of_exe_dir>/lib/` discovery (`jo_pack_auto_incs`) in `tools/jot.jots` and full `-I` / `JOT_LIB_PATH` / `std/` resolution in `tools/jotlink.jots`, so `jot verify` / `jot link` / `jot build` resolve `@import "std/..."` out-of-the-box with zero `-I` flags or environment setup.
+- **Adversarial Suite 108 (`kTotalSuites = 108`)**:
+  - Added **Suite 108** (`tests/jot_tests_phase7.cpp`, 48 checks: 616 fns, call depth 32, 900 ops/fn, 400 live SSA, 500 `@const` tables + 540 KiB pool, all 31 hosted stdlib modules strict 0-deferred + hybrid verification, live `vfont`/`gfx2d` rendering verification, and isolated auto-relative `<exe_dir>/lib/` + multi-unit `.jotg` single-exe build & execution).
+  - Verified on Windows MSVC (`/W4 /WX`, 0 warnings, **108/108 suites PASS**) and Linux WSL2 GCC 14.3 (`-Wall -Wextra -Werror`, 0 warnings, Suites 108/107/99/95/58/56 PASS, `bootstrap_pure.sh` **76/76 PASS**, bit-identical cross-OS `jothybrid` & Stage 1 fixed points).
+
+---
+
 ## [v0.4.10] - 2026-12-29 — Stage D: P0 Verification & Codegen Soundness (`V-1`..`V-5`)
 
 `v0.4.10` resolves all five P0 soundness & verifier-parity findings (`V-1`..`V-5`) from the external real-world `jot-test` feedback audit (`JOT_FEEDBACK_V049.md`), closing every silent bypass across both Stage 0 (`src/`) and the pure-`.jots` self-hosted toolchain (`stage1/`, `tools/`) without relaxing any Minimal TCB or `JOT-HYBRID/8` obligation.

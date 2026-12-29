@@ -6,6 +6,26 @@
 
 ---
 
+## [v0.4.11] - 2026-12-29 — Stage E1: スケール上限拡張・マルチユニット `.jotg` 単一バイナリ結合・全 32 標準ライブラリ検証合格（`A-1`, `A-4`）
+
+`v0.4.11` では `JOT_FEEDBACK_V049.md` ロードマップの Stage E1（**`A-1`** スケール上限＆マルチユニット `.jotg` 単一実行ファイルビルド、**`A-4`** ホスト向け `lib/*.jots` 全 31 モジュール 0-deferred 合格＋`net_baremetal` 修正＋`<exe_dir>/lib/` 自動解決＋`vfont`/`gfx2d` 修正）を完遂しました。`stage1/` は無変更のまま維持し、クロス OS 不動点および Linux Peak RSS 予算を完全保持しています。
+
+### 主な変更点
+
+- **`A-1` スケール上限拡張＆マルチユニット `.jotg` 単一バイナリ結合ビルド**:
+  - `tools/build/`（`jotbuild`）のメモリマップを `.jotmap` 領域と完全分離しつつ大幅に拡張：`slots` `480 -> 2,048`、`ir_alloc` `2,040 -> 3,500`、`new_vreg` `512 -> 1,024`（16 語干渉行列）、`local.buf` `4 -> 16`、`@const` テーブル `255 -> 1,024`、定数プール `256 KiB -> 1.5 MiB`、`abi.call_graph` `max_depth` `16 -> 64`（Stage 0 `src/jot_tcb.hpp` `kCallGraphMaxDepth = 64` と同期）、`e_jump` を `Out[470016]` へ分離。
+  - `tools/hybrid/`（`jothybrid`）の上限を関数 `256 -> 2,048`・呼び出し深度 `16 -> 64` へ拡張。静的 `@axiom` 領域が Tier 1 ページバンク（7.27 MiB）を超過する場合は正確な `tier1.unsupported`（依然 `REJECTED`）へ分類し、`tools/hybrid/x64_dec.jots` の合流点における `rbp` `fp_valid` 追跡を健全な標準データフロー meet（`sp_depth` 不一致は従来通り厳格拒否）へ改善して Linux `elf-so` `std/x509` の誤検出を解消。
+  - `tools/jot.jots` に `jo_graph_link_exe` / `jo_g_merge_pass` を実装し、`jot build app.jotg --format pe-exe|elf-exe -o app` で DAG 検証（`jotlink`）→ 依存ユニットの `@import`/`@const`/`@type`/`@fn` 統合 → `jotverify` 厳格検証 → 単一ネイティブ実行ファイル生成まで一貫実行可能に。
+- **`A-4` 全 32 `lib/*.jots` 検証合格（0 refuted / 0 deferred）・`<exe_dir>/lib/` 自動解決・`vfont`/`gfx2d` 修正**:
+  - 全 32 モジュールを監査・修正（`bytes`, `cli`, `deflate`, `regex`, `sort`, `spatial`, `tls13`, `x509`, `fft`, `https_client`, `vfont`, `gfx2d`、およびベアメタル `lib/net_baremetal.jots` の実 `u64` ラップ境界バグ 6 件）。ホスト向け **31/31 全モジュール**が 0-deferred 厳格 `jotverify` に合格（主要モジュールは Windows `dll` / Linux `elf-so` 双方で `jotbuild`＋`jothybrid` VERIFIED）。`jotos`・`cli_zpack`・`app_kvdb` の旧 `--allow-deferred` を撤廃。
+  - `lib/vfont.jots` の `'3'` グリフ数 1 ズレ（`'4'..'M'` シフト・`'G'`/`'L'`/`'K'` 破損）および `'0'` 閉鎖を修正し `vfont_draw_text_long`（`max_steps = 1024`）を追加。`lib/gfx2d.jots` の `gfx_rect`（`512 -> 4096`）・`gfx_clear`（`65536 -> 16777216`）・`gfx_line`（`1024 -> 4096`）拡張と `gfx_text` を追加。
+  - `tools/jot.jots` に `<exe_dir>/lib/`・`<parent>/lib/` 自動探索（`jo_pack_auto_incs`）、`tools/jotlink.jots` に `-I` / `JOT_LIB_PATH` / `std/` 正規化を追加し、`-I` や環境変数なしで `@import "std/..."` が即座に動作。
+- **敵対的 Suite 108（全 108 スイート）**:
+  - **Suite 108**（48 項目：616 関数・深度 32・900 命令/関数・400 生存 SSA・500 `@const`＋540 KiB プール・全 31 標準ライブラリ厳格検証・`vfont`/`gfx2d` 実描画・隔離 `<exe_dir>/lib/`＋`.jotg` 単一 exe 結合実行）を追加。
+  - Windows MSVC（`/W4 /WX` 警告 0・**108/108 全スイート PASS**）および Linux WSL2 GCC 14.3（`-Wall -Wextra -Werror` 警告 0・Suites 108/107/99/95/58/56 PASS・`bootstrap_pure.sh` **76/76 PASS**・クロス OS バイナリ SHA-256 完全一致）を確認。
+
+---
+
 ## [v0.4.10] - 2026-12-29 — Stage D: P0 検証・コード生成サウンドネス修正（`V-1`..`V-5`）
 
 `v0.4.10` では外部実戦検証レポート（`JOT_FEEDBACK_V049.md`）で報告された P0 サウンドネス＆ツール間パリティ課題 **5 件すべて（`V-1`..`V-5`）** を、Minimal TCB・`JOT-HYBRID/8` の検証基準を一切緩和することなく Stage 0（`src/`）および純 `.jots` 自己ホストツール群（`stage1/`, `tools/`）の双方で根本修正しました。

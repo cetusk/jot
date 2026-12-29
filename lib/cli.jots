@@ -14,9 +14,11 @@
   wave.while iter(%i = %q6, %same = %q7) -> (%iE, %sameE) {
     proof.terminates(max_steps = BN)
     %q8:bool = cmp.lt(%i, %n)
-    %go:bool = bit.and(%q8, %same)
-    wave.cond(%go)
     %ai:u64 = iadd(aoff, %i)
+    %q8a:bool = cmp.lt(%ai, AN)
+    %q8b:bool = bit.and(%q8, %q8a)
+    %go:bool = bit.and(%q8b, %same)
+    wave.cond(%go)
     proof.bounds(%ai < AN)
     proof.bounds(%i < BN)
     %q9:u8 = load.scalar<u8>(A, %ai)

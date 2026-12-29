@@ -93,7 +93,7 @@ done
 echo "[pure] jothybrid: jottest, jotos, jotbridge and jotc2 against their sources"
 for t in jottest jotos jotbridge; do
     extra=()
-    if [[ "${t}" == "jotos" || "${t}" == "jotbridge" ]]; then extra=(--allow-deferred); fi
+    if [[ "${t}" == "jotbridge" ]]; then extra=(--allow-deferred); fi
     step "VERIFIED " "${PURE}/jothybrid" "tools/${t}.jots" --binary "${PURE}/${t}" --no-cache "${extra[@]}"
     echo "[pure]   ${SAID%%$'\n'*}"
 done

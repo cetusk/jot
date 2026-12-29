@@ -95,11 +95,17 @@
   %k2:u64 = const.u64(2)
   %k4:u64 = const.u64(4)
   %k5:u64 = const.u64(5)
-  %i_ok:bool = cmp.lt(ip, PN)
-  %isafe:u64 = select.scalar(%i_ok, ip, %z0)
-  proof.bounds(%isafe < PN)
-  %cb:u8 = load.scalar<u8>(Pat, %isafe)
-  %ch:u64 = cast.zext<u64>(%cb)
+  %ip0:u64 = iadd(ip, 0)
+  %i_ok:bool = cmp.lt(%ip0, PN)
+  wave.if (%i_ok) -> (%ch:u64) {
+    proof.bounds(%ip0 < PN)
+    %cb:u8 = load.scalar<u8>(Pat, %ip0)
+    %chu:u64 = cast.zext<u64>(%cb)
+    wave.yield(%chu)
+  }
+  wave.else {
+    wave.yield(%z0)
+  }
   %is_dot:bool = cmp.eq(%ch, 46)
   %is_esc:bool = cmp.eq(%ch, 92)
   %is_brk:bool = cmp.eq(%ch, 91)
@@ -111,10 +117,15 @@
       %i1:u64 = iadd(ip, 1)
       %h1:bool = cmp.lt(%i1, p_end)
       %i1ok:bool = cmp.lt(%i1, PN)
-      %i1s:u64 = select.scalar(%i1ok, %i1, %z0)
-      proof.bounds(%i1s < PN)
-      %eb_b:u8 = load.scalar<u8>(Pat, %i1s)
-      %ec:u64 = cast.zext<u64>(%eb_b)
+      wave.if (%i1ok) -> (%ec:u64) {
+        proof.bounds(%i1 < PN)
+        %eb_b:u8 = load.scalar<u8>(Pat, %i1)
+        %ecu:u64 = cast.zext<u64>(%eb_b)
+        wave.yield(%ecu)
+      }
+      wave.else {
+        wave.yield(%z0)
+      }
       %is_d:bool = cmp.eq(%ec, 100)
       %is_w:bool = cmp.eq(%ec, 119)
       %is_s:bool = cmp.eq(%ec, 115)
@@ -145,22 +156,42 @@
         %s2:bool = cmp.lt(%bi2, PN)
         %s3:bool = cmp.lt(%bi3, PN)
         %s4:bool = cmp.lt(%bi4, PN)
-        %q1:u64 = select.scalar(%s1, %bi1, %z0)
-        %q2:u64 = select.scalar(%s2, %bi2, %z0)
-        %q3:u64 = select.scalar(%s3, %bi3, %z0)
-        %q4:u64 = select.scalar(%s4, %bi4, %z0)
-        proof.bounds(%q1 < PN)
-        %b1:u8 = load.scalar<u8>(Pat, %q1)
-        proof.bounds(%q2 < PN)
-        %b2:u8 = load.scalar<u8>(Pat, %q2)
-        proof.bounds(%q3 < PN)
-        %b3:u8 = load.scalar<u8>(Pat, %q3)
-        proof.bounds(%q4 < PN)
-        %b4:u8 = load.scalar<u8>(Pat, %q4)
-        %c1:u64 = cast.zext<u64>(%b1)
-        %c2:u64 = cast.zext<u64>(%b2)
-        %c3:u64 = cast.zext<u64>(%b3)
-        %c4:u64 = cast.zext<u64>(%b4)
+        wave.if (%s1) -> (%c1:u64) {
+          proof.bounds(%bi1 < PN)
+          %b1:u8 = load.scalar<u8>(Pat, %bi1)
+          %u1b:u64 = cast.zext<u64>(%b1)
+          wave.yield(%u1b)
+        }
+        wave.else {
+          wave.yield(%z0)
+        }
+        wave.if (%s2) -> (%c2:u64) {
+          proof.bounds(%bi2 < PN)
+          %b2:u8 = load.scalar<u8>(Pat, %bi2)
+          %u2b:u64 = cast.zext<u64>(%b2)
+          wave.yield(%u2b)
+        }
+        wave.else {
+          wave.yield(%z0)
+        }
+        wave.if (%s3) -> (%c3:u64) {
+          proof.bounds(%bi3 < PN)
+          %b3:u8 = load.scalar<u8>(Pat, %bi3)
+          %u3b:u64 = cast.zext<u64>(%b3)
+          wave.yield(%u3b)
+        }
+        wave.else {
+          wave.yield(%z0)
+        }
+        wave.if (%s4) -> (%c4:u64) {
+          proof.bounds(%bi4 < PN)
+          %b4:u8 = load.scalar<u8>(Pat, %bi4)
+          %u4b:u64 = cast.zext<u64>(%b4)
+          wave.yield(%u4b)
+        }
+        wave.else {
+          wave.yield(%z0)
+        }
         %is_rng0:bool = cmp.eq(%c2, 45)
         %is_cls:bool = cmp.eq(%c4, 93)
         %rng0:bool = bit.and(%is_rng0, %is_cls)
@@ -261,10 +292,15 @@
       %has_q:bool = cmp.lt(%pos_q, %p_end)
       %q_ok:bool = cmp.lt(%pos_q, PN)
       %q_load:bool = bit.and(%has_q, %q_ok)
-      %qs:u64 = select.scalar(%q_load, %pos_q, %z0)
-      proof.bounds(%qs < PN)
-      %qb:u8 = load.scalar<u8>(Pat, %qs)
-      %qc:u64 = cast.zext<u64>(%qb)
+      wave.if (%q_load) -> (%qc:u64) {
+        proof.bounds(%pos_q < PN)
+        %qb:u8 = load.scalar<u8>(Pat, %pos_q)
+        %qcu:u64 = cast.zext<u64>(%qb)
+        wave.yield(%qcu)
+      }
+      wave.else {
+        wave.yield(%z0)
+      }
       %is_st:bool = cmp.eq(%qc, 42)
       %is_pl:bool = cmp.eq(%qc, 43)
       %is_qm:bool = cmp.eq(%qc, 63)
@@ -474,11 +510,15 @@
     %p_in:bool = cmp.lt(%pi, plen)
     %p_ok:bool = cmp.lt(%pi, PN)
     %p_valid:bool = bit.and(%p_in, %p_ok)
-    %p_idx:u64 = select.scalar(%p_valid, %pi, %z0)
-    proof.bounds(%p_idx < PN)
-    %pb:u8 = load.scalar<u8>(Pat, %p_idx)
-    %pu:u64 = cast.zext<u64>(%pb)
-    %pc:u64 = select.scalar(%p_valid, %pu, %k256)
+    wave.if (%p_valid) -> (%pc:u64) {
+      proof.bounds(%pi < PN)
+      %pb:u8 = load.scalar<u8>(Pat, %pi)
+      %pu:u64 = cast.zext<u64>(%pb)
+      wave.yield(%pu)
+    }
+    wave.else {
+      wave.yield(%k256)
+    }
     proof.bounds(%ti < TN)
     %tb:u8 = load.scalar<u8>(Txt, %ti)
     %tc:u64 = cast.zext<u64>(%tb)
@@ -511,10 +551,16 @@
     %tc0:bool = cmp.lt(%p2, plen)
     %tc1:bool = cmp.lt(%p2, PN)
     %tca:bool = bit.and(%tc0, %tc1)
-    %p2_idx:u64 = select.scalar(%tca, %p2, %z0)
-    proof.bounds(%p2_idx < PN)
-    %tpb:u8 = load.scalar<u8>(Pat, %p2_idx)
-    %is_42:bool = cmp.eq(%tpb, 42)
+    wave.if (%tca) -> (%tpv:u64) {
+      proof.bounds(%p2 < PN)
+      %tpb:u8 = load.scalar<u8>(Pat, %p2)
+      %tpu:u64 = cast.zext<u64>(%tpb)
+      wave.yield(%tpu)
+    }
+    wave.else {
+      wave.yield(%z0)
+    }
+    %is_42:bool = cmp.eq(%tpv, 42)
     %is_s:bool = bit.and(%tca, %is_42)
     wave.cond(%is_s)
     %np:u64 = iadd(%p2, 1)

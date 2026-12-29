@@ -142,7 +142,7 @@ try {
     Write-Host '[pure] jothybrid: jottest.exe, jotos.exe, jotbridge.exe and jotc2.exe against their sources'
     foreach ($t in 'jottest', 'jotos', 'jotbridge') {
         $hyArgs = @("tools/$t.jots", '--binary', (Join-Path $Pure "$t.exe"), '--no-cache')
-        if ($t -eq 'jotos' -or $t -eq 'jotbridge') { $hyArgs += '--allow-deferred' }
+        if ($t -eq 'jotbridge') { $hyArgs += '--allow-deferred' }
         $said = Invoke-Step (Join-Path $Pure 'jothybrid.exe') $hyArgs 'VERIFIED '
         Write-Host "[pure]   $(($said -split "`n")[0])"
     }

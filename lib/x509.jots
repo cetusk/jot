@@ -1606,10 +1606,15 @@
               %ca_ok:bool = bit.and(%ca12, %ca3)
               wave.if (%ca_ok) {
                 %cc:bool = cmp.lt(%ca_v, CN)
-                %ci:u64 = select.scalar(%cc, %ca_v, %k0)
-                proof.bounds(%ci < CN)
-                %cb:u8 = load.scalar<u8>(Cert, %ci)
-                %cu:u64 = cast.zext<u64>(%cb)
+                wave.if (%cc) -> (%cu:u64) {
+                  proof.bounds(%ca_v < CN)
+                  %cb:u8 = load.scalar<u8>(Cert, %ca_v)
+                  %cu0:u64 = cast.zext<u64>(%cb)
+                  wave.yield(%cu0)
+                }
+                wave.else {
+                  wave.yield(%k0)
+                }
                 %is_true:bool = cmp.ne(%cu, 0)
                 %ca_val:u64 = select.scalar(%is_true, 1, 0)
                 store.scalar(InfoOut, 9, %ca_val)
@@ -1633,10 +1638,15 @@
                       wave.cond(%pgo)
                       %si0:u64 = iadd(%pl_v, %pi)
                       %sc:bool = cmp.lt(%si0, CN)
-                      %si:u64 = select.scalar(%sc, %si0, %k0)
-                      proof.bounds(%si < CN)
-                      %pbv:u8 = load.scalar<u8>(Cert, %si)
-                      %pu:u64 = cast.zext<u64>(%pbv)
+                      wave.if (%sc) -> (%pu:u64) {
+                        proof.bounds(%si0 < CN)
+                        %pbv:u8 = load.scalar<u8>(Cert, %si0)
+                        %pu0:u64 = cast.zext<u64>(%pbv)
+                        wave.yield(%pu0)
+                      }
+                      wave.else {
+                        wave.yield(%k0)
+                      }
                       %sh:u64 = bit.shl(%acc, 8)
                       %na:u64 = bit.or(%sh, %pu)
                       %pi1:u64 = iadd(%pi, 1)

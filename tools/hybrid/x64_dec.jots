@@ -1041,7 +1041,7 @@
     proof.terminates(max_steps = 1099511627776)
     %c48:bool = call.direct(hf_150, W)
     %t49:u64 = load.scalar<u64>(W, 566)
-    %c50:bool = cmp.le(%t49, 18)
+    %c50:bool = cmp.le(%t49, 66)
     %c51:bool = bit.and(%c48, %c50)
     wave.cond(%c51)
     store.scalar(W, 565, 0)
@@ -1143,12 +1143,19 @@
     %c17:bool = call.direct(hf_48, %t8)
     wave.if (%c17) {
       %t19:u64 = bit.xor(%t8, %t12)
-      %c21:bool = call.direct(hf_550, %t19)
+      %sp_diff:u64 = bit.and(%t19, 1048575)
+      %c21:bool = cmp.ne(%sp_diff, 0)
       wave.if (%c21) {
         call.direct(tc_err, W, E, j, 7033, 14, 7047, 49)
       }
+      %fp_mask:u64 = const.u64(2199022206976)
+      %fp_diff:u64 = bit.and(%t19, %fp_mask)
+      %fp_cl:bool = cmp.ne(%fp_diff, 0)
+      %fp_keep_m:u64 = const.u64(18446741874687344639)
+      %t8_clr:u64 = bit.and(%t8, %fp_keep_m)
+      %t8_join:u64 = select.scalar(%fp_cl, %t8_clr, %t8)
       %t25:u64 = call.direct(hf_556, W)
-      %t26:u64 = bit.or(%t8, %t25)
+      %t26:u64 = bit.or(%t8_join, %t25)
       store.scalar(W, 572, %t26)
       %t28:u64 = call.direct(hf_524, W, %t11)
       store.scalar(W, 573, %t28)
@@ -1963,7 +1970,7 @@
     store.scalar(W, 571, 0)
     wave.while iter(%w25 = %hk0) -> (%w25e) {
       proof.terminates(max_steps = 1099511627776)
-      %c26:bool = cmp.le(%w25, 17)
+      %c26:bool = cmp.le(%w25, 65)
       wave.cond(%c26)
       wave.while iter(%w28 = %hk0) -> (%w28e) {
         proof.terminates(max_steps = 1099511627776)
@@ -1987,7 +1994,7 @@
     store.scalar(W, 571, 1)
     wave.while iter(%w43 = %hk0) -> (%w43e) {
       proof.terminates(max_steps = 1099511627776)
-      %c44:bool = cmp.le(%w43, 17)
+      %c44:bool = cmp.le(%w43, 65)
       wave.cond(%c44)
       wave.while iter(%w46 = %hk0) -> (%w46e) {
         proof.terminates(max_steps = 1099511627776)
@@ -1996,7 +2003,7 @@
         %t48:u64 = imul(%w46, 16)
         %t49:u64 = iadd(3481600, %t48)
         %t52:u64 = call.direct(hf_0, W, %t49, 2)
-        %t53:u64 = isub(17, %w43)
+        %t53:u64 = isub(65, %w43)
         %c54:bool = cmp.eq(%t52, %t53)
         wave.if (%c54) {
           %c55:bool = cmp.eq(%w46, %r16)

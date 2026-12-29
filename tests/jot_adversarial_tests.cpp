@@ -7031,7 +7031,7 @@ void tables_and_jit() {
 }
 
 void scale() {
-    check(kMaxFunctionSpans == 1024 && kSpillMaxFrame == 4096 && kCallGraphMaxStack == 16384 && kCallGraphMaxDepth == 16 &&
+    check(kMaxFunctionSpans == 1024 && kSpillMaxFrame == 4096 && kCallGraphMaxStack == 16384 && kCallGraphMaxDepth == 64 &&
           kWhileMaxSteps == 1099511627776 && kCertSchema == "JOT-CERT/6" && kProofCacheSchema == "JOT-CACHE/6" &&
           kHybridVerifierSchema.starts_with("JOT-HYBRID/8 "), "S2 budgets and schema compatibility");
     Bytes code;
@@ -7243,7 +7243,7 @@ void review_imports(const fs::path& dir, Expect expect) {
     expect(diagnostic(mutate(demo, " = cap.args_count()", " = cap.args_count(0)"), "ir.cap_op") &&
            diagnostic(mutate(demo, "Path, %plen, Out, %slen", "Path, %plen, Out"), "ir.cap_op"), "S2 capability arity");
     const auto module = [&](std::string_view from, std::string_view to) { return verify_ir(mutate(demo, from, to)).ok; };
-    expect(module("max_depth=1", "max_depth=16") && !module("max_depth=1", "max_depth=17"), "S2 depth limit");
+    expect(module("max_depth=1", "max_depth=64") && !module("max_depth=1", "max_depth=65"), "S2 depth limit");
     expect(module("max_stack_bytes=512", "max_stack_bytes=16384") && !module("max_stack_bytes=512", "max_stack_bytes=16385"), "S2 stack limit");
     expect(module("max_scratch=256", "max_scratch=4096") && !module("max_scratch=256", "max_scratch=4104"), "S2 scratch limit");
     expect(verify_ir(swap22("1099511627776")).ok && !verify_ir(swap22("1099511627777")).ok, "S2 while budget limit");
@@ -21974,7 +21974,7 @@ void build(const Run& q,const fs::path& compiler) {
     }
     for (const std::string name:{"jotos","jot"}) {
         const auto file="tools/"+name+".jots";
-        const Args vargs = name=="jotos" ? Args{file,"--allow-deferred","--json"} : Args{file,"--json"};
+        const Args vargs{file,"--json"};
         const auto ir=q.run(q.tool("jotverify"),vargs);
         q.test(field(ir,"verdict")==R"("VERIFIED")","jotverify "+file);
         for (const std::string fmt:{"pe-exe","elf-exe"}) {
@@ -21984,7 +21984,6 @@ void build(const Run& q,const fs::path& compiler) {
             const auto out=q.run(q.tool("jotbuild"),args);
             check(out.starts_with("BUILT ") && fs::file_size(path)>0,"4.11 build "+file+" "+out);
             Args hargs{file,"--binary",path.string(),"--no-cache","--json"};
-            if (name=="jotos") hargs.emplace_back("--allow-deferred");
             const auto j=q.run(q.tool("jothybrid"),hargs);
             q.test(phase410b::schema(j) && field(j,"verdict")==R"("VERIFIED")" &&
                    field(j,"ir_root")==field(ir,"merkle_root") && field(j,"format")==phase410b::quoted_json(fmt),

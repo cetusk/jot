@@ -23,7 +23,11 @@
     call.direct(st_0, Work, %at_1)
     %at_2:u64 = iadd(204800, %k)
     call.direct(st_0, Work, %at_2)
-    %at_3:u64 = iadd(208896, %k)
+  }
+  wave.for %k2 = 0 to 4096 step 1 unroll(1) {
+    proof.terminates(steps = 4096)
+    proof.affine_bounds(%k2 < 4096)
+    %at_3:u64 = iadd(499712, %k2)
     call.direct(st_0, Work, %at_3)
   }
   wave.return_void
@@ -1252,9 +1256,9 @@
     %t24:bool = bit.or(%other, %t23)
     %c_1:bool = bit.and(%t22, %t24)
     wave.if (%c_1) {
-      %t25:bool = cmp.lt(%n, 262143)
+      %t25:bool = cmp.lt(%n, 131071)
       call.direct(need_7, Work, %t25)
-      %t26:u64 = bit.and(%n, 262143)
+      %t26:u64 = bit.and(%n, 131071)
       %at:u64 = iadd(262144, %t26)
       call.direct(st, Work, %at, %v)
       %v_2:u64 = iadd(%n, 1)
@@ -1312,8 +1316,8 @@
   %t4:bool = cmp.ne(%t3, 0)
   %c:bool = bit.and(%t2, %t4)
   wave.if (%c) {
-    %t5:u64 = bit.and(id, 2047)
-    %t6:u64 = iadd(208896, %t5)
+    %t5:u64 = bit.and(id, 4095)
+    %t6:u64 = iadd(499712, %t5)
     %lf:u64 = call.direct(ld, Work, %t6)
     %t7:u64 = bit.and(%lf, 268435455)
     %c_1:bool = cmp.ne(%t7, 0)

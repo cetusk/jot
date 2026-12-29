@@ -68,7 +68,7 @@
 @fn new_slot(Work:region_mut<u64, 524288>) -> u64 {
   proof.stack_bound(192)
   %slot:u64 = load.scalar<u64>(Work, 18)
-  %t:bool = cmp.lt(%slot, 480)
+  %t:bool = cmp.lt(%slot, 2048)
   call.direct(need_7, Work, %t)
   %v:u64 = iadd(%slot, 1)
   store.scalar(Work, 18, %v)
@@ -92,7 +92,7 @@
   %t6:u64 = call.direct(or_16, %t4, type)
   %v:u64 = bit.or(%t6, %slot)
   call.direct(st, Work, %t1, %v)
-  %at_1:u64 = iadd(3520, %slot)
+  %at_1:u64 = iadd(458752, %slot)
   call.direct(st, Work, %at_1, type)
   wave.return(%slot)
 }
@@ -305,7 +305,7 @@
     %t2:u64 = bit.shr(%local, 32)
     %t3:u64 = load.scalar<u64>(Work, 17)
     %live:bool = cmp.eq(%t2, %t3)
-    %t4:u64 = iadd(3520, %slot)
+    %t4:u64 = iadd(458752, %slot)
     %t5:u64 = call.direct(ld, Work, %t4)
     %t6:u64 = bit.and(%t5, 512)
     %seen:bool = cmp.eq(%t6, 0)
@@ -370,49 +370,49 @@
 }
 @fn nx(Work:region_mut<u64, 524288>, id:u64) -> u64 {
   proof.stack_bound(192)
-  %t1:u64 = iadd(53248, id)
+  %t1:u64 = iadd(483328, id)
   %ret:u64 = call.direct(ld, Work, %t1)
   wave.return(%ret)
 }
 @fn ny(Work:region_mut<u64, 524288>, id:u64) -> u64 {
   proof.stack_bound(192)
-  %t1:u64 = iadd(55296, id)
+  %t1:u64 = iadd(487424, id)
   %ret:u64 = call.direct(ld, Work, %t1)
   wave.return(%ret)
 }
 @fn nl(Work:region_mut<u64, 524288>, id:u64) -> u64 {
   proof.stack_bound(192)
-  %t1:u64 = iadd(57344, id)
+  %t1:u64 = iadd(491520, id)
   %ret:u64 = call.direct(ld, Work, %t1)
   wave.return(%ret)
 }
 @fn na(Work:region_mut<u64, 524288>, id:u64) -> u64 {
   proof.stack_bound(192)
-  %t1:u64 = iadd(59392, id)
+  %t1:u64 = iadd(495616, id)
   %ret:u64 = call.direct(ld, Work, %t1)
   wave.return(%ret)
 }
 @fn set_x(Work:region_mut<u64, 524288>, id:u64, v:u64) -> void {
   proof.stack_bound(192)
-  %at:u64 = iadd(53248, id)
+  %at:u64 = iadd(483328, id)
   call.direct(st, Work, %at, v)
   wave.return_void
 }
 @fn set_y(Work:region_mut<u64, 524288>, id:u64, v:u64) -> void {
   proof.stack_bound(192)
-  %at:u64 = iadd(55296, id)
+  %at:u64 = iadd(487424, id)
   call.direct(st, Work, %at, v)
   wave.return_void
 }
 @fn set_l(Work:region_mut<u64, 524288>, id:u64, v:u64) -> void {
   proof.stack_bound(192)
-  %at:u64 = iadd(57344, id)
+  %at:u64 = iadd(491520, id)
   call.direct(st, Work, %at, v)
   wave.return_void
 }
 @fn set_a(Work:region_mut<u64, 524288>, id:u64, v:u64) -> void {
   proof.stack_bound(192)
-  %at:u64 = iadd(59392, id)
+  %at:u64 = iadd(495616, id)
   call.direct(st, Work, %at, v)
   wave.return_void
 }
@@ -436,14 +436,14 @@
 }
 @fn op_at(Work:region_mut<u64, 524288>, id:u64) -> u64 {
   proof.stack_bound(192)
-  %t1:u64 = iadd(53248, id)
+  %t1:u64 = iadd(483328, id)
   %t2:u64 = call.direct(ld, Work, %t1)
   %ret:u64 = bit.and(%t2, 255)
   wave.return(%ret)
 }
 @fn is_const(Work:region_mut<u64, 524288>, id:u64) -> bool {
   proof.stack_bound(192)
-  %t1:u64 = iadd(53248, id)
+  %t1:u64 = iadd(483328, id)
   %t2:u64 = call.direct(ld, Work, %t1)
   %t3:u64 = bit.and(%t2, 255)
   %ret:bool = cmp.eq(%t3, 1)
@@ -451,7 +451,7 @@
 }
 @fn width_at(Work:region_mut<u64, 524288>, id:u64) -> u64 {
   proof.stack_bound(192)
-  %t1:u64 = iadd(59392, id)
+  %t1:u64 = iadd(495616, id)
   %t2:u64 = call.direct(ld, Work, %t1)
   %t3:u64 = bit.shr(%t2, 42)
   %ret:u64 = bit.and(%t3, 127)
@@ -459,7 +459,7 @@
 }
 @fn vreg_at(Work:region_mut<u64, 524288>, id:u64) -> u64 {
   proof.stack_bound(192)
-  %t1:u64 = iadd(59392, id)
+  %t1:u64 = iadd(495616, id)
   %t2:u64 = call.direct(ld, Work, %t1)
   %t3:u64 = bit.shr(%t2, 24)
   %ret:u64 = bit.and(%t3, 4095)
@@ -467,7 +467,7 @@
 }
 @fn depth_at(Work:region_mut<u64, 524288>, id:u64) -> u64 {
   proof.stack_bound(192)
-  %t1:u64 = iadd(59392, id)
+  %t1:u64 = iadd(495616, id)
   %t2:u64 = call.direct(ld, Work, %t1)
   %t3:u64 = bit.shr(%t2, 36)
   %ret:u64 = bit.and(%t3, 63)
@@ -589,14 +589,14 @@
 @fn ir_alloc(Work:region_mut<u64, 524288>, w:u64, imm:u64) -> u64 {
   proof.stack_bound(448)
   %n:u64 = load.scalar<u64>(Work, 144)
-  %t1:bool = cmp.lt(%n, 2040)
+  %t1:bool = cmp.lt(%n, 3500)
   call.direct(need_7, Work, %t1)
-  %k2040:u64 = const.u64(2040)
+  %k2040:u64 = const.u64(3500)
   %id:u64 = select.scalar(%t1, %n, %k2040)
   %v:u64 = iadd(%id, 1)
   store.scalar(Work, 144, %v)
   %jbl:u64 = load.scalar<u64>(Work, 200000)
-  %jba:u64 = iadd(208896, %id)
+  %jba:u64 = iadd(499712, %id)
   call.direct(st, Work, %jba, %jbl)
   call.direct(set_x, Work, %id, w)
   call.direct(set_y, Work, %id, imm)
@@ -734,14 +734,14 @@
 }
 @fn slot_id(Work:region_mut<u64, 524288>, slot:u64) -> u64 {
   proof.stack_bound(192)
-  %t1:u64 = iadd(3520, slot)
+  %t1:u64 = iadd(458752, slot)
   %t2:u64 = call.direct(ld, Work, %t1)
   %ret:u64 = bit.shr(%t2, 16)
   wave.return(%ret)
 }
 @fn slot_bind(Work:region_mut<u64, 524288>, slot:u64, id:u64) -> void {
   proof.stack_bound(192)
-  %at:u64 = iadd(3520, slot)
+  %at:u64 = iadd(458752, slot)
   %t1:u64 = call.direct(ld, Work, %at)
   %t2:u64 = bit.and(%t1, 65535)
   %v:u64 = call.direct(or_16, %t2, id)
@@ -767,9 +767,9 @@
       %c_2:bool = cmp.eq(%kind, 5)
       wave.if (%c_2) -> (%r_3:u64) {
         %k34069:u64 = const.u64(34069)
-        %t1:u64 = bit.and(%v, 255)
+        %t1:u64 = bit.and(%v, 1023)
         %t2:u64 = bit.shl(%t1, 2)
-        %t3:u64 = iadd(2176, %t2)
+        %t3:u64 = iadd(462848, %t2)
         %t4:u64 = call.direct(ld, Work, %t3)
         %r_2:u64 = call.direct(ir_node, Work, Out, %k34069, %t4)
         wave.yield(%r_2)
@@ -1883,7 +1883,7 @@
     %go:bool = cmp.ne(%id_1, end)
     wave.cond(%go)
     %jbq:u64 = bit.and(%id_1, 2047)
-    %jbr:u64 = iadd(208896, %jbq)
+    %jbr:u64 = iadd(499712, %jbq)
     %jbv:u64 = call.direct(ld, Work, %jbr)
     store.scalar(Work, 200000, %jbv)
     %x:u64 = call.direct(nx, Work, %id_1)
@@ -2193,7 +2193,7 @@
   %k0:u64 = const.u64(0)
   wave.while iter(%k = %k0) -> (%k_end) {
     proof.terminates(max_steps = 4194304)
-    %go:bool = cmp.lt(%k, 2040)
+    %go:bool = cmp.lt(%k, 3500)
     wave.cond(%go)
     %at:u64 = iadd(124928, %k)
     call.direct(st_0, Out, %at)
@@ -2562,8 +2562,8 @@
   %t6:u64 = iadd(3234, %t5)
   %t7:u64 = call.direct(ld, Work, %t6)
   %t9:u64 = isub(%t1, 12)
-  %t10:u64 = bit.and(%t9, 3)
-  %t11:u64 = iadd(81940, %t10)
+  %t10:u64 = bit.and(%t9, 15)
+  %t11:u64 = iadd(460816, %t10)
   %t12:u64 = call.direct(ld, Work, %t11)
   %extent:u64 = select.scalar(%t2, %t7, %t12)
   %t13:bool = call.direct(is_const, Work, id)
@@ -2656,7 +2656,7 @@
   %k0:u64 = const.u64(0)
   wave.while iter(%k = %k0) -> (%k_end) {
     proof.terminates(max_steps = 4194304)
-    %go:bool = cmp.lt(%k, 2040)
+    %go:bool = cmp.lt(%k, 3500)
     wave.cond(%go)
     %at:u64 = iadd(124928, %k)
     call.direct(st_0, Out, %at)
@@ -3157,7 +3157,7 @@
   call.direct(ir_fresh, Work)
   wave.while iter(%k = %k0) -> (%k_end) {
     proof.terminates(max_steps = 4194304)
-    %go:bool = cmp.lt(%k, 2040)
+    %go:bool = cmp.lt(%k, 3500)
     wave.cond(%go)
     %at:u64 = iadd(124928, %k)
     call.direct(st_0, Out, %at)
@@ -3524,7 +3524,7 @@
     }
     wave.case 15 {
       %t21:u64 = load.scalar<u64>(Work, 55)
-      %t22:u64 = iadd(3520, %t21)
+      %t22:u64 = iadd(458752, %t21)
       %t23:u64 = iadd(%t22, i)
       %t24:u64 = call.direct(ld, Work, %t23)
       %want_3:u64 = bit.and(%t24, 511)
@@ -3659,9 +3659,9 @@
     }
     wave.case 7 {
       store.scalar(Work, 24, 1)
-      %t38:u64 = bit.and(%v, 255)
+      %t38:u64 = bit.and(%v, 1023)
       %t39:u64 = bit.shl(%t38, 2)
-      %t40:u64 = iadd(2177, %t39)
+      %t40:u64 = iadd(462849, %t39)
       %v_1:u64 = call.direct(ld, Work, %t40)
       store.scalar(Work, 25, %v_1)
       wave.yield(%t23)
@@ -3729,9 +3729,9 @@
   wave.if (%table) -> (%type_1:u64, %v_4:u64) {
     store.scalar(Work, 24, 5)
     %at:u64 = iadd(80, i)
-    %t51:u64 = bit.and(%v, 255)
+    %t51:u64 = bit.and(%v, 1023)
     %t52:u64 = bit.shl(%t51, 2)
-    %t53:u64 = iadd(2177, %t52)
+    %t53:u64 = iadd(462849, %t52)
     %v_3:u64 = call.direct(ld, Work, %t53)
     call.direct(st, Work, %at, %v_3)
     %k130:u64 = const.u64(130)
@@ -5802,7 +5802,7 @@
   wave.for %i = 0 to n step 1 unroll(1) {
     proof.terminates(steps = n)
     proof.affine_bounds(%i < n)
-    %t1:u64 = iadd(3520, first)
+    %t1:u64 = iadd(458752, first)
     %at:u64 = iadd(%t1, %i)
     %t2:u64 = call.direct(ld, Work, %at)
     %k01:u64 = const.u64(18446744073709551103)
@@ -6429,15 +6429,15 @@
 @fn op_const_load(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
   proof.stack_bound(832)
   %t1:u64 = load.scalar<u64>(Work, 48)
-  %id:u64 = bit.and(%t1, 255)
+  %id:u64 = bit.and(%t1, 1023)
   %type:u64 = load.scalar<u64>(Work, 45)
   %scale:u64 = isub(%type, 2)
   %t2:bool = cmp.lt(%scale, 4)
   call.direct(need_6, Work, %t2)
   %t3:u64 = bit.shl(%id, 2)
-  %t4:u64 = iadd(2176, %t3)
+  %t4:u64 = iadd(462848, %t3)
   %off:u64 = call.direct(ld, Work, %t4)
-  %t5:u64 = iadd(2177, %t3)
+  %t5:u64 = iadd(462849, %t3)
   %bytes:u64 = call.direct(ld, Work, %t5)
   %t6:u64 = bit.and(%scale, 3)
   %count:u64 = bit.shr(%bytes, %t6)
@@ -7528,8 +7528,8 @@
   %t6:bool = cmp.ge(%t5, 12)
   %t7:bool = bit.and(%t4, %t6)
   %t9:u64 = isub(%t5, 12)
-  %t10:u64 = bit.and(%t9, 3)
-  %t11:u64 = iadd(81940, %t10)
+  %t10:u64 = bit.and(%t9, 15)
+  %t11:u64 = iadd(460816, %t10)
   %t12:u64 = call.direct(ld, Work, %t11)
   %k0:u64 = const.u64(0)
   %ret:u64 = select.scalar(%t7, %t12, %k0)
@@ -7594,7 +7594,7 @@
   call.direct(need_5, Work, %t35)
   %k:u64 = load.scalar<u64>(Work, 81948)
   %off:u64 = load.scalar<u64>(Work, 81937)
-  %t36:bool = cmp.lt(%k, 4)
+  %t36:bool = cmp.lt(%k, 16)
   %t37:u64 = iadd(%size, 31)
   %k02:u64 = const.u64(18446744073709551584)
   %t38:u64 = bit.and(%t37, %k02)
@@ -7603,16 +7603,16 @@
   %t41:bool = bit.and(%t36, %t40)
   call.direct(need_7, Work, %t41)
   store.scalar(Work, 81937, %t39)
-  %t42:u64 = bit.and(%k, 3)
-  %at:u64 = iadd(81944, %t42)
+  %t42:u64 = bit.and(%k, 15)
+  %at:u64 = iadd(460800, %t42)
   call.direct(st, Work, %at, %off)
-  %at_1:u64 = iadd(81940, %t42)
+  %at_1:u64 = iadd(460816, %t42)
   call.direct(st, Work, %at_1, %n)
-  %at_2:u64 = iadd(121128, %t42)
+  %at_2:u64 = iadd(460832, %t42)
   call.direct(st, Work, %at_2, %size)
   %v:u64 = iadd(%k, 1)
   store.scalar(Work, 81948, %v)
-  %at_3:u64 = iadd(81932, %t42)
+  %at_3:u64 = iadd(460876, %t42)
   %k24:u64 = const.u64(24)
   call.direct(st, Work, %at_3, %k24)
   %cur:u64 = load.scalar<u64>(Work, 145)
@@ -8338,8 +8338,8 @@
   %t34:u64 = call.direct(ny, Work, %o)
   %off:u64 = select.scalar(%t33, %t34, %k0)
   %t35:u64 = isub(%y, 12)
-  %t36:u64 = bit.and(%t35, 3)
-  %t37:u64 = iadd(121128, %t36)
+  %t36:u64 = bit.and(%t35, 15)
+  %t37:u64 = iadd(460832, %t36)
   %room:u64 = call.direct(ld, Work, %t37)
   %t38:u64 = call.direct(op_at, Work, %p)
   %t39:bool = cmp.eq(%t38, 2)
@@ -8812,7 +8812,7 @@
     %go:bool = cmp.lt(%k, %n)
     wave.cond(%go)
     %slot:u64 = iadd(%base, %k)
-    %t1:u64 = iadd(3520, %slot)
+    %t1:u64 = iadd(458752, %slot)
     %t2:u64 = call.direct(ld, Work, %t1)
     %t3:u64 = bit.and(%t2, 31)
     %t4:u64 = call.direct(ir_type, %t3)
@@ -8944,7 +8944,7 @@
       %t7:bool = cmp.lt(%t6, 8)
       call.direct(need_5, Work, %t7)
       %selector:u64 = call.direct(new_slot, Work)
-      %at_3:u64 = iadd(3520, %selector)
+      %at_3:u64 = iadd(458752, %selector)
       %t8:u64 = bit.shl(%a, 16)
       %v_2:u64 = bit.or(%type, %t8)
       call.direct(st, Work, %at_3, %v_2)
@@ -9020,7 +9020,7 @@
     call.direct(operand, Work)
     %v_2:u64 = load.scalar<u64>(Work, 25)
     %t8:u64 = bit.and(%selector, 511)
-    %t9:u64 = iadd(3520, %t8)
+    %t9:u64 = iadd(458752, %t8)
     %word:u64 = call.direct(ld, Work, %t9)
     %t10:u64 = bit.and(%word, 255)
     %t11:u64 = load.scalar<u64>(Work, 49)
@@ -10341,7 +10341,7 @@
       }
       wave.else {
         %slot:u64 = call.direct(new_slot, Work)
-        %at:u64 = iadd(3520, %slot)
+        %at:u64 = iadd(458752, %slot)
         %t14:u64 = iadd(97, %k)
         %t15:u64 = call.direct(ld, Work, %t14)
         %v_2:u64 = call.direct(or_16, %t, %t15)
@@ -10445,7 +10445,7 @@
     %t19:u64 = iadd(40960, %t18)
     %b:u64 = call.direct(ld, Work, %t19)
     %t20:u64 = bit.and(%b, 65535)
-    %t21:u64 = iadd(3520, %t20)
+    %t21:u64 = iadd(458752, %t20)
     %t22:u64 = call.direct(ld, Work, %t21)
     %ret:u64 = bit.shr(%t22, 16)
     %t23:bool = cmp.eq(%rs, 0)
@@ -10742,7 +10742,7 @@
       %whole_1:u64 = iadd(%whole, %t41)
       %t42:u64 = cast.zext<u64>(%vector)
       %fine_1:u64 = iadd(%fine, %t42)
-      %at_3:u64 = iadd(81920, %i)
+      %at_3:u64 = iadd(460864, %i)
       call.direct(st, Work, %at_3, %reg_4)
       %t43:u64 = load.scalar<u64>(Work, 152)
       %v_3:u64 = iadd(%t43, 8)
@@ -10766,7 +10766,7 @@
   %t4:u64 = load.scalar<u64>(Work, 152)
   %t5:u64 = load.scalar<u64>(Work, 28)
   %t6:u64 = bit.shl(%t5, 8)
-  %t7:u64 = iadd(600000, %t6)
+  %t7:u64 = iadd(2400000, %t6)
   %t9:u64 = bit.shl(%t5, 6)
   %t10:u64 = iadd(%t7, %t9)
   %t11:bool = cmp.lt(%t4, %t10)

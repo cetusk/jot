@@ -29,7 +29,9 @@
     wave.else {
       wave.yield(%t6, %l10)
     }
-    %b22:bool = cmp.gt(%y17, %l11)
+    %b22a:bool = cmp.gt(%y17, %l11)
+    %b22b:bool = cmp.lt(%y16, N)
+    %b22:bool = bit.and(%b22a, %b22b)
     wave.if (%b22) {
       proof.bounds(%y16 < N)
       proof.bounds(%i3 < N)
@@ -159,7 +161,9 @@
     %c47:u64 = const.u64(9223372036854775808)
     %t48:u64 = bit.or(%t46, %c47)
     %t49:u64 = bit.xor(%t43, %t48)
-    %b50:bool = cmp.gt(%t42, %t49)
+    %b50a:bool = cmp.gt(%t42, %t49)
+    %b50b:bool = cmp.lt(%y16, N)
+    %b50:bool = bit.and(%b50a, %b50b)
     wave.if (%b50) {
       proof.bounds(%y16 < N)
       proof.bounds(%i3 < N)
@@ -236,7 +240,9 @@
   %c2:u64 = const.u64(0)
   wave.while iter(%i3 = %c2, %i4 = N) -> (%o5, %o6) {
     proof.terminates(max_steps = 64)
-    %b7:bool = cmp.lt(%i3, %i4)
+    %b7a:bool = cmp.lt(%i3, %i4)
+    %b7b:bool = cmp.le(%i4, N)
+    %b7:bool = bit.and(%b7a, %b7b)
     wave.cond(%b7)
     %t8:u64 = isub(%i4, %i3)
     %t9:u64 = bit.shr(%t8, 1)

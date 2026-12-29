@@ -255,7 +255,7 @@ inline constexpr uint32_t kSpillMaxScratch = 1024;
 inline constexpr uint32_t kSpillMaxFrame = 4096;  // < one 4 KiB guard page: __chkstk never required
 // Phase 2.2 limits.
 inline constexpr uint32_t kSpillAutoMaxScratch = 4096;   // abi.spill_frame(auto, max_scratch=K): K <= 4096, K % 8 == 0
-inline constexpr uint32_t kCallGraphMaxDepth = 16;       // abi.call_graph(max_depth=D): 1 <= D <= 16
+inline constexpr uint32_t kCallGraphMaxDepth = 64;       // abi.call_graph(max_depth=D): v0.4.11 raised 16 -> 64: 1 <= D <= 16
 inline constexpr uint32_t kCallGraphMaxStack = 16384;    // abi.call_graph(max_stack_bytes=S): 1 <= S <= 16384 (every frame <= kSpillMaxFrame)
 inline constexpr uint32_t kFnStackBoundMax = 16384;      // @fn proof.stack_bound(B): 0 <= B <= 16384
 // Phase 4.3 local.buf<T, N>: one buffer <= 2048 B; each buffer occupies its size rounded up to 32 B at the bottom of the
