@@ -3540,6 +3540,152 @@ void test_phase_7_26_v040() {
                 passed);
 }
 
+// ============================================================================
+// Suite 99 (v0.4.2): Complete Pure-.jots Toolchain Sync — cap.win_* & cap.io_ring_*
+// Standalone Zero-Libc AOT Directly inside Pure-.jots tools/jotbuild.jots
+// ============================================================================
+static void test_phase_7_27_v042() {
+    auto& pt = PureToolsCache::get();
+    const fs::path& jb = pt.ensure_tool("jotbuild");
+    const fs::path& jot_bin = pt.ensure_unified_jot();
+    const fs::path work = pt.dir / "v042_work";
+    fs::create_directories(work);
+    const std::string ext = pt.ext;
+    const std::string fmt = pt.native_fmt;
+
+    unsigned passed = 0;
+
+    // 1. Unified pure-.jots `jot build` (calling pure-.jots `jotbuild`) compiles & runs
+    //    `examples/app_standalone_desktop.jots` (Win32 GDI / Linux FB+Audio, JOT-S1-CERT/1).
+    {
+        const fs::path out_desk = work / ("desk_pure" + ext);
+        auto [rb, ob] = quote_run_cmd(
+            jot_bin.string(),
+            {"build", (repo_root() / "examples/app_standalone_desktop.jots").string(), "--format", fmt, "-o", out_desk.string()});
+        check(rb == 0 && ob.contains("BUILT "), "v0.4.2 pure jot build app_standalone_desktop failed: " + ob);
+        check(fs::exists(out_desk) && fs::file_size(out_desk) > 16384, "v0.4.2 desk_pure missing/too small");
+        make_exec_file(out_desk);
+#ifdef _WIN32
+        std::string run_cmd = "cmd /c \"set JOT_HEADLESS=1&& \"" + out_desk.string() + "\"\" 2>&1";
+#else
+        std::string run_cmd = "JOT_HEADLESS=1 \"" + out_desk.string() + "\" 2>&1";
+#endif
+        auto [rr, or_] = run_cmd_capture(run_cmd);
+        check(rr == 0 && or_.contains("JOT-STANDALONE-DESKTOP frames=4 audio=256 lit=6720 PASS"),
+              "v0.4.2 pure desk_pure live run failed: rc=" + std::to_string(rr) + " out=" + or_);
+        ++passed;
+    }
+
+    // 2. Unified pure-.jots `jot build` compiles & runs `examples/cli_async_io_ring_fixed.jots`
+    //    (Win32 IOCP / Linux io_uring 425/426/427 fixed-buffer zero-copy, JOT-S1-CERT/1).
+    {
+        const fs::path out_ring = work / ("ioring_fixed_pure" + ext);
+        auto [rb, ob] = quote_run_cmd(
+            jot_bin.string(),
+            {"build", (repo_root() / "examples/cli_async_io_ring_fixed.jots").string(), "--format", fmt, "-o", out_ring.string()});
+        check(rb == 0 && ob.contains("BUILT "), "v0.4.2 pure jot build cli_async_io_ring_fixed failed: " + ob);
+        check(fs::exists(out_ring) && fs::file_size(out_ring) > 16384, "v0.4.2 ioring_fixed_pure missing/too small");
+        make_exec_file(out_ring);
+#ifdef _WIN32
+        std::string run_cmd = "cmd /c \"cd /d \"" + work.string() + "\" && \"" + out_ring.string() + "\"\" 2>&1";
+#else
+        std::string run_cmd = "cd \"" + work.string() + "\" && \"" + out_ring.string() + "\" 2>&1";
+#endif
+        auto [rr, or_] = run_cmd_capture(run_cmd);
+        check(rr == 0 && or_.contains("JOT-IO-RING-FIXED/1 PASS reg_bufs=4 fixed_ops=4 bytes=512 sha256_match=1"),
+              "v0.4.2 pure ioring_fixed_pure live run failed: rc=" + std::to_string(rr) + " out=" + or_);
+        ++passed;
+    }
+
+    // 3. Pure-.jots `jotbuild` compiles & runs `examples/cli_async_io_ring.jots`.
+    {
+        const fs::path out_r0 = work / ("ioring_pure" + ext);
+        auto [rb, ob] = quote_run_cmd(
+            jb.string(),
+            {(repo_root() / "examples/cli_async_io_ring.jots").string(), "--format", fmt, "-o", out_r0.string()});
+        check(rb == 0 && ob.contains("BUILT "), "v0.4.2 pure jotbuild cli_async_io_ring failed: " + ob);
+        make_exec_file(out_r0);
+#ifdef _WIN32
+        std::string run_cmd = "cmd /c \"cd /d \"" + work.string() + "\" && \"" + out_r0.string() + "\"\" 2>&1";
+#else
+        std::string run_cmd = "cd \"" + work.string() + "\" && \"" + out_r0.string() + "\" 2>&1";
+#endif
+        auto [rr, or_] = run_cmd_capture(run_cmd);
+        check(rr == 0 && or_.contains("PASS"),
+              "v0.4.2 pure ioring_pure live run failed: rc=" + std::to_string(rr) + " out=" + or_);
+        ++passed;
+    }
+
+    // 4. Adversarial fail-closed: cap.win_open without @cap.grant(win) MUST be rejected by pure jotbuild.
+    {
+        const fs::path bad_win = work / "bad_no_win.jots";
+        const fs::path bad_out = work / ("bad_no_win" + ext);
+        {
+            std::ofstream f(bad_win, std::ios::binary);
+            f << "@unit bad_no_win\n"
+                 "@cap.grant(stdio)\n"
+                 "@const bytes T = utf8(\"x\")\n"
+                 "@axiom {\n"
+                 "  bad_no_win() -> u64\n"
+                 "  req true\n"
+                 "}\n"
+                 "@topology { arena.reserve_va(max_bytes = 65536) }\n"
+                 "@wave {\n"
+                 "  %h:u64 = cap.win_open(T, 1, 64, 64, 0)\n"
+                 "  wave.return(%h)\n"
+                 "}\n"
+                 "@silicon { target = x86_64.avx2 }\n";
+        }
+        auto [rb, ob] = quote_run_cmd(jb.string(), {bad_win.string(), "--format", fmt, "-o", bad_out.string()});
+        check(rb != 0 && !fs::exists(bad_out), "v0.4.2 fail-closed: missing win grant must fail: " + ob);
+        ++passed;
+    }
+
+    // 5. Adversarial fail-closed: cap.io_ring_submit_write with only fs_read (no fs_write) MUST be rejected.
+    {
+        const fs::path bad_io = work / "bad_no_fswrite.jots";
+        const fs::path bad_out = work / ("bad_no_fswrite" + ext);
+        {
+            std::ofstream f(bad_io, std::ios::binary);
+            f << "@unit bad_no_fswrite\n"
+                 "@cap.grant(fs_read)\n"
+                 "@const bytes B = utf8(\"abcd\")\n"
+                 "@axiom {\n"
+                 "  bad_no_fswrite() -> u64\n"
+                 "  req true\n"
+                 "}\n"
+                 "@topology { arena.reserve_va(max_bytes = 65536) }\n"
+                 "@wave {\n"
+                 "  %r:u64 = cap.io_ring_open(4)\n"
+                 "  %w:u64 = cap.io_ring_submit_write(%r, 1, B, 4, 0, 1)\n"
+                 "  wave.return(%w)\n"
+                 "}\n"
+                 "@silicon { target = x86_64.avx2 }\n";
+        }
+        auto [rb, ob] = quote_run_cmd(jb.string(), {bad_io.string(), "--format", fmt, "-o", bad_out.string()});
+        check(rb != 0 && !fs::exists(bad_out), "v0.4.2 fail-closed: io_ring_submit_write without fs_write must fail: " + ob);
+        ++passed;
+    }
+
+    // 6. Byte-identity regression guard: pure jotbuild still emits identical jot_os_pure.elf.
+    {
+        const fs::path os_elf = work / "jot_os_pure.elf";
+        auto [rb, ob] = quote_run_cmd(
+            jb.string(),
+            {(repo_root() / "examples/jot_os_kernel.jots").string(), "--format", "elf-kernel", "-o", os_elf.string()});
+        check(rb == 0 && ob.contains("BUILT "), "v0.4.2 pure jotbuild elf-kernel failed: " + ob);
+        const std::string raw = read_text(os_elf);
+        const auto sha = jot::to_hex(jot::sha256(std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(raw.data()), raw.size())));
+        check(sha == "66851ff99d039a0f83382496516afc112d7ceff23def3fb6b975742837b00a7a",
+              "v0.4.2 jot_os_pure.elf SHA-256 drifted: " + sha);
+        ++passed;
+    }
+
+    std::printf("    [v0.4.2] pure-.jots jotbuild cap.win_* + cap.io_ring_* standalone AOT + fail-closed (%u/6 PASS)\n",
+                passed);
+}
+
 }  // namespace
 
 void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -3599,6 +3745,9 @@ void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(98, "v0.4.0 Generic Pure-.jots GPU @wave Lowering (jotc_spirv + jotc_ptx) & 3-Way 0-ULP Parity on Unseen Kernels", [] {
         test_phase_7_26_v040();
+    });
+    suite(99, "v0.4.2 Pure-.jots Toolchain Sync: cap.win_* & cap.io_ring_* Standalone Zero-Libc AOT in jotbuild", [] {
+        test_phase_7_27_v042();
     });
 }
 

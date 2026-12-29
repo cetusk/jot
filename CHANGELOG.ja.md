@@ -6,6 +6,22 @@
 
 ---
 
+## [v0.4.2] - 2026-12-29 — 純 `.jots` ツールチェーン完全同期：`tools/jotbuild.jots` への `cap.win_*` ＆ `cap.io_ring_*` スタンドアロン AOT 統合
+
+`v0.4.2` では Stage 0 C++ と純 `.jots` 自己ホスト版ツールチェーン（`tools/jotbuild.jots`）の間に残っていたスタンドアロン AOT 機能差を解消しました。ゼロ C++ `jotc2` でビルドした純 `.jots` `jotbuild` / 統一 `jot build` 単体で、ネイティブ GUI/音声（`cap.win_*`, `CapOpId 72..76`, `@cap.grant(win)`）およびゼロ libc カーネル非同期 I/O リング（`cap.io_ring_*`, `CapOpId 94..101`, Win32 IOCP / Linux `io_uring 425/426/427`）の PE32+ / ELF64 実行ファイルを `JOT-S1-CERT/1` 認定付きで直接出力できます。`stage1/jotc.jots` の不動点 SHA-256 および `jot_os_pure.elf`（`66851ff99d...`）は 1 バイトも変わらず完全維持されます。
+
+### 主な変更点
+
+- **純 `.jots` `tools/build/` 完全機能同期 ＆ 自己認証器拡張（`lexer.jots`, `parser.jots`, `layout.jots`, `codegen_x64.jots`, `emit_exe.jots`, `jb.jots`）**:
+  - `KEYWORDS`（2 行分割・266 語）・`OP_*`・`INL_KW`・`CAP_NEED32`（102 項目）へ全 5 種の `cap.win_*`（`72..76`, `kCapWin = 1<<18`）と全 8 種の `cap.io_ring_*`（`94..101`, `fs_read`/`fs_write`）を追加し、`@cap.grant(win)` 解析と自己ホスト `JOT-S1-CERT/1` 検証器（`cert_call`/`cert_gate`）を同期。
+  - 最適 DP 辞書圧縮済みの `DISPATCH_EXT2_WIN`（`2,968 B`: Win32 GDI/WaveOut + IOCP）と `DISPATCH_EXT2_LINUX`（`2,704 B`: Linux FB/Audio + `io_uring 425/426/427`）を実装し、`DISPATCH_HI`（`proc`/`exec`）・`ExePolicy`（`--sandbox`）・`DISPATCH_EXT` と非重複 `.data`/`.bss`・専用 `sym=6` 読み取り専用権限マスク・動的 Linux PIE ゲート再配置（`gate - 4305`）で完全合成。
+  - `blob_len` の未到達分岐削除と `mark_ext_cap` 共通化により、`stage1/jotc.jots` を無変更のまま `jotc2` の静的 IR 予算内で自己ビルドを達成。
+- **敵対的 Suite 99（全 99 スイート）＆ Dual-OS 実機検証**:
+  - **Suite 99**（`tests/jot_tests_phase7.cpp`）を追加し、ゼロ C++ 統一 `jot build` による `examples/app_standalone_desktop.jots`（`JOT_HEADLESS=1` → `frames=4 audio=256 lit=6720 PASS`）・`examples/cli_async_io_ring_fixed.jots`（`reg_bufs=4 fixed_ops=4 bytes=512 sha256_match=1`）・`examples/cli_async_io_ring.jots` のスタンドアロン AOT ビルド＆実機実行、権限不足 2 種（`win` 欠落 / `fs_write` 欠落）の fail-closed 拒否、および `jot_os_pure.elf` バイト完全一致を実証。
+  - Windows MSVC（`/W4 /WX` 警告 0・Win32 IOCP/GDI 実機）および Linux GCC 14.3.0（`-Wall -Wextra -Werror` 警告 0・実機カーネル `io_uring`/FB 実機）の両方で PASS、純 `.jots` `jot` / `jottest` の両 OS バイナリ SHA-256 完全一致を確認。
+
+---
+
 ## [v0.4.1] - 2026-12-29 — リポジトリ全体最適化：`lib/net_baremetal.jots` 抽出・5-TU 並列ビルド・`PureToolsCache`
 
 `v0.4.1` では、これまでの大幅な機能追加に伴うリポジトリ全体の重複とビルド／検証コストを棚卸し・最適化しました。独立 Minimal TCB や検証条件を一切緩めず、Stage 1 / ベアメタル不動点 SHA-256 を完全維持したまま、重複コード約 2,020 行を削減し、ビルド並列化・テスト高速化・ドキュメント完全同期を実施しました。

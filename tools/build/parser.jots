@@ -553,9 +553,13 @@
       %ju1:bool = cmp.eq(%h, %jug)
       %juh:u64 = const.u64(9615918639714122849)
       %ju2:bool = cmp.eq(%h, %juh)
+      %k_1:u64 = const.u64(6830233410545720633)
+      %b_1:bool = cmp.eq(%h, %k_1)
       %ju3:u64 = const.u64(65536)
       %ju4:u64 = const.u64(131072)
-      %ju5:u64 = select.scalar(%ju1, %ju4, %k0)
+      %k_2:u64 = const.u64(262144)
+      %v_1:u64 = select.scalar(%b_1, %k_2, %k0)
+      %ju5:u64 = select.scalar(%ju1, %ju4, %v_1)
       %ju6:u64 = select.scalar(%ju2, %ju3, %ju5)
       %jke:u64 = select.scalar(%jk1, %jkb, %ju6)
       %jkf:u64 = select.scalar(%jk2, %jkc, %jke)
@@ -2463,11 +2467,7 @@
         %t22:bool = cmp.gt(%x, 8)
         %c_8:bool = bit.and(%t21, %t22)
         wave.if (%c_8) {
-          %t23:u64 = load.scalar<u64>(Work, 120799)
-          %k1:u64 = const.u64(1)
-          %t24:u64 = bit.shl(%k1, %x)
-          %v_2:u64 = bit.or(%t23, %t24)
-          store.scalar(Work, 120799, %v_2)
+          call.direct(mark_ext_cap, Work, %x)
         }
       }
       %k9:u64 = const.u64(9)
@@ -2491,6 +2491,7 @@
 @fn keyword_line(Work:region_mut<u64, 524288>) -> void {
   proof.stack_bound(320)
   %n:u64 = load.scalar<u64>(Work, 13)
+  %base:u64 = load.scalar<u64>(Work, 200063)
   %k0:u64 = const.u64(0)
   wave.while iter(%i = %k0) -> (%i_end) {
     proof.terminates(max_steps = 4194304)
@@ -2498,9 +2499,12 @@
     wave.cond(%go)
     %id:u64 = call.direct(tok_val, Work, %i)
     %v:u64 = iadd(%i, 1)
-    call.direct(declare, Work, %id, %v)
+    %w:u64 = iadd(%base, %v)
+    call.direct(declare, Work, %id, %w)
     wave.yield(%v)
   }
+  %end:u64 = iadd(%base, %n)
+  store.scalar(Work, 200063, %end)
   wave.return_void
 }
 @fn source_line(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {

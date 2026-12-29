@@ -625,7 +625,7 @@
   %caps:u64 = load.scalar<u64>(Work, 32)
   %t1:u64 = load.scalar<u64>(Work, 200051)
   %ker:bool = cmp.ne(%t1, 0)
-  %t2:u64 = bit.and(%caps, 204767)
+  %t2:u64 = bit.and(%caps, 466911)
   %t3:u64 = load.scalar<u64>(Work, 120799)
   %t4:u64 = bit.and(%t3, 36028797018963456)
   %t5:u64 = bit.or(%t2, %t4)
@@ -681,8 +681,85 @@
   }
   wave.return_void
 }
-@fn jb_policy_ro(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn jb_ext2_v33(s:u64) -> u64 {
+  proof.stack_bound(64)
+  %k0:u64 = const.u64(0)
+  %d:u64 = bit.and(s, 2)
+  %b_1:bool = cmp.ne(%d, 0)
+  %k123:u64 = const.u64(123)
+  %y:u64 = select.scalar(%b_1, %k123, %k0)
+  %n:u64 = bit.and(s, 4)
+  %b_2:bool = cmp.ne(%n, 0)
+  %k221:u64 = const.u64(221)
+  %q:u64 = select.scalar(%b_2, %k221, %k0)
+  %ret:u64 = bit.or(%y, %q)
+  wave.return(%ret)
+}
+@fn jb_ext2_put2(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, v:u64) -> void {
+  proof.stack_bound(320)
+  %k0:u64 = const.u64(0)
+  call.direct(put_8, Work, Out, v)
+  call.direct(put_8, Work, Out, %k0)
+  wave.return_void
+}
+@fn jb_ext2_ro(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
   proof.stack_bound(448)
+  %f:u64 = load.scalar<u64>(Work, 200060)
+  %c:bool = cmp.ne(%f, 0)
+  wave.if (%c) {
+    %k8:u64 = const.u64(8)
+    %a:u64 = call.direct(align_out, Work, Out, %k8)
+    %r:u64 = load.scalar<u64>(Work, 54)
+    %off:u64 = isub(%a, %r)
+    store.scalar(Work, 200061, %off)
+    %s:u64 = load.scalar<u64>(Work, 32)
+    %k0:u64 = const.u64(0)
+    %w:u64 = bit.and(%s, 262144)
+    %b:bool = cmp.ne(%w, 0)
+    %k31:u64 = const.u64(31)
+    %x:u64 = select.scalar(%b, %k31, %k0)
+    call.direct(jb_ext2_put2, Work, Out, %x)
+    %z:u64 = call.direct(jb_ext2_v33, %s)
+    call.direct(jb_ext2_put2, Work, Out, %z)
+  }
+  wave.return_void
+}
+@fn jb_ext2_hi(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+  proof.stack_bound(576)
+  %at:u64 = load.scalar<u64>(Work, 6)
+  store.scalar(Work, 200062, %at)
+  %f:u64 = load.scalar<u64>(Work, 200060)
+  %c:bool = cmp.ne(%f, 0)
+  wave.if (%c) {
+    %fmt:u64 = load.scalar<u64>(Work, 33)
+    %id:u64 = iadd(18, %fmt)
+    call.direct(emit_blob, Work, Out, %id)
+  }
+  wave.return_void
+}
+@fn jb_ext2_link(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, has_hi:bool) -> void {
+  proof.stack_bound(448)
+  %t2:u64 = load.scalar<u64>(Work, 33)
+  %f:u64 = load.scalar<u64>(Work, 200060)
+  %c_1:bool = cmp.ne(%f, 0)
+  wave.if (%c_1) {
+    %id:u64 = iadd(18, %t2)
+    %base:u64 = load.scalar<u64>(Work, 200062)
+    call.direct(link_blob, Work, Out, %id, %base)
+  }
+  %b:bool = bit.or(has_hi, %c_1)
+  %c_2:bool = cmp.ne(%t2, 0)
+  %c_3:bool = bit.and(%b, %c_2)
+  wave.if (%c_3) {
+    %k4317:u64 = const.u64(4317)
+    %gate:u64 = load.scalar<u64>(Work, 51)
+    %disp:u64 = isub(%gate, 4305)
+    call.direct(poke32, Out, %k4317, %disp)
+  }
+  wave.return_void
+}
+@fn jb_policy_ro(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+  proof.stack_bound(576)
   %t1:u64 = load.scalar<u64>(Work, 200059)
   %open_:bool = cmp.ne(%t1, 0)
   %t2:u64 = load.scalar<u64>(Work, 200007)
@@ -746,10 +823,11 @@
       call.direct(jb_bytes, Work, Out, %k200576, %t27)
     }
   }
+  call.direct(jb_ext2_ro, Work, Out)
   wave.return_void
 }
 @fn jb_hi(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
-  proof.stack_bound(576)
+  proof.stack_bound(704)
   %t1:u64 = load.scalar<u64>(Work, 32)
   %t2:u64 = bit.and(%t1, 196608)
   %c:bool = cmp.ne(%t2, 0)
@@ -759,26 +837,22 @@
     call.direct(emit_blob, Work, Out, %t4)
     store.scalar(Work, 200059, 141496)
   }
+  call.direct(jb_ext2_hi, Work, Out)
   %v:u64 = load.scalar<u64>(Work, 6)
   store.scalar(Work, 200058, %v)
   wave.return_void
 }
 @fn jb_hi_link(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
-  proof.stack_bound(448)
+  proof.stack_bound(576)
   %t1:u64 = load.scalar<u64>(Work, 200059)
   %c:bool = cmp.ne(%t1, 0)
+  %t2:u64 = load.scalar<u64>(Work, 33)
   wave.if (%c) {
-    %t2:u64 = load.scalar<u64>(Work, 33)
     %t3:u64 = iadd(14, %t2)
     %t4:u64 = load.scalar<u64>(Work, 65)
     call.direct(link_blob, Work, Out, %t3, %t4)
-    %c_1:bool = cmp.ne(%t2, 0)
-    wave.if (%c_1) {
-      %k4317:u64 = const.u64(4317)
-      %k29743:u64 = const.u64(29743)
-      call.direct(poke32, Out, %k4317, %k29743)
-    }
   }
+  call.direct(jb_ext2_link, Work, Out, %c)
   wave.return_void
 }
 @fn jb_long(Work:region_mut<u64, 524288>) -> void {

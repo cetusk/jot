@@ -6,6 +6,22 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.4.2] - 2026-12-29 — Complete Pure-`.jots` Toolchain Sync: `cap.win_*` & `cap.io_ring_*` Standalone AOT in `jotbuild`
+
+`v0.4.2` closes the standalone AOT capability gap between Stage 0 C++ and the pure-`.jots` self-hosted toolchain (`tools/jotbuild.jots`): pure-`.jots` `jotbuild` (compiled from zero-C++ `jotc2`) now directly emits `JOT-S1-CERT/1`-certified, zero-libc standalone Windows PE32+ and Linux ELF64 executables for BOTH native GUI/audio (`cap.win_*`, `CapOpId 72..76`, `@cap.grant(win)`) and kernel async I/O rings (`cap.io_ring_*`, `CapOpId 94..101`, Win32 IOCP / Linux `io_uring` syscalls `425/426/427`) — with zero changes to `stage1/jotc.jots` (preserving the cross-OS fixed point `SHA-256(jotc2) == SHA-256(jotc3)`) and byte-identical `jot_os_pure.elf` (`66851ff99d...`).
+
+### Highlights
+
+- **Pure-`.jots` `tools/build/` Full Capability & Self-Certifier Sync (`lexer.jots`, `parser.jots`, `layout.jots`, `codegen_x64.jots`, `emit_exe.jots`, `jb.jots`)**:
+  - Extended `KEYWORDS` (2-line split, 266 keywords), `OP_*`, `INL_KW`, and `CAP_NEED32` (102 entries) with all 5 `cap.win_*` (`72..76`, `kCapWin = 1<<18`) and 8 `cap.io_ring_*` (`94..101`, `fs_read`/`fs_write`) operations, plus `@cap.grant(win)` parsing and `JOT-S1-CERT/1` machine-code certifier validation (`cert_call`, `cert_gate`).
+  - Added optimal-DP dictionary-compressed `DISPATCH_EXT2_WIN` (`2,968 B`, Win32 GDI/WaveOut + IOCP) and `DISPATCH_EXT2_LINUX` (`2,704 B`, Linux FB/Audio + `io_uring 425/426/427`), chained cleanly with `DISPATCH_HI` (`proc`/`exec`), `ExePolicy` (`--sandbox`), and `DISPATCH_EXT` via dedicated non-overlapping `.data`/`.bss` layout, dedicated `sym=6` read-only capability mask slot, and dynamic Linux PIE gate relocation (`gate - 4305`).
+  - Preserved `stage1/jotc.jots` byte-for-byte untouched and eliminated unreachable `blob_len` branches so pure-`.jots` `jotc2` compiles `tools/jotbuild.jots` cleanly within its static IR budget.
+- **Adversarial Suite 99 (`kTotalSuites = 99`) & Dual-OS Live Verification**:
+  - Added **Suite 99** (`tests/jot_tests_phase7.cpp`) verifying zero-C++ unified `jot build` (invoking pure-`.jots` `jotbuild`) compiling and live-running `examples/app_standalone_desktop.jots` (`JOT_HEADLESS=1` -> `frames=4 audio=256 lit=6720 PASS`), `examples/cli_async_io_ring_fixed.jots` (`reg_bufs=4 fixed_ops=4 bytes=512 sha256_match=1`), and `examples/cli_async_io_ring.jots`, plus fail-closed rejection when `win` or `fs_write` grants are missing and byte-identity check on `jot_os_pure.elf`.
+  - Verified on both Windows MSVC (`/W4 /WX`, 0 warnings) and Linux GCC 14.3.0 (`-Wall -Wextra -Werror`, 0 warnings, live Linux `io_uring` + headless FB/Audio), with cross-OS bit-identical pure `jot` and `jottest` PE/ELF digests.
+
+---
+
 ## [v0.4.1] - 2026-12-29 — Whole-Repository Optimization: `lib/net_baremetal.jots`, 5-TU Parallel Build & `PureToolsCache`
 
 `v0.4.1` consolidates and optimizes the entire repository across `.jots` modularity, C++ build parallelism, adversarial test execution speed, and documentation consistency — removing ~2,020 lines of duplicated code across bare-metal kernels and tests with zero TCB relaxations and byte-identical Stage 1 / bare-metal fixed points.

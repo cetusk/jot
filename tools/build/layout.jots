@@ -200,6 +200,21 @@
   store.scalar(Work, 0, %v)
   wave.return_void
 }
+@fn mark_ext_cap(Work:region_mut<u64, 524288>, id:u64) -> void {
+  proof.stack_bound(192)
+  %t1:u64 = load.scalar<u64>(Work, 120799)
+  %k1:u64 = const.u64(1)
+  %b:bool = cmp.lt(id, 64)
+  %s:u64 = bit.shl(%k1, id)
+  %t2:u64 = select.scalar(%b, %s, %k1)
+  %v:u64 = bit.or(%t1, %t2)
+  store.scalar(Work, 120799, %v)
+  %c:bool = cmp.ge(id, 72)
+  wave.if (%c) {
+    store.scalar(Work, 200060, 1)
+  }
+  wave.return_void
+}
 @fn need_6(Work:region_mut<u64, 524288>, good:bool) -> void {
   proof.stack_bound(64)
   %kc:u64 = const.u64(6)
