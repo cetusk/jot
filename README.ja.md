@@ -85,14 +85,26 @@
 > **比較の前提について**
 > GCC / Clang / Rust は完全な ISO 言語仕様・汎用最適化パイプライン・デバッグ情報・リンク機能を備えた汎用コンパイラです。`jot` は言語仕様と IR を狭い範囲に限定することで、ビルド時間とメモリフットプリント（および TCB の監査コスト）を小さく抑えています。
 
-### 3. 自己ホスト・品質ゲート・検証済みシステムコンポーネント
+### 3. 実践ユースケース事例：本格 AI DAW（[Glaux](https://github.com/cetusk/Glaux)）の純 `jot` 実装
+
+単体カーネルを超えた実アプリ規模での実証として、**Glaux v0.3.3**（Rust 約 19.4 万行＋Svelte/TS/Tauri 約 4.7 万行）を純 `.jots` で全面再実装しました（**約 39.4 万行・462 ファイル・29 検証済みユニット**、Rust / Node / WebView2 依存ゼロ）。音源 10 種・エフェクト 38 種・各種音声コーデック（WAV/FLAC/OGG/MP3/AAC/SF2/SFZ/MIDI）・ニューラルネット 3 モデル推論・124 ツール MCP サーバー・日本語 TrueType 描画付き 4K 60 fps ネイティブ GUI まで一貫して動作します。
+
+<p align="center">
+  <img src="docs/assets/jot-case-study-glaux.svg" alt="Glaux AI DAW の純 jot 実装とオリジナル（Rust + Svelte/Tauri）の比較" width="100%">
+</p>
+
+- **サイズとビルド速度（同一 16 スレッド環境）**: ビルド中ピーク容量 **27.0 MiB** 対 **2.56 GiB**＋`node_modules` 67 MB（**約 1/97**）、配布サイズ **18.4 MiB**（ML 重み 9.3 MiB 込・WebView 不要）対 **80.7 MiB**（`glaux-mcp.exe` 込 **139.7 MiB**）、クリーンビルド **3.06 秒**（全 29 ユニットの `jothybrid` 機械語証明込み **19.25 秒**）対 **594.9 秒**。
+- **検証と耐障害性**: 全 **29 / 29** ユニットが `jotverify`（0 deferred）＋ `jothybrid` **VERIFIED** かつ SHA-256 再現ビルド一致。壊れた音声 2,300 件・不正 JSON-RPC 24,090 行で **クラッシュ 0**、音源／描画プロセスの強制終了 **178 / 178 回**すべて自動復旧。
+- **トレードオフ**: 一般的なスカラ DSP は LLVM 最適化 Rust 比 **2.1〜3.6 倍遅い**（実時間の 7.6〜19.2 倍速。手動 SIMD 化した Reverb は 4.1 倍高速、1 スレッド ML 推論は全コア `tract` と同等以上）。CLAP/VST3 プラグインは対象外、OS ウィンドウ／音声／IME 連携は Win32 FFI（TCB 外）を使用。
+
+### 4. 自己ホスト・品質ゲート・検証済みシステムコンポーネント
 
 | 項目 | 到達状況 | 備考・条件 |
 | :--- | :--- | :--- |
 | **3 段自己ホスト不動点** | `SHA-256(jotc2) == SHA-256(jotc3)` | Windows (`pe-exe`)・Linux (`elf-exe` 静的 PIE) クロス OS バイト一致 |
 | **純粋 `.jots` ツールチェーン** | **21 プログラム**（`stage1/jotc` + `tools/` 20 本） | 外部 libc / リンカなし、全 6 バックエンド（`x86-64`/`ARM64`/`RV64+RVV`/`PTX`/`SPIR-V 1.3`/`Wasm`）＋`jotlink`/`jotopt`/`jotmigrate`/`jotdesugar` を C++ 破棄後に全構築 |
-| **標準ライブラリ (`lib/`)** | **32 モジュール**（`@import "std/..."` 純粋 `.jots`） | 数学 (`1 ULP`)・**線形代数 (`linalg`)**・**FFT (`fft`)**・**定数時間文字列ビルダ (`strbuf`)**・暗号 (SHA-256/ChaCha20-Poly1305)・**TLS 1.3 + X.509 v3 PKI + HTTPS クライアント + ベアメタル通信 (`net_baremetal`)**・**Thompson NFA 正規表現 (`regex`)**・**CSV/TOML (`csv_toml`)**・**UTF-8 (`RFC 3629`)**・**B-Tree**・**ベクタフォント (`vfont`)**・**Bounded-Tick**・**ゼロ JS Text2D**・DEFLATE・PNG・JSON・HTTP・ECS・2D/Audio/UI |
-| **自動検証スイート** | **106 / 106 スイート**・**0 警告** | Win MSVC (`/W4 /WX`)・Linux GCC 13/14 (`-Wall -Wextra -Werror`)、**14 スイート完全ゼロ C++ `jottest`**（76 項目）、`--review` 3,607 / 3,604 検査 |
+| **標準ライブラリ (`lib/`)** | **32 モジュール**（`@import "std/..."` 純粋 `.jots`） | 数学 (`1 ULP`)・**128-bit Eisel-Lemire `strconv` (`0 ULP`)**・**線形代数 (`linalg`)**・**FFT (`fft`)**・**定数時間文字列ビルダ (`strbuf`)**・暗号 (SHA-256/ChaCha20-Poly1305)・**TLS 1.3 + X.509 v3 PKI + HTTPS クライアント + ベアメタル通信 (`net_baremetal`)**・**Thompson NFA 正規表現 (`regex`)**・**CSV/TOML (`csv_toml`)**・**UTF-8 (`RFC 3629`)**・**B-Tree**・**ベクタフォント (`vfont`)**・**Bounded-Tick**・**ゼロ JS Text2D**・DEFLATE・PNG・JSON・HTTP・ECS・2D/Audio/UI |
+| **自動検証スイート** | **114 / 114 スイート**・**0 警告** | Win MSVC (`/W4 /WX`)・Linux GCC 13/14 (`-Wall -Wextra -Werror`)、**14 スイート完全ゼロ C++ `jottest`**（76 項目）、`--review` 3,607 / 3,604 検査 |
 
 - **サンドボックス実行・説明性・記録再生**：`jot run --sandbox <dir>`、`jot run --record / --replay`（`JOT-TRACE/1`）、`jot view --explain [--json]`、`.jotmap`（PC → `file:line` 帰属）を備えています。
 - **検証済み動的再構成（`jot morph`）**：固定 `L0 @axiom` のもとでワークロード特性に応じて特化 AVX2 カーネルをバックグラウンド再合成 → 独立検証 → `RW→RX` 封印 → 原子ホットスワップを行います（不正候補 5/5 をライブ拒否）。
@@ -140,10 +152,10 @@ bash scripts/build_os_web.sh --tools-dir bin/pure --out-dir bin/web
 # 1. Stage 0 リファレンスビルド（/W4 /WX・警告 0）
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 
-# 2. 敵対的テストスイート（98 スイート、--suite <N> で個別実行可）
+# 2. 敵対的テストスイート（114 スイート、--suite <N> で個別実行可）
 .\bin\jot_tests.exe
 
-# 3. 最小 C++ ジェネシス種からの完全脱 C++ ブートストラップ（20 純粋 .jots プログラム + 11 自走テスト）
+# 3. 最小 C++ ジェネシス種からの完全脱 C++ ブートストラップ（21 純粋 .jots プログラム + 14 自走テスト）
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap_pure.ps1 -OutDir bin\pure
 
 # 4. 検証・監査ビュー・サンドボックス実行・ゼロリンカ AOT ビルドの例
@@ -172,13 +184,13 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 | :--- | :--- |
 | `src/` | 最小 C++ ジェネシス種（`jot_genesis_main.cpp`）および Stage 0 C++23 リファレンス処理系・TCB・ランタイム |
 | `stage1/` | 純粋 `.jots` 自己ホスト最適化コンパイラ `jotc`（9 モジュール）および独立検証器 `JOT-S1-CERT/1` |
-| `tools/` | 純粋 `.jots` ツール群 19 本（`jotfmt`, `jotview`, `jotbuild`, `jotverify`, `jothybrid`, `jotc_arm64`, `jotc_rv64`, `jotc_ptx`, `jotc_spirv`, `jotc_wasm`, `jotlink`, `jotopt`, `jotmigrate`, `jotrun`, `jotmorph`, `jotos`, `jotbridge`, `jottest`, `jot`） |
-| `lib/` | 純粋 `.jots` `@import` 標準ライブラリ 29 モジュール（`tls13`, `x509`, `net_baremetal`, `utf8`, `btree`, `vfont`, `tick`, `text2d`, `regex`, `csv_toml`, `https_client` 含む；リリース配布物に同梱し `@import "std/..."`・`-I <dir>`・`JOT_LIB_PATH` で解決可能） |
+| `tools/` | 純粋 `.jots` ツール群 20 本（`jotfmt`, `jotview`, `jotdesugar`, `jotbuild`, `jotverify`, `jothybrid`, `jotc_arm64`, `jotc_rv64`, `jotc_ptx`, `jotc_spirv`, `jotc_wasm`, `jotlink`, `jotopt`, `jotmigrate`, `jotrun`, `jotmorph`, `jotos`, `jotbridge`, `jottest`, `jot`） |
+| `lib/` | 純粋 `.jots` `@import` 標準ライブラリ 32 モジュール（`linalg`, `fft`, `strbuf`, `strconv`, `tls13`, `x509`, `net_baremetal`, `utf8`, `btree`, `vfont`, `tick`, `text2d`, `regex`, `csv_toml`, `https_client` 含む；リリース配布物に同梱し `@import "std/..."`・`-I <dir>`・`JOT_LIB_PATH` で解決可能） |
 | `kernels/` | 検証済み HPC・AI・ハードリアルタイム・GPU PTX/SPIR-V（`gpu_custom_relu_fma_f32` 含む）・動的再構成・マイクロカーネル用カーネル群（33 本、`os_ring3_virtio.jots` 含む） |
 | `os/` & `web/` | ブラウザ版 `jot OS` の純粋 `.jots` カーネル・自律最適化器・Web Shield およびモジュラーゼロ CDN フロントエンド |
 | `examples/` | ゼロ libc 実行アプリ（`app_standalone_desktop`, `app_standalone_bf16_mmap`, `cli_async_io_ring_fixed` 含む）・TLS 1.3 PKI HTTPS クライアント・B-Tree/ベクタフォント＆Bounded-Tick アプリ・ベアメタル QEMU マイクロカーネル（`jot_os_kernel`〜`v10`） |
 | `stdlib/` | C++ ホスト連携向け検証済みコンテナ・アルゴリズム（`Vec`, `RingBuf`, `HashMap`, Sort, UTF-8） |
-| `tests/` | モジュラー 3-TU 並列敵対的検証スイート（`jot_adversarial_tests.cpp` + `jot_tests_phase5.cpp` + `jot_tests_phase7.cpp` + `jot_test_helpers.hpp`, 104 スイート + `--review` 全検査） |
+| `tests/` | モジュラー 3-TU 並列敵対的検証スイート（`jot_adversarial_tests.cpp` + `jot_tests_phase5.cpp` + `jot_tests_phase7.cpp` + `jot_test_helpers.hpp`, 114 スイート + `--review` 全検査） |
 | `scripts/` | Windows / Linux ビルド、3 段ブートストラップ、脱 C++ ブートストラップ、Wasm OS ビルド、衛生検査 |
 | `docs/` | 設計書・ベンチマーク総括レポート・フェーズ別仕様・図版アセット |
 
@@ -213,9 +225,10 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 ## ドキュメント
 
 - **[docs/SELF_HOSTING_BENCHMARK_REPORT.md](docs/SELF_HOSTING_BENCHMARK_REPORT.md)** — 自己ホスト結果・全ベンチマーク実測表・比較条件
+- **[docs/JOTHYBRID_MOCK_SPEC.md](docs/JOTHYBRID_MOCK_SPEC.md)** — `jothybrid` 決定論 OS モック仕様（`CapHost`）・実行予算・信頼境界
 - **[skills/jot/SKILL.md](skills/jot/SKILL.md)** — `.jots` 記述仕様・`@import`・リアルタイム／GPU カーネル執筆ガイド
 - **[AGENTS.md](AGENTS.md)** — リポジトリ構成・ビルドコマンド・不変条件
-- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** / **[docs/PROTOCOL_SPEC.md](docs/PROTOCOL_SPEC.md)** / **[docs/ROADMAP.md](docs/ROADMAP.md)** — 初期全体設計・プロトコル仕様・ロードマップ（v0.3 スナップショット）
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** / **[docs/PROTOCOL_SPEC.md](docs/PROTOCOL_SPEC.md)** / **[docs/ROADMAP.md](docs/ROADMAP.md)** — 全体設計・プロトコル仕様・ロードマップ（`v0.5.x` マイクロアーキテクチャ特化・`@silicon` 活用計画含む）
 
 <details>
 <summary>フェーズ別実装仕様一覧（Milestone 0.1 〜 Phase 4.15C）</summary>

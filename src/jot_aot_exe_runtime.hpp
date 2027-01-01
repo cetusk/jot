@@ -191,6 +191,8 @@ struct ExeConfig {
     // where a restriction applies (both forms of each path operation), reads net_mask / net_prefix, the env allow-list
     // (env_at) and max_parallel_threads from it; a Windows image keeps NtState (stage1_policy_config)
     bool dynamic_policy = false;
+    // v0.5.0: keep byte-for-byte parity with frozen v0.4.x stage1/ DISPATCH_EXT_* and tools/build DISPATCH_POL_*
+    bool legacy_stage1_v04 = false;
 };
 
 // The policy block of an image, and the .rodata offsets of its two strings.
@@ -860,6 +862,7 @@ inline ExeConfig stage1_ext_config() {
     c.ro_parallel = kStage1ParallelRo;
     c.ro_alloc = kStage1AllocRo;
     c.persistent_pool = true;  // Phase 4.5B: stage1/ carries the pool (PoolState, kWinImportsPool) in every extended image
+    c.legacy_stage1_v04 = true;
     return c;
 }
 // Phase 4.8.5B: the dispatchers of a confined image of the pure-.jots builder (tools/jotbuild.jots DISPATCH_POL_WIN /
@@ -868,6 +871,7 @@ inline ExeConfig stage1_ext_config() {
 inline constexpr uint32_t kStage1PolicyRo = 0x20000;
 inline ExeConfig stage1_policy_config() {
     ExeConfig c = stage1_ext_config();
+    c.legacy_stage1_v04 = false;  // tools/build/emit_exe.jots DISPATCH_POL_* carries the v0.5.0 P-2/P-3 dispatcher
     c.dynamic_policy = true;
     c.ro_policy = kStage1PolicyRo;
     return c;
@@ -879,6 +883,7 @@ inline ExeConfig stage1_policy_config() {
 inline constexpr uint32_t kStage1HiRo = 0x30000;
 inline ExeConfig stage1_tool_runtime_config() {
     ExeConfig c = stage1_ext_config();
+    c.legacy_stage1_v04 = false;  // tools/build/emit_exe.jots carries the v0.5.0 P-2/P-3 dispatcher
     c.ext_ops_hi = 0xFF;
     c.ro_hi = kStage1HiRo;
     return c;
@@ -1547,9 +1552,10 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, [[maybe_unused]] 
     a.jcc(CC::AE, fail);
     a.inc(rax);
     a.store(st(offsetof(CapRuntimeState, io_ops)), rax);
-    if (ext && win) a.clear_teb_last_error();
+    if (ext && win && !cfg.legacy_stage1_v04) a.clear_teb_last_error();
     if (exempt) a.bind(quota_done);
     stage(kErrIoError);  // from here on a failure is the operation's own: the OS error decides its kind, unless a check says otherwise
+    if (ext && win && cfg.legacy_stage1_v04) a.clear_teb_last_error();
 
     a.load(r12, M{rbx, kCapArgsAt + 0});
     a.load(r13, M{rbx, kCapArgsAt + 8});
@@ -2333,7 +2339,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, [[maybe_unused]] 
             a.bind(xh[kOpFsOpen]);
             check_buffer(r12, r13, false);
             a.mov(rax, r14);
-            a.alu(Alu::And, rax, -64);  // v0.5.0 (P-2): bits 0..5 (bit 5 = 32 exclusive lock)
+            a.alu(Alu::And, rax, cfg.legacy_stage1_v04 ? -32 : -64);  // v0.5.0 (P-2): bits 0..5 (bit 5 = 32 exclusive lock)
             a.jcc(CC::NE, fail);
             a.test_imm(r14, 3);
             a.jcc(CC::E, fail);
@@ -2353,7 +2359,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, [[maybe_unused]] 
                 a.bind(can_read);
                 a.test_imm(rax, int32_t(kCapFsWrite));
                 a.jcc(CC::NE, can_write);
-                a.test_imm(r14, 30);
+                a.test_imm(r14, cfg.legacy_stage1_v04 ? -2 : 30);
                 a.jcc(CC::NE, fail);
                 a.bind(can_write);
             }
@@ -2393,13 +2399,24 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, [[maybe_unused]] 
                     a.alu(Alu::Or, rdx, 0x100000);           // SYNCHRONIZE
                     a.mov(rcx, rdx);
                     a.imm(rdx, 3);
-                    a.imm(r11, 0);
-                    a.test_imm(r14, 32);                     // exclusive lock: ShareAccess = 0
-                    a.cmov(CC::NE, rdx, r11);
+                    if (!cfg.legacy_stage1_v04) {
+                        a.imm(r11, 0);
+                        a.test_imm(r14, 32);                 // exclusive lock: ShareAccess = 0
+                        a.cmov(CC::NE, rdx, r11);
+                    }
                     a.mov(r8, rax);
                     a.imm(r9, 0x60);
                     a.call(nt_open);
                     a.test(rax, rax);
+                } else if (cfg.legacy_stage1_v04) {
+                    a.store(M{rsp, 32}, rax);
+                    a.lea(rcx, st(offsetof(CapRuntimeState, path_buf)));
+                    a.imm(r8, 3);                            // FILE_SHARE_READ | FILE_SHARE_WRITE
+                    a.imm(r9, 0);
+                    a.store_imm(M{rsp, 40}, 0x80);
+                    a.store_imm(M{rsp, 48}, 0);
+                    a.call_iat(kCreateFileA);
+                    a.alu(Alu::Cmp, rax, -1);
                 } else {
                     // v0.5.0 (P-2): UTF-8 -> UTF-16LE via MultiByteToWideChar + CreateFileW (fallback CreateFileA)
                     const Asm::Label use_ansi = a.label(), cf_done = a.label(), s_k32 = a.label(), s_mb = a.label(), s_cfw = a.label();
@@ -2495,23 +2512,25 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, [[maybe_unused]] 
                 drop_parent();
                 a.test(rax, rax);
                 a.jcc(CC::S, fail);
-                // v0.5.0 (P-2): exclusive non-blocking advisory lock when bit 32 is set
-                const Asm::Label no_lock = a.label();
-                a.test_imm(r14, 32);
-                a.jcc(CC::E, no_lock);
-                a.mov(rbp, rax);
-                a.mov(rdi, rbp);
-                a.imm(rsi, 6);  // LOCK_EX | LOCK_NB
-                sys(73);        // flock
-                a.test(rax, rax);
-                const Asm::Label lock_ok = a.label();
-                a.jcc(CC::NS, lock_ok);
-                a.mov(rdi, rbp);
-                sys(3);         // close
-                a.jmp(fail);
-                a.bind(lock_ok);
-                a.mov(rax, rbp);
-                a.bind(no_lock);
+                if (!cfg.legacy_stage1_v04) {
+                    // v0.5.0 (P-2): exclusive non-blocking advisory lock when bit 32 is set
+                    const Asm::Label no_lock = a.label();
+                    a.test_imm(r14, 32);
+                    a.jcc(CC::E, no_lock);
+                    a.mov(rbp, rax);
+                    a.mov(rdi, rbp);
+                    a.imm(rsi, 6);  // LOCK_EX | LOCK_NB
+                    sys(73);        // flock
+                    a.test(rax, rax);
+                    const Asm::Label lock_ok = a.label();
+                    a.jcc(CC::NS, lock_ok);
+                    a.mov(rdi, rbp);
+                    sys(3);         // close
+                    a.jmp(fail);
+                    a.bind(lock_ok);
+                    a.mov(rax, rbp);
+                    a.bind(no_lock);
+                }
             }
             a.mov(rbp, rax);
             regular_file();

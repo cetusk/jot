@@ -1,0 +1,177 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 500" width="1200" height="500" role="img" aria-label="jot Real-World Case Study: Full Native AI DAW (Glaux) Ported to Pure jot v0.4.13">
+  <defs>
+    <linearGradient id="bgC" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#070b11"/>
+      <stop offset="100%" stop-color="#0a1019"/>
+    </linearGradient>
+    <linearGradient id="barJot" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2bb8c6"/>
+      <stop offset="100%" stop-color="#5ce8ef"/>
+    </linearGradient>
+    <linearGradient id="barProof" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#24947a"/>
+      <stop offset="100%" stop-color="#45d4ad"/>
+    </linearGradient>
+    <linearGradient id="barRef" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#3b4d63"/>
+      <stop offset="100%" stop-color="#5c728d"/>
+    </linearGradient>
+    <linearGradient id="barWarm" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#b8843b"/>
+      <stop offset="100%" stop-color="#e5b363"/>
+    </linearGradient>
+    <pattern id="gridC" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M32 0H0V32" fill="none" stroke="#5ce8ef" stroke-opacity="0.04" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="500" rx="10" fill="url(#bgC)"/>
+  <rect width="1200" height="500" rx="10" fill="url(#gridC)"/>
+  <rect x="0.5" y="0.5" width="1199" height="499" rx="10" fill="none" stroke="#1e2a3a"/>
+
+  <!-- Top Header -->
+  <text x="28" y="30" fill="#e8f1fa" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif" font-size="15" font-weight="700">Real-World Case Study: Full Native AI DAW (Glaux) in Pure jot</text>
+  <text x="488" y="30" fill="#89a0b8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">jot v0.4.13 vs Glaux v0.3.3 (Rust + Svelte / Tauri) · Win11 / Ryzen 7 9800X3D</text>
+  <g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">
+    <rect x="944" y="19" width="10" height="10" rx="2" fill="url(#barJot)"/>
+    <text x="960" y="28" fill="#c7e6ec">jot (certified)</text>
+    <rect x="1068" y="19" width="10" height="10" rx="2" fill="url(#barRef)"/>
+    <text x="1084" y="28" fill="#9eb0c4">Original</text>
+  </g>
+
+  <!-- PANEL 1 (Top-Left): Build, Size & Cache Footprint -->
+  <rect x="24" y="46" width="568" height="224" rx="8" fill="#0c121c" stroke="#1f2c3d"/>
+  <text x="40" y="68" fill="#5ce8ef" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5" font-weight="700" letter-spacing="0.5">1. FOOTPRINT &amp; BUILD SPEED (LOWER = BETTER · SAME 16-THREAD HOST)</text>
+
+  <g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">
+    <!-- Row 1: Peak Build Disk -->
+    <text x="40" y="94" fill="#dce7f4" font-weight="600">Peak Build Disk</text>
+    <text x="40" y="107" fill="#45d4ad" font-size="9">97× smaller (0 B ext cache)</text>
+    <rect x="210" y="82" width="6" height="11" rx="2" fill="url(#barJot)"/>
+    <text x="224" y="91" fill="#9bf2f7">27.0 MiB (12.2 MiB bins + 14.9 MiB gen)</text>
+    <rect x="210" y="96" width="250" height="11" rx="2" fill="url(#barRef)"/>
+    <text x="468" y="105" fill="#9ab0c6">2.56 GiB + 67 MB</text>
+
+    <!-- Row 2: Clean Build (16T) -->
+    <text x="40" y="135" fill="#dce7f4" font-weight="600">Clean Build (16T)</text>
+    <text x="40" y="148" fill="#45d4ad" font-size="9">31× faster w/ full proofs</text>
+    <rect x="210" y="123" width="5" height="11" rx="2" fill="url(#barJot)"/>
+    <rect x="216" y="123" width="9" height="11" rx="2" fill="url(#barProof)"/>
+    <text x="233" y="132" fill="#9bf2f7">3.06 s build+verify / 19.25 s +jothybrid</text>
+    <rect x="210" y="137" width="250" height="11" rx="2" fill="url(#barRef)"/>
+    <text x="468" y="146" fill="#9ab0c6">594.9 s (Tauri)</text>
+
+    <!-- Row 3: Shipped Size -->
+    <text x="40" y="176" fill="#dce7f4" font-weight="600">Shipped Size</text>
+    <text x="40" y="189" fill="#45d4ad" font-size="9">4.4× (7.6× w/ MCP)</text>
+    <rect x="210" y="164" width="33" height="11" rx="2" fill="url(#barJot)"/>
+    <text x="251" y="173" fill="#9bf2f7">18.4 MiB (22 exe 9.0 + weights 9.3, no WebView)</text>
+    <rect x="210" y="178" width="144" height="11" rx="2" fill="url(#barRef)"/>
+    <rect x="355" y="178" width="105" height="11" rx="2" fill="#4c6078"/>
+    <text x="468" y="187" fill="#9ab0c6">80.7 + 59.0 MiB</text>
+
+    <!-- Row 4: Toolchain Size -->
+    <text x="40" y="217" fill="#dce7f4" font-weight="600">Toolchain</text>
+    <text x="40" y="230" fill="#45d4ad" font-size="9">&gt;140× smaller · 17.8 MB RAM</text>
+    <rect x="210" y="205" width="5" height="11" rx="2" fill="url(#barJot)"/>
+    <text x="223" y="214" fill="#9bf2f7">4.24 MiB self-contained (zero LLVM / linker)</text>
+    <rect x="210" y="219" width="250" height="11" rx="2" fill="url(#barRef)"/>
+    <text x="468" y="228" fill="#9ab0c6">Rust+MSVC+Node</text>
+  </g>
+  <text x="40" y="256" fill="#7c91a8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5">Every shipped binary is 98–829 KB (main 4K GUI glaux_ui.exe = 614 KB, ML engine glaux_ml.exe = 170 KB).</text>
+
+  <!-- PANEL 2 (Top-Right): Real-World Compute, ML & GUI Highlights -->
+  <rect x="608" y="46" width="568" height="224" rx="8" fill="#0c121c" stroke="#1f2c3d"/>
+  <text x="624" y="68" fill="#5ce8ef" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5" font-weight="700" letter-spacing="0.5">2. REAL-WORLD PARITY, ML &amp; NATIVE GUI BENCHMARKS</text>
+
+  <g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">
+    <!-- Row 1: SwiftF0 ML -->
+    <text x="624" y="94" fill="#dce7f4" font-weight="600">ML SwiftF0 (3m)</text>
+    <text x="624" y="107" fill="#45d4ad" font-size="9">1.87× faster (1T vs all-core)</text>
+    <rect x="802" y="82" width="128" height="11" rx="2" fill="url(#barJot)"/>
+    <text x="938" y="91" fill="#9bf2f7">2.27 s (jot 1T, pure .jots)</text>
+    <rect x="802" y="96" width="240" height="11" rx="2" fill="url(#barRef)"/>
+    <text x="1050" y="105" fill="#9ab0c6">4.24 s (tract)</text>
+
+    <!-- Row 2: Basic Pitch ML -->
+    <text x="624" y="135" fill="#dce7f4" font-weight="600">ML Basic Pitch</text>
+    <text x="624" y="148" fill="#45d4ad" font-size="9">1.14× faster · F-diff 0.0000</text>
+    <rect x="802" y="123" width="105" height="11" rx="2" fill="url(#barJot)"/>
+    <text x="915" y="132" fill="#9bf2f7">1.85 s (jot 1T, max diff 8.8e-6)</text>
+    <rect x="802" y="137" width="119" height="11" rx="2" fill="url(#barRef)"/>
+    <text x="929" y="146" fill="#9ab0c6">2.10 s (tract all-core)</text>
+
+    <!-- Row 3: FLAC 16-bit Compression -->
+    <text x="624" y="176" fill="#dce7f4" font-weight="600">FLAC Encode</text>
+    <text x="624" y="189" fill="#45d4ad" font-size="9">Smaller &amp; faster than flacenc</text>
+    <rect x="802" y="164" width="154" height="11" rx="2" fill="url(#barJot)"/>
+    <text x="964" y="173" fill="#9bf2f7">60.9% of WAV (96 ms)</text>
+    <rect x="802" y="178" width="200" height="11" rx="2" fill="url(#barRef)"/>
+    <text x="1010" y="187" fill="#9ab0c6">78.9% (113 ms)</text>
+
+    <!-- Row 4: SIMD Reverb / Scalar DSP -->
+    <text x="624" y="217" fill="#dce7f4" font-weight="600">SIMD Reverb</text>
+    <text x="624" y="230" fill="#e5b363" font-size="9">Scalar DSP: 2.1–3.6× slower</text>
+    <rect x="802" y="205" width="49" height="11" rx="2" fill="url(#barJot)"/>
+    <text x="859" y="214" fill="#9bf2f7">1.21 µs (4.1× faster, bit-exact)</text>
+    <rect x="802" y="219" width="200" height="11" rx="2" fill="url(#barRef)"/>
+    <text x="1010" y="228" fill="#9ab0c6">4.95 µs (Rust)</text>
+  </g>
+  <text x="624" y="256" fill="#7c91a8" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5">4K Native GUI: 56–60 fps (0 torn tiles / 287,695), 0 audio underruns in 1h live-edit stress test.</text>
+
+  <!-- PANEL 3 (Bottom-Left): Scope of Pure .jots Implementation -->
+  <rect x="24" y="284" width="568" height="178" rx="8" fill="#0c121c" stroke="#1f2c3d"/>
+  <text x="40" y="306" fill="#5ce8ef" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5" font-weight="700" letter-spacing="0.5">3. FULL-STACK SCOPE IN PURE .JOTS (462 FILES · ~394K LOC · 29 UNITS)</text>
+
+  <g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10">
+    <rect x="40" y="320" width="258" height="58" rx="6" fill="#101926" stroke="#1e2d40"/>
+    <text x="52" y="338" fill="#9bf2f7" font-weight="700">Native 4K GUI (No Tauri / WebView)</text>
+    <text x="52" y="354" fill="#b7c8da" font-size="9.5">Timeline · Piano Roll · Mixer · 3D Wavetable</text>
+    <text x="52" y="368" fill="#89a0b8" font-size="9.5">Pure-jot TrueType JP · Node · Design · Chat</text>
+
+    <rect x="310" y="320" width="266" height="58" rx="6" fill="#101926" stroke="#1e2d40"/>
+    <text x="322" y="338" fill="#9bf2f7" font-weight="700">Audio DSP &amp; Media Codecs</text>
+    <text x="322" y="354" fill="#b7c8da" font-size="9.5">10 synths · 4 drum kits · 38 FX (140+ dB SNR)</text>
+    <text x="322" y="368" fill="#89a0b8" font-size="9.5">WAV · FLAC · OGG · MP3 · AAC · SF2/SFZ · MIDI</text>
+
+    <rect x="40" y="388" width="258" height="58" rx="6" fill="#101926" stroke="#1e2d40"/>
+    <text x="52" y="406" fill="#9bf2f7" font-weight="700">Pure-jot ML &amp; Audio Analysis</text>
+    <text x="52" y="422" fill="#b7c8da" font-size="9.5">Basic Pitch · SwiftF0 · Beat This! + DBN</text>
+    <text x="52" y="436" fill="#89a0b8" font-size="9.5">EBU R128 · HPSS · CMA-ES · Transcription</text>
+
+    <rect x="310" y="388" width="266" height="58" rx="6" fill="#101926" stroke="#1e2d40"/>
+    <text x="322" y="406" fill="#9bf2f7" font-weight="700">Core Engine &amp; MCP Server</text>
+    <text x="322" y="422" fill="#b7c8da" font-size="9.5">124/124 MCP schema byte-exact (stdio + HTTP)</text>
+    <text x="322" y="436" fill="#89a0b8" font-size="9.5">1.24M core ops 0 diffs · Real Claude Code edit</text>
+  </g>
+
+  <!-- PANEL 4 (Bottom-Right): Verification & Fault Tolerance -->
+  <rect x="608" y="284" width="568" height="178" rx="8" fill="#0c121c" stroke="#1f2c3d"/>
+  <text x="624" y="306" fill="#5ce8ef" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="10.5" font-weight="700" letter-spacing="0.5">4. INDEPENDENT MACHINE-CODE VERIFICATION &amp; RESILIENCE</text>
+
+  <g font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace">
+    <!-- 2x2 KPI tiles -->
+    <rect x="624" y="320" width="260" height="58" rx="6" fill="#101926" stroke="#1e2d40"/>
+    <text x="636" y="341" fill="#45d4ad" font-size="16" font-weight="700">29 / 29 VERIFIED</text>
+    <text x="636" y="357" fill="#b7c8da" font-size="9.5">jotverify (0 deferred) + jothybrid</text>
+    <text x="636" y="370" fill="#89a0b8" font-size="9">28,578 memory accesses audited (0 unexplained)</text>
+
+    <rect x="896" y="320" width="264" height="58" rx="6" fill="#101926" stroke="#1e2d40"/>
+    <text x="908" y="341" fill="#45d4ad" font-size="16" font-weight="700">0 Crashes Fuzzed</text>
+    <text x="908" y="357" fill="#b7c8da" font-size="9.5">2,300 corrupt audio + 24,090 JSON-RPC</text>
+    <text x="908" y="370" fill="#89a0b8" font-size="9">Rust symphonia panicked 3× on same AAC set</text>
+
+    <rect x="624" y="388" width="260" height="58" rx="6" fill="#101926" stroke="#1e2d40"/>
+    <text x="636" y="409" fill="#5ce8ef" font-size="16" font-weight="700">178 / 178 Recovered</text>
+    <text x="636" y="425" fill="#b7c8da" font-size="9.5">Isolated audio &amp; view processes</text>
+    <text x="636" y="438" fill="#89a0b8" font-size="9">168 synth + 10 view kills: song &amp; audio intact</text>
+
+    <rect x="896" y="388" width="264" height="58" rx="6" fill="#101926" stroke="#1e2d40"/>
+    <text x="908" y="409" fill="#5ce8ef" font-size="16" font-weight="700">29 / 29 Bit-Exact</text>
+    <text x="908" y="425" fill="#b7c8da" font-size="9.5">Deterministic rebuilds (SHA-256)</text>
+    <text x="908" y="438" fill="#89a0b8" font-size="9">4m28s real song export matched byte-for-byte</text>
+  </g>
+
+  <!-- Honest Footer Scope Note -->
+  <text x="28" y="484" fill="#6f849c" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="9.5">Scope &amp; caveats: Excludes CLAP/VST3 plugins; OS window/audio/IME use Win32 FFI (outside TCB); scalar DSP is 2.1–3.6× slower than LLVM (still 7.6–19.2× real-time); Windows x86-64.</text>
+</svg>

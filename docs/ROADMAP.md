@@ -215,7 +215,32 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
 
 ---
 
-## Phase 5：マルチアーキテクチャ完全展開（予定）
+## v0.5.0：大規模実アプリ健全性・スケール拡張・ネイティブ OS/FFI・SIMD/最適化（完了）
+外部ランタイム依存ゼロの純 `.jots` で約 39.4 万行（462 ファイル・29 検証済みユニット）の本格 AI DAW（[Glaux](https://github.com/cetusk/Glaux)）を実装・検証した実践フィードバック全 13 項目（`S-1`..`S-6`, `P-1`..`P-4`, `D-1`..`D-3`）およびマイクロアーキテクチャ基盤 **`M-1`** を 4 ステージで完遂（**114 / 114 スイート Dual-OS 全通過・警告 0・Stage 1 不動点無劣化維持**）。
+- **Stage 1 (`S-1`..`S-5`, Suite 111)**：`region.slice_mut` / `const.load` SMT 境界検証、純粋ユニット `ensures` フェイルクローズ化、`cap.win_present` 境界検査、`jothybrid` BigInt IEEE-754/`ffma` エミュレーション、4,096 定数＆`--tree` デシュガー
+- **Stage 2 (`S-6`, `P-1`, Suite 112)**：Stage 0 / 純ツール受入パリティ（`fexp.fast` / 多値 `wave.case` / `wave.for` / キャスト）、`jotbuild` 到達不能 `@fn` DCE、256 `@import`・深さ 64 / 64 KiB スタック・28K シンボル・`jothybrid` 32 MiB バンク拡張
+- **Stage 3 (`P-2`, `P-3`, Suite 113)**：公式スタンドアロンサンプル全通過、ステレオ PCM 音声リング、UTF-8 パス＋排他ロック＋非拘束 `mmap`、`cap.self_exe_path`、20 子プロセス＆`.cmd`、任意ユーザー `@fn` C ABI コールバック（`cap.ffi_callback_addr(<fn>)`）・512 FFI シンボル重複排除・`GetLastError()` 保持
+- **Stage 4 (`P-4`, `M-1`, `D-1`..`D-3`, Suite 114)**：`jotopt` `const.load` LICM ＆ 長行修正、`eval()` 冗長 `+0.0` 除去（`-0.0` 保存）、`vec.shuffle`/`splat<8,u32>`/ベクトルシフト/`v8f32↔v4f64`/`flog.fast`/ブランチレス 0-ULP `u64_to_fp`、`jothybrid` `@cap.grant(none)` exe 検証・`tier1.step_limit`・[JOTHYBRID_MOCK_SPEC.md](JOTHYBRID_MOCK_SPEC.md)、行動可能な診断（欠落関数名・`dll/elf-so` 権限理由・超過 `fn=<name>`）、越境 `proof.stack_bound(auto)`・定数専用 `@import`・生 UTF-8 自動エスケープ・引数左辺 `proof.bounds`・到達不能 `@fn` 誤報解消・128-bit Eisel-Lemire 0-ULP `lib/strconv.jots`・`region.slice_mut` 0-deferred
+
+---
+
+## v0.5.x：マイクロアーキテクチャ特化・`L3 @silicon` 活用ロードマップ（予定：`M-2`..`M-5`）
+`v0.5.0` で整えた汎用最適化・SIMD 拡充（`M-1`）を土台に、`jot` 本来の強みである **Intent-to-Silicon（`L0 @axiom` → `L3 @silicon`）** と極小高速ビルド（4.24 MiB・全 29 ユニット 3 秒）を最大限に引き出す次期計画です。
+- **`M-2`（高優先）：`jot probe` の純 `.jots` ツールチェーン統合とプロファイル駆動ビルド**
+  - ホスト CPU 実測ツール `jot probe --json`（AVX2 / FMA3 / AVX-512 / BMI2、物理コア／SMT、L1 / L2 / L3 実効容量、FMA レイテンシ／スループット計測）を純 `.jots` ツールチェーンへ移植。
+  - 既定の `jot build` はこれまで通り **決定的（SHA-256 ビット一致）・ポータブルな汎用 AVX2 バイナリ** を維持しつつ、オプトインの `--cpu native` / `--silicon-profile <host.json>` でローカル特化コードを生成し、同一の `jothybrid` で機械語検証する。
+- **`M-3`（高優先）：`@silicon[...]` の実パラメータ化と AVX-512（EVEX / ZMM）段階対応**
+  - `@silicon[x86_64.avx2_generic | avx2_golden_cove | avx512_zen5 | ...]` を注釈ではなくコード生成・検証パラメータへ接続し、ベクトル幅（256 / 512 bit）・FMA アキュムレータ展開数・キャッシュタイリング係数・分岐レス選択コストを自動切替。
+  - 浮動小数点ホットループで効果最大の AVX-512 基本命令群（16-wide `f32` / 8-wide `f64` のロード／ストア・`vaddps`/`vmulps`/`vfmadd231ps`/`vmaxps`・水平縮約）から `jotbuild` と独立 `jothybrid` TCB へ段階導入する。
+- **`M-4`（中優先）：現地数秒再合成＆機械語証明ワークフロー（`jot specialize`）**
+  - ポータブルに小さく配布し、ユーザー端末上で `L0 @axiom` を固定したまま数秒で `jot probe` → `L1..L3` ローカル再合成 → `jothybrid` 機械語証明を完結させる公式コマンド（`jot specialize <unit.jots> --probe --verify -o <local.exe>`）を整備する。
+- **`M-5`（中優先）：`jot morph` の汎用アプリ向け API 化**
+  - 組み込みデモ専用の `jot morph`（固定 `axiom_digest` 下での検証済みバリアント実行時ホットスワップ）を一般 `.jots` アプリから利用可能な標準機構へ昇格し、ストリーミング／可変バッチ推論／解像度切替等の実行時負荷変動へ安全に適応可能にする。
+
+---
+
+## Phase 5：マルチアーキテクチャ完全展開（進行中）
 単体アーキ上で言語仕様・セキュリティ・検証速度・標準ライブラリ・OS インターフェースを実用レベルへ完全に仕上げたあと、全バックエンド一斉修正の手戻りゼロでマルチアーキへ展開します。
-- **Phase 5.1（予定）**：Stage 1 `stage1/jotc` バックエンド分離 ＆ ARM64 NEON 直接出力＋独立証明書（脱 C++ クロスコンパイル）
-- **Phase 5.2（予定）**：RISC-V 64（RV64GC + RVV 1.0）ネイティブコード生成・独立 Minimal TCB（＋WCET）・スタンドアロン ELF（`elf-obj`/`elf-so`/`elf-exe`）・独立 `qemu-riscv64-static` 実機実証
+- **Phase 5.1（完了）**：純 `.jots` ARM64 NEON 直接出力＋独立証明書 `JOT-ARM64-CERT/2`（`tools/jotc_arm64.jots`・`qemu-aarch64` 実機ビット一致）
+- **Phase 5.2（完了）**：純 `.jots` RISC-V 64（`RV64GC + RVV 1.0`）ネイティブコード生成・独立 Minimal TCB `JOT-RV64-CERT/1`・`elf-obj`/`elf-so`/`elf-exe`（`tools/jotc_rv64.jots`・`qemu-riscv64` `VLEN=128/256/512` 実機ビット一致）
+- **Phase 5.3（予定）**：ARM64 / RISC-V 64 向け `M-2`..`M-4` プロファイル駆動特化（SVE2 / RVV VLEN 自動最適化）および汎用 GPU Tensor Core 自動ロワリング

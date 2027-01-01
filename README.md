@@ -85,14 +85,26 @@ All `jot` numbers below come from pure-`.jots` outputs verified by independent M
 > **On Toolchain Comparisons**
 > GCC, Clang, and Rust are full-featured general-purpose compilers supporting complete ISO language ecosystems, rich diagnostics, debug info, and full linking. `jot` intentionally restricts its language and IR scope to keep compilation latency, memory footprint, and TCB audit surface small.
 
-### 3. Self-Hosting, Quality Gate, and Verified System Components
+### 3. Real-World Case Study: Full Native AI DAW ([Glaux](https://github.com/cetusk/Glaux)) in Pure `jot`
+
+To stress-test `jot` beyond single compute kernels, **Glaux v0.3.3** (~194k LOC Rust + ~47k LOC Svelte/TypeScript/Tauri) was rewritten end-to-end in pure `.jots` (**~394k LOC / 462 files / 29 verified units**, zero Rust/Node/WebView runtime dependencies)—covering 10 synths, 38 effects, audio codecs (WAV/FLAC/OGG/MP3/AAC/SF2/SFZ/MIDI), 3 neural networks (Basic Pitch, SwiftF0, Beat This!), a 124-tool MCP server, and a 4K 60 fps native GUI with a pure-`jot` Japanese TrueType renderer.
+
+<p align="center">
+  <img src="docs/assets/jot-case-study-glaux.svg" alt="Glaux AI DAW ported to pure jot vs original Rust + Svelte/Tauri" width="100%">
+</p>
+
+- **Build speed & footprint (same 16-thread Windows host)**: **27.0 MiB** peak build disk vs. **2.56 GiB** + 67 MB `node_modules` (**~97× smaller**); **18.4 MiB** shipped (incl. 9.3 MiB ML weights, no WebView) vs. **80.7 MiB** (`139.7 MiB` with `glaux-mcp.exe`); **3.06 s** clean build + `jotverify` (**19.25 s** including whole-unit `jothybrid` machine-code proofs on all 29 units) vs. **594.9 s**.
+- **Verification & resilience**: **29 / 29** units `jotverify` (0 deferred) + `jothybrid` `VERIFIED` and SHA-256 bit-identical on rebuild; **0 crashes** across 2,300 fuzzed audio files and 24,090 malformed JSON-RPC requests; **178 / 178** forced audio/view process kills auto-recovered.
+- **Honest trade-offs**: Scalar DSP runs **2.1–3.6× slower** than LLVM-optimized Rust (still 7.6–19.2× real-time; manual SIMD Reverb is 4.1× faster, and single-thread pure-`jot` ML matches or beats all-core `tract`). Excludes CLAP/VST3 plugin hosting; OS window/audio/IME use Win32 FFI (explicitly outside the TCB).
+
+### 4. Self-Hosting, Quality Gate, and Verified System Components
 
 | Item | Status | Notes |
 | :--- | :--- | :--- |
 | **3-Stage Self-Hosting Fixed Point** | `SHA-256(jotc2) == SHA-256(jotc3)` | Bit-identical across Windows (`pe-exe`) and Linux (`elf-exe` static PIE) |
 | **Pure-`.jots` Toolchain** | **21 programs** (`stage1/jotc` + 20 `tools/`) | Zero libc / external linker; all 6 backends (`x86-64`, `ARM64`, `RV64+RVV`, `PTX`, `SPIR-V 1.3`, `Wasm 1.0`) + `jotlink`/`jotopt`/`jotmigrate`/`jotdesugar` built after discarding C++ |
-| **Standard Library (`lib/`)** | **32 modules** (`@import` pure `.jots`, `@import "std/..."`) | Math (`1 ULP`), **Linear Algebra (`linalg`)**, **FFT (`fft`)**, **Bounded String Builder (`strbuf`)**, Crypto (SHA-256/ChaCha20-Poly1305), **TLS 1.3 + X.509 v3 PKI + HTTPS Client + Bare-Metal Net (`net_baremetal`)**, **Thompson NFA Regex (`regex`)**, **CSV/TOML (`csv_toml`)**, **UTF-8 (`RFC 3629`)**, **B-Tree**, **Vector Font (`vfont`)**, **Bounded-Tick**, **Zero-JS Text2D**, DEFLATE, PNG, JSON, HTTP, ECS, 2D/Audio/UI |
-| **Verification Suites** | **106 / 106 suites** · **0 warnings** | MSVC (`/W4 /WX`) & GCC 13/14 (`-Wall -Wextra -Werror`); **14-suite zero-C++ `jottest`** (76 checks); `--review` 3,607 Win / 3,604 Linux checks |
+| **Standard Library (`lib/`)** | **32 modules** (`@import` pure `.jots`, `@import "std/..."`) | Math (`1 ULP`), **128-bit Eisel-Lemire `strconv` (`0 ULP`)**, **Linear Algebra (`linalg`)**, **FFT (`fft`)**, **Bounded String Builder (`strbuf`)**, Crypto (SHA-256/ChaCha20-Poly1305), **TLS 1.3 + X.509 v3 PKI + HTTPS Client + Bare-Metal Net (`net_baremetal`)**, **Thompson NFA Regex (`regex`)**, **CSV/TOML (`csv_toml`)**, **UTF-8 (`RFC 3629`)**, **B-Tree**, **Vector Font (`vfont`)**, **Bounded-Tick**, **Zero-JS Text2D**, DEFLATE, PNG, JSON, HTTP, ECS, 2D/Audio/UI |
+| **Verification Suites** | **114 / 114 suites** · **0 warnings** | MSVC (`/W4 /WX`) & GCC 13/14 (`-Wall -Wextra -Werror`); **14-suite zero-C++ `jottest`** (76 checks); `--review` 3,607 Win / 3,604 Linux checks |
 
 - **Sandboxing, Explainability, and Deterministic Replay**: `jot run --sandbox <dir>`, `jot run --record / --replay` (`JOT-TRACE/1`), `jot view --explain [--json]`, and `.jotmap` (PC → `file:line` fault attribution).
 - **Verified Live Binary Reconfiguration (`jot morph`)**: Re-synthesizes specialized AVX2 kernels in the background under a fixed `L0 @axiom`, runs full independent verification, seals `RW→RX`, and performs lock-free atomic hot-swaps (rejecting 5/5 injected sabotage cases live).
@@ -140,10 +152,10 @@ One-command launchers (`scripts/run_os_demo.ps1` / `scripts/run_os_demo.sh`) and
 # 1. Stage 0 reference build (/W4 /WX, 0 warnings)
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 
-# 2. Adversarial test suite (98 suites; use --suite <N> for a single suite)
+# 2. Adversarial test suite (114 suites; use --suite <N> for a single suite)
 .\bin\jot_tests.exe
 
-# 3. Zero-C++ bootstrap from minimal genesis seed (20 pure-.jots programs + 11 self-tests)
+# 3. Zero-C++ bootstrap from minimal genesis seed (21 pure-.jots programs + 14 self-tests)
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap_pure.ps1 -OutDir bin\pure
 
 # 4. Verify, explain, sandboxed record/replay, zero-linker AOT & live-morphing examples
@@ -172,13 +184,13 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 | :--- | :--- |
 | `src/` | Minimal C++ genesis seed (`jot_genesis_main.cpp`) and Stage 0 C++23 reference compiler, TCBs, and runtimes |
 | `stage1/` | Pure-`.jots` self-hosted optimizing compiler `jotc` (9 modules) and independent verifier `JOT-S1-CERT/1` |
-| `tools/` | 19 pure-`.jots` tools (`jotfmt`, `jotview`, `jotbuild`, `jotverify`, `jothybrid`, `jotc_arm64`, `jotc_rv64`, `jotc_ptx`, `jotc_spirv`, `jotc_wasm`, `jotlink`, `jotopt`, `jotmigrate`, `jotrun`, `jotmorph`, `jotos`, `jotbridge`, `jottest`, `jot`) |
-| `lib/` | 29 pure-`.jots` `@import` standard library modules (incl. `tls13`, `x509`, `net_baremetal`, `utf8`, `btree`, `vfont`, `tick`, `text2d`, `regex`, `csv_toml`, `https_client`; bundled in release archives and resolvable via `@import "std/..."`, `-I <dir>`, `JOT_LIB_PATH`) |
+| `tools/` | 20 pure-`.jots` tools (`jotfmt`, `jotview`, `jotdesugar`, `jotbuild`, `jotverify`, `jothybrid`, `jotc_arm64`, `jotc_rv64`, `jotc_ptx`, `jotc_spirv`, `jotc_wasm`, `jotlink`, `jotopt`, `jotmigrate`, `jotrun`, `jotmorph`, `jotos`, `jotbridge`, `jottest`, `jot`) |
+| `lib/` | 32 pure-`.jots` `@import` standard library modules (incl. `linalg`, `fft`, `strbuf`, `strconv`, `tls13`, `x509`, `net_baremetal`, `utf8`, `btree`, `vfont`, `tick`, `text2d`, `regex`, `csv_toml`, `https_client`; bundled in release archives and resolvable via `@import "std/..."`, `-I <dir>`, `JOT_LIB_PATH`) |
 | `kernels/` | 33 verified HPC, AI, hard real-time, GPU PTX/SPIR-V (incl. `gpu_custom_relu_fma_f32`), live-morphing, and microkernel kernels (`os_ring3_virtio.jots`) |
 | `os/` & `web/` | Pure-`.jots` browser `jot OS` kernels, self-optimizer, Web Shield, and modular zero-CDN desktop frontend |
 | `examples/` | Standalone zero-libc CLI & native GUI/audio/mmap apps (`app_standalone_desktop`, `app_standalone_bf16_mmap`, `cli_async_io_ring_fixed`), TLS 1.3 PKI HTTPS client, B-Tree/Vector-Font & Bounded-Tick apps, and bare-metal QEMU microkernels (`jot_os_kernel`..`v10`) |
 | `stdlib/` | Verified containers & algorithms for C++ hosts (`Vec`, `RingBuf`, `HashMap`, Sort, UTF-8) |
-| `tests/` | Modular 3-TU parallel adversarial verification suite (`jot_adversarial_tests.cpp` + `jot_tests_phase5.cpp` + `jot_tests_phase7.cpp` + `jot_test_helpers.hpp`, 104 suites + `--review`) |
+| `tests/` | Modular 3-TU parallel adversarial verification suite (`jot_adversarial_tests.cpp` + `jot_tests_phase5.cpp` + `jot_tests_phase7.cpp` + `jot_test_helpers.hpp`, 114 suites + `--review`) |
 | `scripts/` | Dual-OS builds, 3-stage bootstrap, pure zero-C++ bootstrap, Wasm OS build, and hygiene checks |
 | `docs/` | Architecture notes, benchmark report, phase specifications, and visual assets |
 
@@ -213,9 +225,10 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 ## Documentation
 
 - **[docs/SELF_HOSTING_BENCHMARK_REPORT.md](docs/SELF_HOSTING_BENCHMARK_REPORT.md)** — Self-hosting fixed point, full benchmark tables, and methodology (Japanese)
+- **[docs/JOTHYBRID_MOCK_SPEC.md](docs/JOTHYBRID_MOCK_SPEC.md)** — `jothybrid` deterministic OS mock specification (`CapHost`), execution budgets, and trust boundary
 - **[skills/jot/SKILL.md](skills/jot/SKILL.md)** — `.jots` authoring reference, `@import` modules, and real-time / GPU kernel guide
 - **[AGENTS.md](AGENTS.md)** — Repository guide, build commands, and engineering invariants
-- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** / **[docs/PROTOCOL_SPEC.md](docs/PROTOCOL_SPEC.md)** / **[docs/ROADMAP.md](docs/ROADMAP.md)** — Early v0.3 architecture, protocol, and roadmap snapshots
+- **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** / **[docs/PROTOCOL_SPEC.md](docs/PROTOCOL_SPEC.md)** / **[docs/ROADMAP.md](docs/ROADMAP.md)** — Architecture, protocol specification, and roadmap (incl. `v0.5.x` microarchitecture & `@silicon` specialization)
 
 <details>
 <summary>Phase Implementation Specifications (Milestone 0.1 – Phase 4.15C)</summary>

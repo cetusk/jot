@@ -68,10 +68,46 @@ inline std::string join_lines(const std::vector<std::string>& lines) {
     return out;
 }
 
+inline size_t valid_utf8_seq_len(std::string_view s, size_t i) noexcept {
+    if (i >= s.size()) return 0;
+    const unsigned char b0 = static_cast<unsigned char>(s[i]);
+    if (b0 >= 0xC2u && b0 <= 0xDFu) {
+        if (i + 1 < s.size()) {
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            if ((b1 & 0xC0u) == 0x80u) return 2;
+        }
+        return 0;
+    }
+    if (b0 >= 0xE0u && b0 <= 0xEFu) {
+        if (i + 2 < s.size()) {
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u) return 0;
+            if (b0 == 0xE0u && b1 < 0xA0u) return 0;  // overlong
+            if (b0 == 0xEDu && b1 >= 0xA0u) return 0; // UTF-16 surrogate
+            return 3;
+        }
+        return 0;
+    }
+    if (b0 >= 0xF0u && b0 <= 0xF4u) {
+        if (i + 3 < s.size()) {
+            const unsigned char b1 = static_cast<unsigned char>(s[i + 1]);
+            const unsigned char b2 = static_cast<unsigned char>(s[i + 2]);
+            const unsigned char b3 = static_cast<unsigned char>(s[i + 3]);
+            if ((b1 & 0xC0u) != 0x80u || (b2 & 0xC0u) != 0x80u || (b3 & 0xC0u) != 0x80u) return 0;
+            if (b0 == 0xF0u && b1 < 0x90u) return 0;  // overlong
+            if (b0 == 0xF4u && b1 >= 0x90u) return 0; // > U+10FFFF
+            return 4;
+        }
+        return 0;
+    }
+    return 0;
+}
+
 inline std::string escape_utf8_in_strings(std::string_view line) {
     bool has_hi = false;
-    for (char c : line) {
-        if (static_cast<unsigned char>(c) >= 0x80u) { has_hi = true; break; }
+    for (size_t i = 0; i < line.size(); ++i) {
+        if (valid_utf8_seq_len(line, i) >= 2) { has_hi = true; break; }
     }
     if (!has_hi) return std::string(line);
     static constexpr char kHex[] = "0123456789abcdef";
@@ -93,10 +129,19 @@ inline std::string escape_utf8_in_strings(std::string_view line) {
                 out.push_back(c);
                 in_str = false;
             } else if (u >= 0x80u) {
-                out.push_back('\\');
-                out.push_back('x');
-                out.push_back(kHex[(u >> 4) & 0xFu]);
-                out.push_back(kHex[u & 0xFu]);
+                const size_t n = valid_utf8_seq_len(line, i);
+                if (n >= 2) {
+                    for (size_t k = 0; k < n; ++k) {
+                        const unsigned char bk = static_cast<unsigned char>(line[i + k]);
+                        out.push_back('\\');
+                        out.push_back('x');
+                        out.push_back(kHex[(bk >> 4) & 0xFu]);
+                        out.push_back(kHex[bk & 0xFu]);
+                    }
+                    i += n - 1;
+                } else {
+                    out.push_back(c);
+                }
             } else {
                 out.push_back(c);
             }
@@ -686,8 +731,8 @@ inline bool needs_desugar(std::string_view src) {
         p += 13;
     }
     if (src.find("utf8(\"") != std::string_view::npos) {
-        for (char c : src) {
-            if (static_cast<unsigned char>(c) >= 0x80u) return true;
+        for (size_t i = 0; i < src.size(); ++i) {
+            if (detail::valid_utf8_seq_len(src, i) >= 2) return true;
         }
     }
     return false;

@@ -6,6 +6,38 @@
 
 ---
 
+## [v0.5.0] - 2027-01-01 — 大規模アプリ健全性・スケール拡張・ネイティブ OS/FFI・SIMD/最適化 ＆ Glaux 39.4 万行実践事例
+
+`v0.5.0` では、約 39.4 万行規模の純 `.jots` ネイティブ AI DAW（**Glaux**）移植検証で得られた 13 件の総合フィードバック（`S-1`..`S-6`, `P-1`..`P-4`, `D-1`..`D-3`）およびマイクロアーキテクチャ最適化の土台 **`M-1`** を全項目完遂しました。ゼロトラスト Minimal TCB・`JOT-HYBRID/8`・Stage 1 クロス OS 自己ホスト不動点（`SHA-256(jotc2) == SHA-256(jotc3)`）・Linux Peak RSS 予算（`<= 768 KiB` / `<= 1,800 KiB`）を一切緩和せず維持しています。
+
+### 主な変更点
+
+- **Stage 1 — P0 検証・デシュガー健全性（`S-1`..`S-5`, Suite 111）**:
+  - **`S-1`**: 動的 `region.slice_mut` のオフセット／長さ SMT 境界検証および `const.load` 動的境界検証の Stage 0 / 純 `jotverify` パリティ。
+  - **`S-2`**: 純粋ユニットでの `ensures` 句フェイルクローズ化（未検証の `ensures` を黙って通過させず確実に拒否）。
+  - **`S-3`**: `cap.win_present` フレームバッファサイズ境界検査（`width * height * 4 <= len`）を Stage 0 および純 `jotverify`/`jothybrid` に統合。
+  - **`S-4`**: `tools/hybrid/tier1_emu.jots` への厳密 BigInt IEEE-754 浮動小数点・`ffma` エミュレーション実装（ハードウェア FMA3 との 1-ULP 境界丸め差異を解消）。
+  - **`S-5`**: `jotdesugar` の 4,096 定数上限対応、`eval()` の単項 `-` 対応、および `@import` ツリー全体を再帰展開する `--tree` モードを追加。
+- **Stage 2 — 受入パリティ・到達不能 `@fn` DCE・スケール上限拡張（`S-6`, `P-1`, Suite 112）**:
+  - **`S-6`**: `fexp.fast`・多値 `wave.case`・`wave.for`・数値キャスト（`cast.u32_to_f64` / `cast.i64_to_f32` / `cast.bf16_to_f32` / `cast.f32_to_bf16`）の Stage 0 / 純ツール完全パリティ。
+  - **`P-1`**: `jotbuild` への到達可能性ベース DCE（未使用 `@fn` 除去）および大規模アプリ向け上限拡張（256 `@import`・呼び出し深さ 64 / 累計スタック 64 KiB・28K シンボル・`jothybrid` 32 MiB スクラッチバンク）。
+- **Stage 3 — ネイティブ OS/GUI 能力 ＆ 実用 FFI（`P-2`, `P-3`, Suite 113）**:
+  - **`P-2`**: 公式スタンドアロンサンプル（`app_standalone_desktop`, `app_standalone_bf16_mmap`）全通過、`cap.win_audio_write` ステレオ PCM リング対応、UTF-8 パス・排他ファイルロック・非拘束読取専用 `mmap`、新設 `cap.self_exe_path`（`CapOpId 111`）、最大 20 並列子プロセス＆`.cmd` 起動対応（`cap.proc_spawn`）。
+  - **`P-3`**: 任意ユーザー `@fn` を直接 C ABI コールバック化できる `cap.ffi_callback_addr(<fn_name>)`（Stage 0 / `jotverify` / `jotbuild` / `jothybrid` 全対応）、Windows FFI 512 シンボルスロット＋重複排除、および `cap.last_error()` での `GetLastError()` 保持。
+- **Stage 4 — 最適化・SIMD/コード生成・診断・標準ライブラリ（`P-4`, `M-1`, `D-1`..`D-3`, Suite 114）**:
+  - **`P-4` / `M-1`**: `tools/jotopt.jots` の `const.load` 誤 LICM および 1,024 文字超の長行切断バグを修正、`eval()` の冗長 `+ 0.0` / `+ 0` を除去（`-0.0` 符号ビットは `fmul(%x, 1.0)` で厳密保存）、`vec.shuffle`・`splat<8,u32>`・ベクトル `bit.shl`/`shr`/`sar`・`cast.v8f32_{lo,hi}_to_v4f64`・`cast.v4f64_to_v8f32`・`flog.fast`（`f32` & `v<8,f32>`）・10 命令ブランチレス 0-ULP `u64_to_fp`・`cmp.*(lit, lit)`・`cast.bitcast_u64_to_f64(lit)`・定数 `wave.if` デッドアーム除去（`if_const`）を統合。
+  - **`D-1`**: `jothybrid` で `@cap.grant(none)` スタンドアロン `pe-exe`/`elf-exe` 検証（`em_direct` の `r9 = &KernelCtx` 自動初期化）、`test reg, reg`＋`jb` 0-trip `wave.for` 認識、既定ステップ上限引上げ（IR `3M -> 10M` / 機械語 `12M -> 40M`）、`tcb.inst_limit`（>262,144 命令）明示化、全差分実行の上限枯渇時に誠実な `tier1.step_limit` / `cap.call_budget` を出力。[docs/JOTHYBRID_MOCK_SPEC.md](docs/JOTHYBRID_MOCK_SPEC.md) に決定論 OS モック仕様を文書化。
+  - **`D-2`**: 実用診断の大幅改善（`ir.unknown_callee` で欠落関数名表示、`jotbuild` `ERROR 5` で `dll/elf-so requires @cap.grant(none)` 明示、`ERROR 8` で超過 `fn=<name>` 明示）、`@import` 越境推移的 `proof.stack_bound(auto)`、定数専用 `@import` ファイル対応、`utf8("...")` 内生 UTF-8 の自動 `\xNN` エスケープ、`proof.bounds(...)` の引数／定数左辺許可、到達不能 `@fn` への `ir.cap_ungranted` 誤報解消、純ツールの `@const` 256 KiB / `local.buf` 8 KiB（フレーム 16 KiB）拡張。
+  - **`D-3`**: `lib/strconv.jots` の `strconv_parse_f64` を 128-bit Eisel-Lemire（`imul.hi_u64` 192-bit 乗算・偶数丸め・非正規化数対応・`std::strtod` 比 0-ULP 完全一致・`jotverify` 0 deferred）へ刷新、`tools/verify/sat_smt.jots` の `region.slice[_mut]` 長さモデリングにより `region.slice_mut`＋`cap.arena_{read,write}` の 0-deferred 証明を達成。
+- **ドキュメント・実践ユースケース**:
+  - `README.md` / `README.ja.md` に **Glaux AI DAW**（約 39.4 万行・462 ファイル・29 検証済みユニット）の純 `jot` 実装事例と比較図版（`docs/assets/jot-case-study-glaux.svg`）を掲載。
+  - `docs/ROADMAP.md` に `v0.5.x` マイクロアーキテクチャ特化・`@silicon` 活用ロードマップ（`M-2`..`M-5`：純 `jot probe --json`、`--cpu native`/`--silicon-profile`、`@silicon[...]` 実パラメータ化＋AVX-512 段階対応、`jot specialize`、`jot morph` 汎用 API）を明記。
+- **Dual-OS 最終検証（全 `114 / 114` スイート）**:
+  - Windows MSVC（`/W4 /WX` 警告 0）：全 `114 / 114` スイート PASS、`bootstrap_pure.ps1` PASS（21 純 `.jots` プログラム・14 スイート `jottest`）。
+  - Linux WSL2 GCC 14.3（`-Wall -Wextra -Werror` 警告 0）：全 `114 / 114` スイート PASS、`bootstrap_stage1.sh` クロス OS 不動点＆RSS 予算 PASS、`bootstrap_pure.sh` PASS。
+
+---
+
 ## [v0.4.13] - 2026-12-29 — Stage F: 開発体験・診断・`@fn` 全体最適化（`D-1`, `D-2`, `D-3`）
 
 `v0.4.13` では `JOT_FEEDBACK_V049.md` ロードマップ最終段の Stage F（**`D-1`** `jothybrid` 8192 cap 上限・専用 `cap.call_budget` 診断・`--fn <name>` 実差分実行、**`D-2`** MSB=1 大 `u64` 定数・推移的 `proof.stack_bound(auto)`・`@import` 越境 `@const`/`@enum`/`@layout` 共有・純 `jot verify`/`jot build` の透過自動デシュガー・`cast.f32_to_u64_trunc`＋`region.slice[_mut]` パリティ・`jotbuild` 空白/`call_depth > 64` 診断改善、**`D-3`** `jotopt` の `@fn` 全体 DCE/LICM およびデシュガー後 `axiom_digest` 整合）を完遂し、全 12 課題（`V-1`..`V-5`, `A-1`..`A-4`, `D-1`..`D-3`）を完了しました。Stage 1 クロス OS 不動点および Minimal TCB / `JOT-HYBRID/8` の厳格基準を一切緩和していません。

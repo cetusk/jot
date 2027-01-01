@@ -4221,7 +4221,7 @@ inline void tier1_machine_binding(const UnitModel& M, const std::map<std::string
         // Phase 4.3: the saturating truncations select with ucomis + cmovae / cmovb (x >= 2^63 / 2^w, !(x >= 1)), and
         // u64 -> f32 ors a sticky bit into the operand before its two-step conversion (round to odd)
         if (d->op == "cast.f64_to_u64_trunc" || d->op == "cast.f32_to_u32_trunc" || d->op == "cast.f32_to_u64_trunc") want_cc.insert({0x3, 0x2});
-        if (d->op == "cast.u64_to_f32" || d->op == "cast.u64_to_f64") ++ok_or;
+        if (d->op == "cast.u64_to_f32" || d->op == "cast.u64_to_f64") { want_cc.insert(0xD); ++ok_or; }
         // v0.1.1: branchless IEEE-754 f16/bf16 conversions use cmov{b,ae,z,a} and bit-packing `or`
         if (d->op == "cast.f32_to_bf16") { want_cc.insert(0x7); ++ok_or; }
         if (d->op == "cast.f16_to_f32") { want_cc.insert(0x4); ++ok_or; }
@@ -22763,6 +22763,9 @@ inline void ctx_step(const XInst& x, CtxState& s) {
         // movsxd: 32 bits, no pointer
     } else if (legacy && (x.op == 0x69 || x.op == 0x6B)) {  // imul r, r/m, imm: the source alone; r is overwritten
         may = x.mem ? s.escaped || (slot && s.yslot.count(x.m.disp) != 0) : in(s.may, x.rm);
+    } else if (legacy && (x.op == 0xF6 || x.op == 0xF7) && (x.digit == 4 || x.digit == 5)) {
+        // mul / imul r/m: reads only rax and r/m; rdx is overwritten without being read
+        may = in(s.may, 0) || (x.mem ? s.escaped || (slot && s.yslot.count(x.m.disp) != 0) : in(s.may, x.rm));
     } else if (x.two_byte && x.op2 >= 0xB6 && x.op2 <= 0xBF && x.op2 != 0xBA) {
         // movzx / movsx / popcnt / tzcnt / lzcnt: no pointer
     } else {  // arithmetic, exchanges, cmov: may combine or select any of its registers

@@ -6,6 +6,38 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.5.0] - 2027-01-01 — Application-Scale Soundness, Scale Ceilings, Native OS/FFI, SIMD/Optimizer & Glaux 394k-LOC Case Study
+
+`v0.5.0` completes all 13 items from the application-scale feedback audit (`S-1`..`S-6`, `P-1`..`P-4`, `D-1`..`D-3`) plus microarchitecture groundwork **`M-1`** (found during the ~394k-LOC pure-`.jots` rewrite of the **Glaux** AI DAW), while preserving the zero-trust Minimal TCBs, `JOT-HYBRID/8`, and the cross-OS Stage 1 self-hosting fixed point (`SHA-256(jotc2) == SHA-256(jotc3)`, Linux Peak RSS `<= 768 KiB` / `<= 1,800 KiB`).
+
+### Highlights
+
+- **Stage 1 — P0 Verification & Desugar Soundness (`S-1`..`S-5`, Suite 111)**:
+  - **`S-1`**: Dynamic `region.slice_mut` offset/len SMT verification + `const.load` dynamic bounds parity across Stage 0 and pure `jotverify`.
+  - **`S-2`**: Fail-closed `ensures` verification in pure units (rejecting unverified `ensures` clauses instead of silently skipping them).
+  - **`S-3`**: `cap.win_present` framebuffer dimension/size bounds checks (`width * height * 4 <= len`) in both Stage 0 and pure `jotverify`/`jothybrid`.
+  - **`S-4`**: Exact BigInt IEEE-754 floating-point & `ffma` emulation in `tools/hybrid/tier1_emu.jots` (fixing 1-ULP rounding edge cases vs. hardware FMA3).
+  - **`S-5`**: 4,096-entry `@const` table limit in `jotdesugar`, unary `-` handling in `eval()`, and recursive `--tree` desugaring across `@import` graphs.
+- **Stage 2 — Acceptance Parity, Dead-Function DCE & Scale Ceilings (`S-6`, `P-1`, Suite 112)**:
+  - **`S-6`**: Full Stage 0 / pure-tool acceptance parity for `fexp.fast`, multi-value `wave.case`, `wave.for`, and numeric casts (`cast.u32_to_f64`, `cast.i64_to_f32`, `cast.bf16_to_f32`, `cast.f32_to_bf16`).
+  - **`P-1`**: Reachability-driven dead-function DCE in `jotbuild` and raised application-scale ceilings: 256 `@import` files, call depth 64 / 64 KiB cumulative stack, 28K symbols (`jotbuild`), and 32 MiB `jothybrid` scratch banks.
+- **Stage 3 — Native OS/GUI Capabilities & Practical FFI (`P-2`, `P-3`, Suite 113)**:
+  - **`P-2`**: Official standalone samples (`app_standalone_desktop`, `app_standalone_bf16_mmap`) green end-to-end; stereo PCM audio ring support in `cap.win_audio_write`; UTF-8 paths + exclusive file locking + unconfined read-only `mmap`; new `cap.self_exe_path` (`CapOpId 111`); up to 20 concurrent child processes + `.cmd` launch support in `cap.proc_spawn`.
+  - **`P-3`**: Arbitrary user `@fn` C ABI FFI callbacks via `cap.ffi_callback_addr(<fn_name>)` (trampolines verified across Stage 0, `jotverify`, `jotbuild`, and `jothybrid`), 512 Windows FFI symbol slots with handle deduplication, and `GetLastError()` preservation in `cap.last_error()`.
+- **Stage 4 — Optimizer, SIMD/Codegen, Diagnostics & Stdlib (`P-4`, `M-1`, `D-1`..`D-3`, Suite 114)**:
+  - **`P-4` / `M-1`**: Fixed `tools/jotopt.jots` `const.load` LICM bug and >1,024-char line truncation; eliminated redundant `+ 0.0` / `+ 0` in `eval()` while preserving `-0.0` sign bits (`fmul(%x, 1.0)`); added `vec.shuffle`, `splat<8,u32>`, vector `bit.shl`/`shr`/`sar`, `cast.v8f32_{lo,hi}_to_v4f64`, `cast.v4f64_to_v8f32`, `flog.fast` (`f32` & `v<8,f32>`), compact 10-inst branchless 0-ULP `u64_to_fp`, `cmp.*(lit, lit)`, `cast.bitcast_u64_to_f64(lit)`, and constant-folded `wave.if` dead-arm elimination (`if_const` in `tools/build/codegen_x64.jots`).
+  - **`D-1`**: `jothybrid` now verifies `@cap.grant(none)` standalone `pe-exe`/`elf-exe` binaries (auto-initializing `r9 = &KernelCtx` in `em_direct`), recognizes `test reg, reg` + `jb` 0-trip `wave.for` headers, raises default step limits (`3M -> 10M` IR / `12M -> 40M` machine), adds explicit `tcb.inst_limit` (>262,144 insts), and reports truthful `tier1.step_limit` / `cap.call_budget` when all differential runs exhaust budgets. Documented in [docs/JOTHYBRID_MOCK_SPEC.md](docs/JOTHYBRID_MOCK_SPEC.md).
+  - **`D-2`**: Actionable diagnostics (`ir.unknown_callee` prints callee name; `jotbuild` `ERROR 5` explains `dll/elf-so requires @cap.grant(none)`; `ERROR 8` prints failing `fn=<name>`); transitive cross-`@import` `proof.stack_bound(auto)`; const-only `@import` files; automatic `\xNN` escaping for raw UTF-8 in `utf8("...")`; parameter/const LHS in `proof.bounds(...)`; reachability-scoped `ir.cap_ungranted` (unreachable imported `@fn`s no longer fail); raised pure-tool ceilings (`@const` 256 KiB, `local.buf` 8 KiB / 16 KiB frame).
+  - **`D-3`**: Upgraded `lib/strconv.jots` `strconv_parse_f64` to 128-bit Eisel-Lemire (`imul.hi_u64` 192-bit product, tie-to-even, subnormals, 0-ULP exact vs. `std::strtod`, `jotverify` 0 deferred); modeled `region.slice` / `region.slice_mut` extents in `tools/verify/sat_smt.jots` so `region.slice_mut` + `cap.arena_{read,write}` verifies with 0 deferred.
+- **Documentation & Case Study**:
+  - Added the **Glaux AI DAW** (~394k LOC / 462 files / 29 verified units) real-world case study and comparison visual (`docs/assets/jot-case-study-glaux.svg`) to `README.md` and `README.ja.md`.
+  - Recorded `v0.5.x` microarchitecture & `@silicon` roadmap (`M-2`..`M-5`: pure `jot probe --json`, `--cpu native` / `--silicon-profile`, parameterized `@silicon[...]` + phased AVX-512, `jot specialize`, general `jot morph` API) in `docs/ROADMAP.md`.
+- **Dual-OS Verification (`114 / 114 suites`)**:
+  - Windows MSVC (`/W4 /WX`, 0 warnings): full `114 / 114` adversarial suites PASS, `bootstrap_pure.ps1` PASS (21 pure-`.jots` programs, 14-suite `jottest`).
+  - Linux WSL2 GCC 14.3 (`-Wall -Wextra -Werror`, 0 warnings): full `114 / 114` adversarial suites PASS, `bootstrap_stage1.sh` cross-OS fixed point & RSS budgets PASS, `bootstrap_pure.sh` PASS.
+
+---
+
 ## [v0.4.13] - 2026-12-29 — Stage F: Ergonomics, Diagnostics & `@fn`-Wide Optimization (`D-1`, `D-2`, `D-3`)
 
 `v0.4.13` completes Stage F — the final stage of the `JOT_FEEDBACK_V049.md` roadmap (**`D-1`** `jothybrid` 8192 cap call budget, dedicated `cap.call_budget` diagnostic, and `--fn <name>` live differential execution; **`D-2`** unsigned big-`u64` constants, transitive call-graph `proof.stack_bound(auto)`, cross-`@import` `@const`/`@enum`/`@layout` sharing, transparent auto-desugar in pure `jot verify`/`jot build`, `cast.f32_to_u64_trunc` + `region.slice`/`region.slice_mut` end-to-end parity, and clean `jotbuild` spacing/`call_depth > 64` diagnostics; **`D-3`** `@fn`-wide dead-pure elimination, LICM, and desugared `axiom_digest` parity in `jotopt`), completing all 12 items (`V-1`..`V-5`, `A-1`..`A-4`, `D-1`..`D-3`) while preserving cross-OS Stage 1 fixed-point parity and Minimal TCB / `JOT-HYBRID/8` soundness.

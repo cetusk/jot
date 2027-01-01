@@ -147,7 +147,7 @@ run() {  # run <example> <args...>: same exit code, stdout and written files (wi
     for d in s0 s2; do
         code=0
         (cd "${TMP}/${d}" && "./${e}" "$@" >stdout 2>stderr </dev/null) || code=$?
-        (cd "${TMP}/${d}" && echo "exit ${code}" >code && find . -type f ! -name 'cli_*' -printf '%p %m %s\n' | sort >modes)
+        (cd "${TMP}/${d}" && echo "exit ${code}" >code && find . -type f ! -name 'cli_*' ! -name 'modes' -printf '%p %m %s\n' | sort >modes)
     done
     diff -r -x 'cli_*' "${TMP}/s0" "${TMP}/s2" >/dev/null || fail "${e} $*: behaviour differs from the Stage 0 executable"
     echo "[stage1]   ${e} $* -> $(<"${TMP}/s2/code"): $(tr -d '\0' <"${TMP}/s2/stdout" | head -c 60)"

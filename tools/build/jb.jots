@@ -1015,8 +1015,14 @@
     %base:u64 = load.scalar<u64>(Work, 200062)
     call.direct(link_blob, Work, Out, %id, %base)
   }
-  %b:bool = bit.or(has_hi, %c_1)
-  %c_2:bool = cmp.ne(%t2, 0)
+  %b_0:bool = bit.or(has_hi, %c_1)
+  %xe_v:u64 = load.scalar<u64>(Work, 120799)
+  %xe_b:bool = cmp.ne(%xe_v, 0)
+  %jp_v:u64 = load.scalar<u64>(Work, 200007)
+  %jp_b:bool = cmp.ne(%jp_v, 0)
+  %b_1:bool = bit.or(%xe_b, %jp_b)
+  %b:bool = bit.or(%b_0, %b_1)
+  %c_2:bool = cmp.eq(%t2, 1)
   %c_3:bool = bit.and(%b, %c_2)
   wave.if (%c_3) {
     %k4317:u64 = const.u64(4317)
