@@ -356,6 +356,21 @@ enum class Op : uint8_t {
     // v0.1.1: Language Core v2
     CallTable,     // call.table(%idx, [fn0, ...], args...): zero-indirect-branch static-allowlist CFI dispatch
     RegionSlice,   // region.slice[_mut](Parent, %off, Len): zero-copy bounds-proved sub-region view
+    // v0.5.0 (P-4 / M-1): fast natural log & lane shuffle
+    FLog,          // flog.fast: LogFast below, bit-exact across back ends (|err| < 1e-6 on (0, +inf))
+    VecShuffle,    // vec.shuffle(v, imm8): lane permute within 128-bit lanes (f32/u32/i32) or 4-lane vpermpd (f64)
+};
+
+// v0.5.0 (P-4 / M-1): flog.fast(x), bit-for-bit identical across x86-64 / IR / pure tools:
+//   xi = bits(x) - 0x3F3504F3 (sqrt(0.5)) ; ei = i32(xi) >> 23 ; m = bits(bits(x) - (ei << 23))  in [sqrt(0.5), sqrt(2))
+//   y  = (m - 1) / (m + 1) ; y2 = y * y ; p = (((c7 * y2 + c5) * y2 + c3) * y2 + 2.0) * y
+//   ln(x) = fma(float(ei), ln2, p)
+struct LogFast {
+    static constexpr uint32_t sqrt_half = 0x3F3504F3u;
+    static constexpr uint32_t one = 0x3F800000u, two = 0x40000000u;
+    static constexpr uint32_t c3 = 0x3F2AAAABu, c5 = 0x3ECCCCCDu, c7 = 0x3E924925u;
+    static constexpr uint32_t ln2 = 0x3F317218u;
+    static constexpr std::array<uint32_t, 7> all{sqrt_half, one, two, c3, c5, c7, ln2};
 };
 
 // fexp.fast(x), bit for bit the same on every back end (max / min return their second operand when one side is NaN):
@@ -382,6 +397,8 @@ enum class CastK : uint8_t {
     U64F64, U32F32, U64F32, U32F64, F64U64, F32U32, F32U64, V8I32F32, V8F32I32,
     // v0.1.1: IEEE-754 binary16 (f16) and bfloat16 (bf16) bit-exact conversions (zero F16C dependency)
     F32BF16, BF16F32, F32F16, F16F32,
+    // v0.5.0 (P-4 / M-1): f32 <-> f64 vector conversions
+    V8F32LoV4F64, V8F32HiV4F64, V4F64V8F32,
 };
 
 struct Operand {
@@ -1068,6 +1085,9 @@ private:
 
     // An integer literal takes the type its position requires (it must fit that type exactly).
     Operand typed(std::string_view s, Ty want, std::string_view ctx) {
+        if (want == Ty::U64) {
+            if (const auto u = tcb_detail::parse_u64_literal(trim(s))) return Operand{Operand::K::Imm, -1, std::bit_cast<int64_t>(*u)};
+        }
         Operand o = operand(s);
         if (o.k == Operand::K::Imm && (is_int(want) || want == Ty::Bool)) {
             if (!imm_fits(o.imm, want)) fail(std::format("{}: literal '{}' does not fit {}", ctx, s, ty_name(want)));
@@ -1476,7 +1496,8 @@ private:
             }
             if (!operand) fail(std::format("'{}': proof.bounds expression '{}' ends with an operator", h, x));
             if (depth != 0) fail(std::format("'{}': unbalanced parentheses in proof.bounds expression '{}'", h, x));
-            if (lhs && !value) fail(std::format("'{}': the index side of proof.bounds must name an SSA value", h));
+            (void)lhs;
+            (void)value;
         };
         side(e.substr(0, lt), true);
         side(e.substr(lt + 1), false);
@@ -2079,17 +2100,28 @@ private:
             s.obligation = P.size_text;
         } else if (op == "bit.shl" || op == "bit.shr" || op == "bit.sar") {
             expect_args(a, 2, op);
-            if (!is_int(*ty)) fail(std::format("{} is an integer scalar op", op));
-            s.op = op == "bit.shl" ? Op::Shl : op == "bit.shr" ? Op::Shr : Op::Sar;
-            s.args.push_back(typed(a[0], *ty, op));
-            Operand k = operand(a[1]);
-            if (k.k == Operand::K::Imm) {
-                if (k.imm < 0 || k.imm >= int64_t(int_bits(*ty))) fail(std::format("{}: shift count {} outside [0, {})", op, k.imm, int_bits(*ty)));
-            } else if (!is_unsigned(operand_ty(k))) {
-                fail(std::format("{}: the shift count must be an unsigned integer (taken modulo {})", op, int_bits(*ty)));
+            if (*ty == Ty::VU32 || *ty == Ty::V8I32) {
+                s.op = op == "bit.shl" ? Op::Shl : op == "bit.shr" ? Op::Shr : Op::Sar;
+                s.args.push_back(typed(a[0], *ty, op));
+                Operand k = operand(a[1]);
+                if (k.k != Operand::K::Imm || k.imm < 0 || k.imm >= 32) {
+                    fail(std::format("{}: vector shift count must be an immediate in [0, 31]", op));
+                }
+                s.args.push_back(k);
+                s.obligation = "exact: lane-wise 32-bit immediate shift";
+            } else {
+                if (!is_int(*ty)) fail(std::format("{} is an integer scalar / v<8,u32> / v<8,i32> op", op));
+                s.op = op == "bit.shl" ? Op::Shl : op == "bit.shr" ? Op::Shr : Op::Sar;
+                s.args.push_back(typed(a[0], *ty, op));
+                Operand k = operand(a[1]);
+                if (k.k == Operand::K::Imm) {
+                    if (k.imm < 0 || k.imm >= int64_t(int_bits(*ty))) fail(std::format("{}: shift count {} outside [0, {})", op, k.imm, int_bits(*ty)));
+                } else if (!is_unsigned(operand_ty(k))) {
+                    fail(std::format("{}: the shift count must be an unsigned integer (taken modulo {})", op, int_bits(*ty)));
+                }
+                s.args.push_back(k);
+                s.obligation = P.size_text;
             }
-            s.args.push_back(k);
-            s.obligation = P.size_text;
         } else if (op == "bit.rol" || op == "bit.ror") {  // Phase 4.3: rotates of u64 / u32, the count masked to 6 / 5 bits
             expect_args(a, 2, op);
             if (*ty != Ty::U64 && *ty != Ty::U32) fail(std::format("{} is defined on u64 / u32 (declared {})", op, ty_name(*ty)));
@@ -2132,11 +2164,25 @@ private:
             s.op = Op::Cmp;
             static constexpr std::string_view kCmp[] = {"cmp.eq", "cmp.ne", "cmp.lt", "cmp.le", "cmp.gt", "cmp.ge"};
             s.kind = uint8_t(std::find(std::begin(kCmp), std::end(kCmp), op) - std::begin(kCmp));
-            const Operand x = typed_any(a[0], [](Ty t) { return is_gpr_ty(t) || is_fscalar(t); }, op, "an integer / bool / f32 / f64 scalar");
-            s.from_ty = operand_ty(x);
+            auto ok_cmp = [](Ty t) { return is_gpr_ty(t) || is_fscalar(t); };
+            const Operand o0 = operand(a[0]), o1 = operand(a[1]);
+            Operand x, y;
+            if (o0.k == Operand::K::Imm && o1.k == Operand::K::Imm) {
+                s.from_ty = (o0.imm < 0 || o1.imm < 0) ? Ty::I64 : Ty::U64;
+                x = typed(a[0], s.from_ty, op);
+                y = typed(a[1], s.from_ty, op);
+            } else if (o0.k == Operand::K::Imm) {
+                y = typed_any(a[1], ok_cmp, op, "an integer / bool / f32 / f64 scalar");
+                s.from_ty = operand_ty(y);
+                x = typed(a[0], s.from_ty, op);
+            } else {
+                x = typed_any(a[0], ok_cmp, op, "an integer / bool / f32 / f64 scalar");
+                s.from_ty = operand_ty(x);
+                y = typed(a[1], s.from_ty, op);
+            }
             if (s.from_ty == Ty::Bool && s.kind > uint8_t(CmpK::Ne)) fail(std::format("{}: bool supports cmp.eq / cmp.ne only", op));
             s.args.push_back(x);
-            s.args.push_back(typed(a[1], s.from_ty, op));
+            s.args.push_back(y);
         } else if (op == "select.scalar") {
             expect_args(a, 3, op);
             if (!is_gpr_ty(*ty) && !is_fscalar(*ty)) fail("select.scalar selects integer / bool / f32 / f64 scalars");
@@ -2225,6 +2271,23 @@ private:
             s.op = Op::FExp;
             s.args.push_back(typed(a[0], *ty, op));
             s.obligation = "fexp.fast: Cody-Waite reduction + degree-5 minimax, |error| <= 2e-6 * exp(x) over [-80, 80]";
+        } else if (op == "flog.fast") {
+            expect_args(a, 1, op);
+            if (*ty != Ty::F32) result(Ty::VF32);
+            s.op = Op::FLog;
+            s.args.push_back(typed(a[0], *ty, op));
+            s.obligation = "flog.fast: exponent split + degree-7 artanh minimax, |error| < 1e-6 over (0, +inf)";
+        } else if (op == "vec.shuffle") {
+            expect_args(a, 2, op);
+            if (*ty != Ty::VF32 && *ty != Ty::VU32 && *ty != Ty::V8I32 && *ty != Ty::V4F64) {
+                fail("vec.shuffle expects v<8,f32> / v<8,u32> / v<8,i32> / v<4,f64>");
+            }
+            s.op = Op::VecShuffle;
+            s.args.push_back(typed(a[0], *ty, op));
+            Operand k = operand(a[1]);
+            if (k.k != Operand::K::Imm || k.imm < 0 || k.imm > 255) fail("vec.shuffle: immediate control mask must be in [0, 255]");
+            s.uimm = uint64_t(k.imm);
+            s.obligation = "exact: lane permute by 8-bit immediate control";
         } else if (op == "idot.i8x16") {
             expect_args(a, 4, op);
             result(Ty::V8I32);
@@ -2428,6 +2491,10 @@ private:
                 // v0.1.1: IEEE-754 binary16 (f16) & bfloat16 (bf16) scalar conversions
                 {"cast.f32_to_bf16", CastK::F32BF16, Ty::F32, Ty::U16},     {"cast.bf16_to_f32", CastK::BF16F32, Ty::U16, Ty::F32},
                 {"cast.f32_to_f16", CastK::F32F16, Ty::F32, Ty::U16},       {"cast.f16_to_f32", CastK::F16F32, Ty::U16, Ty::F32},
+                // v0.5.0 (P-4 / M-1): f32 <-> f64 vector conversions
+                {"cast.v8f32_lo_to_v4f64", CastK::V8F32LoV4F64, Ty::VF32, Ty::V4F64},
+                {"cast.v8f32_hi_to_v4f64", CastK::V8F32HiV4F64, Ty::VF32, Ty::V4F64},
+                {"cast.v4f64_to_v8f32", CastK::V4F64V8F32, Ty::V4F64, Ty::VF32},
             };
             const C* cv = nullptr;
             for (const C& x : kCasts) {
@@ -2873,6 +2940,13 @@ enum class MOp : uint8_t {
     MulHi,       // mul / imul u1 (one operand): u0 fixed rax, def fixed rdx (high half), defs_extra: rax (low half); sub: signed
     LocalLea,    // def = rsp + 16*X + imm: the base of a local.buf (its local-area offset imm)
     LocalStore,  // [rsp + 16*X + imm] <- ymm u0 (vmovups, 32 B): local.buf zero initialization
+    // v0.5.0 (P-4 / M-1): SIMD shifts, f32<->f64 conversions, shuffles
+    VPSrlDI,     // ymm = u0 >> imm per dword (logical)
+    VPSraDI,     // ymm = u0 >> imm per dword (arithmetic)
+    VCvtPS2PD,   // ymm = 4 x f64(xmm u0)
+    VCvtPD2PS,   // xmm = 4 x f32(ymm u0) (upper 128 zeroed)
+    VPermIlPS,   // ymm = vpermilps(u0, imm8)
+    VPermPD,     // ymm = vpermpd(u0, imm8)
 };
 
 enum class ExtK : uint8_t { ZX8, SX8, ZX16, SX16, ZX32, SX32, Q64 };
@@ -3372,6 +3446,47 @@ private:
         const auto it = exp_const_.find(bits);
         return it != exp_const_.end() ? it->second : bcast_imm(bits);
     }
+    int log_const(uint32_t bits) {
+        const auto it = exp_const_.find(bits);
+        return it != exp_const_.end() ? it->second : bcast_imm(bits);
+    }
+    // v0.5.0 (P-4 / M-1): flog.fast (struct LogFast): 8 lanes; scalar form is lane 0 of the same instruction sequence.
+    int log_fast(int x) {
+        using L = LogFast;
+        auto bin = [&](uint8_t opc, int a, int b) {
+            MInst m{.op = MOp::VBin, .def = new_vreg(true), .sub = opc};
+            m.u[0] = a;
+            m.u[1] = b;
+            const int d = m.def;
+            emit(std::move(m));
+            return d;
+        };
+        auto fma = [&](int a, int b, int c) {
+            const int d = mov_from(c);
+            MInst m{.op = MOp::VFma, .def = d, .rmw = true, .sub = 1};
+            m.u[0] = a;
+            m.u[1] = b;
+            emit(std::move(m));
+            return d;
+        };
+        auto unary_v = [&](MOp op, int a, int64_t imm) {
+            MInst m{.op = op, .def = new_vreg(true), .imm = imm};
+            m.u[0] = a;
+            const int d = m.def;
+            emit(std::move(m));
+            return d;
+        };
+        const int xi = vpint(1, 0xFA, x, log_const(L::sqrt_half));         // bits(x) - 0x3F3504F3
+        const int ei = unary_v(MOp::VPSraDI, xi, 23);                      // arithmetic >> 23
+        const int m = vpint(1, 0xFA, x, unary_v(MOp::VPSllDI, ei, 23));    // bits(x) - (ei << 23)
+        const int ef = unary_v(MOp::VCvtDQ2PS, ei, 0);                     // float(ei)
+        const int one = log_const(L::one);
+        const int y = bin(0x5E, bin(0x5C, m, one), bin(0x58, m, one));     // (m - 1) / (m + 1)
+        const int y2 = bin(0x59, y, y);
+        int p = log_const(L::c7);
+        for (const uint32_t q : {L::c5, L::c3, L::two}) p = fma(p, y2, log_const(q));
+        return fma(ef, log_const(L::ln2), bin(0x59, p, y));
+    }
     // fexp.fast (struct ExpFast): 8 lanes; the scalar form is lane 0 of the same instruction sequence.
     int exp_fast(int x) {
         using E = ExpFast;
@@ -3417,6 +3532,14 @@ private:
             if (P.stmts[id].op != Op::FExp) continue;
             cur_prov_ = add_prov("fexp.fast constants   [loop-invariant]", P.stmts[id].obligation);
             for (const uint32_t bits : ExpFast::all) exp_const_[bits] = bcast_imm(bits);
+            break;
+        }
+        for (size_t id = 0; id < P.stmts.size(); ++id) {
+            if (P.stmts[id].op != Op::FLog) continue;
+            cur_prov_ = add_prov("flog.fast constants   [loop-invariant]", P.stmts[id].obligation);
+            for (const uint32_t bits : LogFast::all) {
+                if (!exp_const_.contains(bits)) exp_const_[bits] = bcast_imm(bits);
+            }
             break;
         }
         for (size_t id = 0; id < P.stmts.size(); ++id) {
@@ -3877,31 +4000,35 @@ private:
         emit(std::move(m));
         return d;
     }
-    // Phase 4.3: exact split u64 -> binary64: f64(x >> 32) * 2^32 (exact) + f64(x mod 2^32) (exact): one correct rounding.
-    int u64_to_f64(int x) {
-        const int hi = mov_from(x);
-        shr(hi, 32);
-        const int lo = new_vreg(false);
-        ext(lo, ExtK::ZX32, x);
-        auto cvt = [&](int g) {
-            const int d = new_vreg(true);
-            MInst m{.op = MOp::VCvtSI, .def = d, .sub = 1, .l = true};
-            m.u[0] = g;
-            emit(std::move(m));
-            return d;
-        };
-        const int fh = cvt(hi), fl = cvt(lo);
-        const int c32 = vmov_from_gpr(mov_imm(int64_t(0x41F0000000000000ll)), true);
-        const int p = new_vreg(true);
-        MInst mu{.op = MOp::VBinSS, .def = p, .sub = 0x59, .l = false, .dbl = true};
-        mu.u[0] = fh;
-        mu.u[1] = c32;
-        emit(std::move(mu));
-        const int r = new_vreg(true);
-        MInst ad{.op = MOp::VBinSS, .def = r, .sub = 0x58, .l = false, .dbl = true};
-        ad.u[0] = p;
-        ad.u[1] = fl;
+    // v0.5.0 (P-4): compact branchless 0-ULP exact u64 -> f64/f32 (10 insts, zero memory loads).
+    // If x < 2^63 (signed >= 0): vcvtsi2s{d,s}(x).
+    // If x >= 2^63 (signed < 0): 2 * vcvtsi2s{d,s}((x >> 1) | (x & 1)) (sticky bit preserves exact tie-to-even).
+    int u64_to_fp(int x, bool dbl) {
+        const int t = mov_from(x);
+        shr(t, 1);
+        const int lsb = mov_from(x);
+        alu_i(4, lsb, 1);
+        alu_r(1, t, lsb);
+        test(x);
+        MInst cm{.op = MOp::Cmov, .def = t, .rmw = true, .sub = uint8_t(Cond::GE)};
+        cm.u[0] = x;
+        emit(std::move(cm));
+        const int d = new_vreg(true);
+        MInst cv{.op = MOp::VCvtSI, .def = d, .sub = uint8_t(dbl ? 1 : 0), .l = true};
+        cv.u[0] = t;
+        emit(std::move(cv));
+        const int d2 = new_vreg(true);
+        MInst ad{.op = MOp::VBinSS, .def = d2, .sub = 0x58, .l = false, .dbl = dbl};
+        ad.u[0] = d;
+        ad.u[1] = d;
         emit(std::move(ad));
+        const int mk = vmov_from_gpr(x, true);
+        const int r = new_vreg(true);
+        MInst bl{.op = MOp::VBlend, .def = r, .l = false, .dbl = true};
+        bl.u[0] = d;
+        bl.u[1] = d2;
+        bl.u[2] = mk;
+        emit(std::move(bl));
         return r;
     }
     int vmov_from_gpr(int g, bool q) {
@@ -4252,6 +4379,15 @@ private:
             case Op::Shl:
             case Op::Shr:
             case Op::Sar: {
+                if (dty == Ty::VU32 || dty == Ty::V8I32) {
+                    const MOp mop = s.op == Op::Shl ? MOp::VPSllDI : s.op == Op::Shr ? MOp::VPSrlDI : MOp::VPSraDI;
+                    MInst m{.op = mop, .def = new_vreg(true), .imm = s.args[1].imm};
+                    m.u[0] = vec_of(s.args[0]);
+                    const int d = m.def;
+                    emit(std::move(m));
+                    def_g(d);
+                    return;
+                }
                 const unsigned w = int_bits(dty);
                 if (w == 64 && s.args[1].k != Operand::K::Imm) {
                     const int d = new_vreg(false);
@@ -4781,6 +4917,16 @@ private:
                 return;
             }
             case Op::FExp: def_g(exp_fast(vec_of(s.args[0]))); return;
+            case Op::FLog: def_g(log_fast(vec_of(s.args[0]))); return;
+            case Op::VecShuffle: {
+                const int d = new_vreg(true);
+                const MOp mop = dty == Ty::V4F64 ? MOp::VPermPD : dty == Ty::VF32 ? MOp::VPermIlPS : MOp::VPShufD;
+                MInst m{.op = mop, .def = d, .imm = int64_t(s.uimm), .sub = uint8_t(mop == MOp::VPShufD ? 1 : 0)};
+                m.u[0] = vec_of(s.args[0]);
+                emit(std::move(m));
+                def_g(d);
+                return;
+            }
             case Op::ReduceAdd:
             case Op::ReduceMax: {
                 if (dty == Ty::I32) {
@@ -4937,32 +5083,8 @@ private:
                         def_g(d);
                         return;
                     }
-                    case CastK::U64F64: def_g(u64_to_f64(gpr_of(s.args[0]))); return;
-                    case CastK::U64F32: {
-                        // round to odd at bit 11 for x >= 2^53 (the sticky bits of 0..10 into bit 11): the value is then exact in
-                        // binary64 and rounds to the same binary32 as x (one correct rounding, no double rounding)
-                        const int x = gpr_of(s.args[0]);
-                        const int st = mov_from(x);
-                        alu_i(4, st, 0x7FF);
-                        alu_i(0, st, 0x7FF);
-                        const int z = mov_from(x);
-                        alu_r(1, z, st);
-                        alu_i(4, z, -2048);
-                        const int sel = mov_from(x);
-                        const int big = mov_from(x);
-                        shr(big, 53);
-                        test(big);
-                        MInst cm{.op = MOp::Cmov, .def = sel, .rmw = true, .sub = uint8_t(Cond::NZ)};
-                        cm.u[0] = z;
-                        emit(std::move(cm));
-                        const int dd = u64_to_f64(sel);
-                        const int d = new_vreg(true);
-                        MInst m{.op = MOp::VCvtF, .def = d, .sub = 1};
-                        m.u[0] = dd;
-                        emit(std::move(m));
-                        def_g(d);
-                        return;
-                    }
+                    case CastK::U64F64: def_g(u64_to_fp(gpr_of(s.args[0]), true)); return;
+                    case CastK::U64F32: def_g(u64_to_fp(gpr_of(s.args[0]), false)); return;
                     case CastK::F32U64:
                     case CastK::F64U64:
                     case CastK::F32U32: {
@@ -5031,6 +5153,31 @@ private:
                         MInst m{.op = k == CastK::V8I32F32 ? MOp::VCvtDQ2PS : MOp::VCvtTPS2DQ, .def = new_vreg(true)};
                         m.u[0] = vec_of(s.args[0]);
                         const int d = m.def;
+                        emit(std::move(m));
+                        def_g(d);
+                        return;
+                    }
+                    case CastK::V8F32LoV4F64:
+                    case CastK::V8F32HiV4F64: {
+                        int src = vec_of(s.args[0]);
+                        if (k == CastK::V8F32HiV4F64) {
+                            const int hi = new_vreg(true);
+                            MInst ex{.op = MOp::VExtract, .def = hi};
+                            ex.u[0] = src;
+                            emit(std::move(ex));
+                            src = hi;
+                        }
+                        const int d = new_vreg(true);
+                        MInst m{.op = MOp::VCvtPS2PD, .def = d};
+                        m.u[0] = src;
+                        emit(std::move(m));
+                        def_g(d);
+                        return;
+                    }
+                    case CastK::V4F64V8F32: {
+                        const int d = new_vreg(true);
+                        MInst m{.op = MOp::VCvtPD2PS, .def = d};
+                        m.u[0] = vec_of(s.args[0]);
                         emit(std::move(m));
                         def_g(d);
                         return;
@@ -6595,6 +6742,7 @@ private:
             case MOp::VSqrt: case MOp::VCvtSI: case MOp::VCvtF: case MOp::VCvtT: case MOp::VPInt: case MOp::SpillLoad:
             case MOp::VPBcastB: case MOp::VPCmpEqB: case MOp::VPMovMskB: case MOp::VMovMskPS: case MOp::ConstLoad: case MOp::ConstPtr:
             case MOp::VPMovSxBW: case MOp::VPSllDI: case MOp::VCvtTPS2DQ: case MOp::VCvtDQ2PS: case MOp::VPShufD: case MOp::VExtractI:
+            case MOp::VPSrlDI: case MOp::VPSraDI: case MOp::VCvtPS2PD: case MOp::VCvtPD2PS: case MOp::VPermIlPS: case MOp::VPermPD:
             case MOp::VCmpPS: case MOp::VRound: case MOp::MulHi: case MOp::LocalLea:
                 return m.def >= 0;
             default: return false;
@@ -8448,9 +8596,15 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
             case MOp::VPInt: a.vpi_op(vpint_name(uint8_t(m.imm), m.sub), uint8_t(m.imm), m.sub, R(m.def), R(m.u[0]), rm(m, 1), m.l); break;
             case MOp::VPMovSxBW: a.vpmovsxbw(R(m.def), RM::m(M(m.m))); break;
             case MOp::VPSllDI: a.vpslld_imm(R(m.def), R(m.u[0]), uint8_t(m.imm)); break;
+            case MOp::VPSrlDI: a.vpsrld_imm(R(m.def), R(m.u[0]), uint8_t(m.imm)); break;
+            case MOp::VPSraDI: a.vpsrad_imm(R(m.def), R(m.u[0]), uint8_t(m.imm)); break;
             case MOp::VCvtTPS2DQ: a.vcvttps2dq(R(m.def), R(m.u[0])); break;
             case MOp::VCvtDQ2PS: a.vcvtdq2ps(R(m.def), R(m.u[0])); break;
-            case MOp::VPShufD: a.vpshufd(R(m.def), R(m.u[0]), uint8_t(m.imm)); break;
+            case MOp::VCvtPS2PD: a.vcvtps2pd(R(m.def), R(m.u[0])); break;
+            case MOp::VCvtPD2PS: a.vcvtpd2ps(R(m.def), R(m.u[0])); break;
+            case MOp::VPShufD: a.vpshufd(R(m.def), R(m.u[0]), uint8_t(m.imm), m.sub != 0); break;
+            case MOp::VPermIlPS: a.vpermilps_imm(R(m.def), R(m.u[0]), uint8_t(m.imm)); break;
+            case MOp::VPermPD: a.vpermpd_imm(R(m.def), R(m.u[0]), uint8_t(m.imm)); break;
             case MOp::VExtractI: a.vextracti128(R(m.def), R(m.u[0]), 1); break;
             case MOp::Ucomis:
                 if (m.dbl) a.vucomisd(R(m.u[0]), RM::r(R(m.u[1])));

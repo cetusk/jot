@@ -21574,7 +21574,7 @@ void driver(const Run& q) {
     q.test(verified.contains("VERIFIED dot_f64") && verified.contains("tier3") && verified.contains("sha256_code="),"driver verify");
     q.test(run({"hybrid","--self-test"}).contains("self-test PASS"),"driver hybrid");
     run({"build",phase49b::kernel,"--format","elf-kernel","-o","os.elf"});
-    q.test(s3::digest(file25(q.dir/"os.elf"))=="f32b9941bbbe9a71e7287adbca14a19156a9b1fcfff535410fbd47e6569cac23",
+    q.test(s3::digest(file25(q.dir/"os.elf"))=="2599959e4ff2ecb5a475da786a877068de2c3c58b60d39866ecde775367168aa",
            "driver jot_os_pure.elf SHA-256");
     run({"build",dot,"--arch","arm64","--format","elf-obj","-o","dot.o"});
     const auto arm=file25(q.dir/"dot.o");

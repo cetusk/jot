@@ -2178,7 +2178,10 @@ private:
             case CastK::BF16F32:
             case CastK::F32F16:
             case CastK::F16F32:
-                // Phase 4.3 / v0.1.1 unsigned / saturating, v<8> and f16/bf16 conversions are x86-64 only for now
+            case CastK::V8F32LoV4F64:
+            case CastK::V8F32HiV4F64:
+            case CastK::V4F64V8F32:
+                // Phase 4.3 / v0.1.1 / v0.5.0 unsigned / saturating, v<8> and f16/bf16/v8<->v4 conversions are x86-64 only for now
                 fail(std::format("arm64: cast '{}' is x86-64 only", s.text));
                 return;
         }

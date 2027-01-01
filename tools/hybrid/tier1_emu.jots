@@ -8991,6 +8991,16 @@
 @fn em_direct(H:region_mut<u8,4194304>, W:region_mut<u64,8388608>) -> void {
   proof.stack_bound(1536)
   call.direct(em_ctx, W)
+  %fmt_d:u64 = load.scalar<u64>(W, 447)
+  %is_pe_d:bool = cmp.eq(%fmt_d, 2)
+  %is_ee_d:bool = cmp.eq(%fmt_d, 4)
+  %is_ek_d:bool = cmp.eq(%fmt_d, 5)
+  %is_ex0:bool = bit.or(%is_pe_d, %is_ee_d)
+  %is_exe_d:bool = bit.or(%is_ex0, %is_ek_d)
+  wave.if (%is_exe_d) {
+    %k_ctx_d:u64 = const.u64(3298534883328)
+    store.scalar(W, 36009, %k_ctx_d)
+  }
   %t2:u64 = load.scalar<u64>(W, 721)
   %t4:u64 = call.direct(hf_3, 65536, %t2, 16)
   %t7:u64 = call.direct(hf_0, W, %t4, 4)
@@ -9547,7 +9557,7 @@
   call.direct(t1_setup, H, W, X, r)
   %sl_ov:u64 = load.scalar<u64>(W, 900)
   %sl_set:bool = cmp.ne(%sl_ov, 0)
-  %v2_def:u64 = const.u64(3000000)
+  %v2_def:u64 = const.u64(10000000)
   %v2:u64 = select.scalar(%sl_set, %sl_ov, %v2_def)
   call.direct(t1_ir, S, O, W, X, %v2)
   %t4:u64 = load.scalar<u64>(W, 585)
@@ -9556,7 +9566,7 @@
     store.scalar(W, 771, %t4)
   }
   wave.else {
-    %v6_def:u64 = const.u64(12000000)
+    %v6_def:u64 = const.u64(40000000)
     %v6_ov:u64 = imul(%sl_ov, 4)
     %v6:u64 = select.scalar(%sl_set, %v6_ov, %v6_def)
     call.direct(t1_machine, S, O, H, W, X, %v6)
@@ -9568,8 +9578,11 @@
       %t13:u64 = call.direct(hf_3, 4194304, %t11, 8)
       %t16:u64 = call.direct(hf_0, W, %t13, 4)
       %is_cb19:bool = cmp.eq(%t8, 19)
-      %mc_off:u64 = select.scalar(%is_cb19, 16325, 11132)
-      %mc_len:u64 = select.scalar(%is_cb19, 15, 19)
+      %is_sl3:bool = cmp.eq(%t8, 3)
+      %mc_off0:u64 = select.scalar(%is_sl3, 16496, 11132)
+      %mc_len0:u64 = select.scalar(%is_sl3, 16, 19)
+      %mc_off:u64 = select.scalar(%is_cb19, 16332, %mc_off0)
+      %mc_len:u64 = select.scalar(%is_cb19, 15, %mc_len0)
       call.direct(t1_say, H, W, E, %mc_off, %mc_len, %t8, %t16)
       call.direct(hf_223, W)
     }
@@ -9980,8 +9993,14 @@
           %t136:u64 = load.scalar<u64>(W, 771)
           %v137:u64 = const.u64(1073741824)
           %is_pt:bool = cmp.eq(%t136, 9)
-          %c_off:u64 = select.scalar(%is_pt, 11395, 11710)
-          %c_len:u64 = select.scalar(%is_pt, 17, 18)
+          %is_sl:bool = cmp.eq(%t136, 3)
+          %is_cb:bool = cmp.eq(%t136, 19)
+          %c_off0:u64 = select.scalar(%is_pt, 11395, 11710)
+          %c_len0:u64 = select.scalar(%is_pt, 17, 18)
+          %c_off1:u64 = select.scalar(%is_sl, 16496, %c_off0)
+          %c_len1:u64 = select.scalar(%is_sl, 16, %c_len0)
+          %c_off:u64 = select.scalar(%is_cb, 16332, %c_off1)
+          %c_len:u64 = select.scalar(%is_cb, 15, %c_len1)
           call.direct(t1_say, H, W, E, %c_off, %c_len, %t136, %v137)
         }
       }

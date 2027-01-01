@@ -2335,8 +2335,11 @@ private:
         if (op == "struct.load_field" || op == "enum.payload") return set_all(DVal{fp_def, 0, std::nullopt});  // exact loads
         if (op == "enum.tag" || op == "const.bool" || op == "cmp.eq" || op == "cmp.ne" || op == "cmp.lt" || op == "cmp.le" ||
             op == "cmp.gt" || op == "cmp.ge" || op.starts_with("bit.") || op == "ineg" || op == "cast.zext" || op == "cast.sext" ||
-            op == "cast.trunc" || op == "cast.f32_to_i32_trunc" || op == "cast.f64_to_i64_trunc" || op == "bitcast.f32_u32" ||
-            op == "bitcast.f64_u64" || (op.starts_with("const.") && !fp_def)) {
+            op == "cast.trunc" || op == "cast.f32_to_i32_trunc" || op == "cast.f64_to_i64_trunc" ||
+            op == "cast.f32_to_u64_trunc" || op == "cast.f64_to_u64_trunc" ||
+            op == "bitcast.f32_u32" || op == "bitcast.f64_u64" ||
+            op == "cast.bitcast_f32_to_u32" || op == "cast.bitcast_f64_to_u64" ||
+            (op.starts_with("const.") && !fp_def)) {
             std::optional<int64_t> iv;
             if (op.starts_with("const.") && !a.empty()) iv = int_of(a[0], env);
             return set_all(DVal{false, 0, iv});
@@ -2348,16 +2351,25 @@ private:
             if (x && y) r = mul_ck(*x, *y);
             return set_all(DVal{false, 0, r});
         }
-        if (op == "bitcast.u32_f32" || op == "bitcast.u64_f64" || op == "cast.f32_to_f64" || op == "cast.i32_to_f64" ||
-            op == "cast.bf16_to_f32" || op == "cast.f16_to_f32") {
-            // exact: a reinterpretation, binary16/bf16/binary32 widening, or a 32-bit integer (fits the 53-bit significand)
+        if (op == "bitcast.u32_f32" || op == "bitcast.u64_f64" || op == "cast.bitcast_u32_to_f32" || op == "cast.bitcast_u64_to_f64" ||
+            op == "cast.f32_to_f64" || op == "cast.i32_to_f64" || op == "cast.u32_to_f64" ||
+            op == "cast.bf16_to_f32" || op == "cast.f16_to_f32" ||
+            op == "vec.shuffle" || op == "cast.v8f32_lo_to_v4f64" || op == "cast.v8f32_hi_to_v4f64") {
+            // exact: a reinterpretation, lane permute, binary16/bf16/binary32 widening, or 32-bit integer (fits 53-bit significand)
             auto x = a.empty() ? std::nullopt : val(a[0], env);
-            return set_all(DVal{true, x && x->fp ? x->d : 0, std::nullopt});
+            return set_all(DVal{fp_def, x && x->fp ? x->d : 0, std::nullopt});
         }
-        if (op == "cast.f64_to_f32" || op == "cast.i32_to_f32" || op == "cast.i64_to_f64" || op == "cast.i64_to_f32" ||
-            op == "cast.f32_to_bf16" || op == "cast.f32_to_f16") {  // one rounding to the target format
+        if (op == "cast.f64_to_f32" || op == "cast.i32_to_f32" || op == "cast.u32_to_f32" ||
+            op == "cast.i64_to_f64" || op == "cast.i64_to_f32" || op == "cast.u64_to_f64" || op == "cast.u64_to_f32" ||
+            op == "cast.f32_to_bf16" || op == "cast.f32_to_f16" || op == "cast.v4f64_to_v8f32") {  // one rounding to the target format
             auto x = a.empty() ? std::nullopt : val(a[0], env);
             return set_all(DVal{true, (x && x->fp ? x->d : 0) + 1, std::nullopt});
+        }
+        if (op == "fexp.fast" || op == "flog.fast") {  // bounded minimax polynomial approximation (charged conservatively: +8 roundings)
+            if (!need(1)) return false;
+            auto x = dep(a[0], env);
+            if (!x) return err(std::format("'{}': unknown operand", d.rhs));
+            return set_all(DVal{true, *x + 8, std::nullopt});
         }
         if (op == "fdiv") {  // a / b: one rounding, errors of both operands propagate (relative)
             if (!need(2)) return false;
@@ -4209,7 +4221,7 @@ inline void tier1_machine_binding(const UnitModel& M, const std::map<std::string
         // Phase 4.3: the saturating truncations select with ucomis + cmovae / cmovb (x >= 2^63 / 2^w, !(x >= 1)), and
         // u64 -> f32 ors a sticky bit into the operand before its two-step conversion (round to odd)
         if (d->op == "cast.f64_to_u64_trunc" || d->op == "cast.f32_to_u32_trunc" || d->op == "cast.f32_to_u64_trunc") want_cc.insert({0x3, 0x2});
-        if (d->op == "cast.u64_to_f32") ++ok_or;
+        if (d->op == "cast.u64_to_f32" || d->op == "cast.u64_to_f64") ++ok_or;
         // v0.1.1: branchless IEEE-754 f16/bf16 conversions use cmov{b,ae,z,a} and bit-packing `or`
         if (d->op == "cast.f32_to_bf16") { want_cc.insert(0x7); ++ok_or; }
         if (d->op == "cast.f16_to_f32") { want_cc.insert(0x4); ++ok_or; }
@@ -6368,14 +6380,22 @@ struct Tier2 {
 
     void prove_reductions() {
         size_t reduce_ops = 0;
+        bool has_v8f32_hi_to_v4f64 = false;
         walk(M.wave->body, [&](const Stmt& st, size_t) {
             reduce_ops += st.head.find("reduce.add(") != std::string::npos || st.head.find("tree_reduce(") != std::string::npos ||
                           st.head.find("reduce.max(") != std::string::npos;
+            if (st.head.find("cast.v8f32_hi_to_v4f64(") != std::string::npos) has_v8f32_hi_to_v4f64 = true;
         });
         size_t windows = 0;
         for (size_t i = 0; i < X.size(); ++i) {
             const XInst& x0 = X[i];
             if (!is_vex_op(x0, 3, 1, 0x19) || x0.mem || !x0.has_imm || (x0.imm & 1) != 1) continue;
+            // v0.5.0 (P-4 / M-1): cast.v8f32_hi_to_v4f64 lowers to vextractf128 xmm, ymm, 1; vcvtps2pd ymm, xmm.
+            if (has_v8f32_hi_to_v4f64 && i + 1 < X.size() && X[i + 1].flow == Flow::Seq &&
+                is_vex_op(X[i + 1], 1, 0, 0x5A) && !X[i + 1].mem && X[i + 1].L && X[i + 1].rm == x0.rm) {
+                ++i;
+                continue;
+            }
             Terms T;
             int opaque_id = 1000;
             std::array<std::array<int, 8>, 16> v{};
@@ -6790,7 +6810,7 @@ struct Tier2 {
         if (!M.wave_ssa) return;
         bool ir_sub = false;
         walk(M.wave->body, [&](const Stmt& st, size_t) {
-            if (auto d = parse_def(st.head); d && d->op == "fsub") ir_sub = true;
+            if (auto d = parse_def(st.head); d && (d->op == "fsub" || d->op == "flog.fast")) ir_sub = true;
         });
         size_t subs = 0;
         for (const XInst& x : X) {
@@ -13614,6 +13634,18 @@ inline uint32_t exp_fast(uint32_t bits) {
     const uint32_t e = std::isnan(k) ? 0u : uint32_t(int32_t(k)) << 23;
     return std::bit_cast<uint32_t>(p * std::bit_cast<float>(e + 0x3F800000u));
 }
+// v0.5.0 (P-4/M-1): bit-exact reference for flog.fast(x), matching LogFast in jot_wave_compiler.hpp.
+inline uint32_t log_fast(uint32_t bits) {
+    const uint32_t xi = bits - 0x3F3504F3u;
+    const int32_t ei = int32_t(xi) >> 23;
+    const float m = std::bit_cast<float>(bits - (uint32_t(ei) << 23));
+    const float ef = float(ei);
+    const float y = (m - 1.0f) / (m + 1.0f);
+    const float y2 = y * y;
+    float p = std::bit_cast<float>(0x3E924925u);
+    for (const uint32_t c : {0x3ECCCCCDu, 0x3F2AAAABu, 0x40000000u}) p = std::fma(p, y2, std::bit_cast<float>(c));
+    return std::bit_cast<uint32_t>(std::fma(ef, std::bit_cast<float>(0x3F317218u), p * y));
+}
 
 // v0.4.8 (T-1): thread-local Tier 1 differential step budget override (0 = default limits)
 inline thread_local uint64_t g_hybrid_step_limit = 0;
@@ -13980,10 +14012,49 @@ private:
             }
             return put();
         }
-        if (op == "iadd" && d.type == "v<8,i32>" && a.size() == 2) {
+        if ((op == "iadd" || op == "isub") && (d.type == "v<8,i32>" || d.type == "v<8,u32>") && a.size() == 2) {
             auto x = val(F, a[0]), y = val(F, a[1]);
             if (!x || !y) return false;
-            for (size_t l = 0; l < 8; ++l) put32(r, l, lane32(*x, l) + lane32(*y, l));
+            for (size_t l = 0; l < 8; ++l) {
+                const uint32_t xl = lane32(*x, l), yl = lane32(*y, l);
+                put32(r, l, op == "iadd" ? (xl + yl) : (xl - yl));
+            }
+            return put();
+        }
+        if (d.type == "v<8,f32>" && op == "flog.fast" && a.size() == 1 && !depth_mode) {
+            auto x = val(F, a[0]);
+            if (!x) return false;
+            for (size_t l = 0; l < 8; ++l) put32(r, l, log_fast(lane32(*x, l)));
+            return put();
+        }
+        if ((op == "bit.shl" || op == "bit.shr" || op == "bit.sar") && (d.type == "v<8,u32>" || d.type == "v<8,i32>") && a.size() == 2) {
+            auto x = val(F, a[0]);
+            auto sh = ival(F, a[1]);
+            if (!x || !sh) return false;
+            const unsigned c = unsigned(*sh);
+            for (size_t l = 0; l < 8; ++l) {
+                const uint32_t v = lane32(*x, l);
+                const uint32_t o = c >= 32 ? (op == "bit.sar" ? uint32_t(int32_t(v) >> 31) : 0u)
+                                           : (op == "bit.shl" ? (v << c) : op == "bit.shr" ? (v >> c) : uint32_t(int32_t(v) >> c));
+                put32(r, l, o);
+            }
+            return put();
+        }
+        if (op == "vec.shuffle" && (d.type == "v<8,f32>" || d.type == "v<8,u32>" || d.type == "v<8,i32>") && a.size() == 2) {
+            auto x = val(F, a[0]);
+            auto imm = ival(F, a[1]);
+            if (!x || !imm) return false;
+            for (size_t l = 0; l < 8; ++l) {
+                const size_t s = (l & ~size_t(3)) + size_t((*imm >> (2 * (l & 3))) & 3);
+                put32(r, l, lane32(*x, s));
+            }
+            return put();
+        }
+        if (op == "cast.v4f64_to_v8f32" && d.type == "v<8,f32>" && a.size() == 1 && !depth_mode) {
+            auto lo = val(F, a[0]);
+            if (!lo) return false;
+            for (size_t l = 0; l < 4; ++l) put32(r, l, uint32_t(fbits(float(bitsd(lo->v[l])))));
+            for (size_t l = 4; l < 8; ++l) put32(r, l, 0u);
             return put();
         }
         if (d.type == "v<8,f32>" && (op == "fmax" || op == "fmin" || op == "fexp.fast" || op == "select") && !depth_mode) {
@@ -14896,6 +14967,28 @@ private:
             if (!x) return false;
             if (depth_mode) return bad("'fexp.fast' has no rounding-depth rule");
             return put(IVal{IVal::Int, exp_fast(uint32_t(x->u)), {}, -1});
+        }
+        if (T == "f32" && op == "flog.fast" && a.size() == 1) {
+            auto x = val(F, a[0]);
+            if (!x) return false;
+            if (depth_mode) return bad("'flog.fast' has no rounding-depth rule");
+            return put(IVal{IVal::Int, log_fast(uint32_t(x->u)), {}, -1});
+        }
+        if (T == "v<4,f64>" && op == "vec.shuffle" && a.size() == 2) {
+            auto x = val(F, a[0]);
+            auto imm = I(1);
+            if (!x || !imm) return false;
+            IVal r{IVal::Vec, 0, {}, -1};
+            for (size_t l = 0; l < 4; ++l) r.v[l] = x->v[size_t((*imm >> (2 * l)) & 3)];
+            return put(r);
+        }
+        if (T == "v<4,f64>" && (op == "cast.v8f32_lo_to_v4f64" || op == "cast.v8f32_hi_to_v4f64") && a.size() == 1 && !depth_mode) {
+            auto x = val(F, a[0]);
+            if (!x) return false;
+            IVal r{IVal::Vec, 0, {}, -1};
+            const size_t base = op == "cast.v8f32_hi_to_v4f64" ? 4 : 0;
+            for (size_t l = 0; l < 4; ++l) r.v[l] = dbits(double(bitsf(lane32(*x, base + l))));
+            return put(r);
         }
         if (T == "f32" && op == "cast.i32_to_f32" && a.size() == 1) {
             auto x = I(0);
@@ -15873,7 +15966,7 @@ private:
                 return true;
             }
             // Phase 3.3: the integer and conversion forms of idot.i8x16, reduce.add over v<8,i32> and fexp.fast
-            if ((o == 0xF5 || o == 0xFE) && x.pp == 1) {  // vpmaddwd / vpaddd
+            if ((o == 0xF5 || o == 0xFA || o == 0xFE) && x.pp == 1) {  // vpmaddwd / vpsubd / vpaddd
                 Y b;
                 if (!vld(x, P, b)) return false;
                 const Y& a = y[size_t(x.vvvv)];
@@ -15882,7 +15975,7 @@ private:
                     for (int h = 0; h < 64; h += 32) {
                         const uint32_t u = uint32_t(a[q] >> h), v = uint32_t(b[q] >> h);
                         const uint32_t m = uint32_t(int32_t(int16_t(u)) * int32_t(int16_t(v))) + uint32_t(int32_t(int16_t(u >> 16)) * int32_t(int16_t(v >> 16)));
-                        r[q] |= uint64_t(o == 0xFE ? u + v : m) << h;
+                        r[q] |= uint64_t(o == 0xFE ? u + v : (o == 0xFA ? u - v : m)) << h;
                     }
                 }
                 put(x.reg, r, L);
@@ -15899,12 +15992,17 @@ private:
                 put(x.reg, r, L);
                 return true;
             }
-            if (o == 0x72 && x.pp == 1 && !x.mem && x.digit == 6) {  // vpslld vvvv, rm, imm8
+            if (o == 0x72 && x.pp == 1 && !x.mem && (x.digit == 2 || x.digit == 4 || x.digit == 6)) {  // vpsrld / vpsrad / vpslld vvvv, rm, imm8
                 const Y b = y[size_t(x.rm)];
                 const int c = int(x.imm & 0xFF);
+                auto sh = [&](uint32_t v) -> uint32_t {
+                    if (x.digit == 6) return c < 32 ? (v << c) : 0u;
+                    if (x.digit == 2) return c < 32 ? (v >> c) : 0u;
+                    return c < 32 ? uint32_t(int32_t(v) >> c) : uint32_t(int32_t(v) >> 31);
+                };
                 Y r{};
-                for (size_t q = 0; q < size_t(lanes) && c < 32; ++q) {
-                    r[q] = uint64_t(uint32_t(b[q]) << c) | uint64_t(uint32_t(b[q] >> 32) << c) << 32;
+                for (size_t q = 0; q < size_t(lanes); ++q) {
+                    r[q] = uint64_t(sh(uint32_t(b[q]))) | (uint64_t(sh(uint32_t(b[q] >> 32))) << 32);
                 }
                 put(x.vvvv, r, L);
                 return true;
@@ -16137,6 +16235,19 @@ private:
                 wr(x.reg, x.W ? 64 : 32, x.W ? ref_cvtt_i64(v) : uint64_t(ref_cvtt_i32(v)), true);
                 return true;
             }
+            if (o == 0x5A && (x.pp == 0 || x.pp == 1)) {  // vcvtps2pd / vcvtpd2ps
+                Y b;
+                if (!vld(x, x.pp == 0 ? (L ? 16 : 8) : P, b)) return false;
+                Y r{};
+                if (x.pp == 0) {
+                    for (int q = 0; q < lanes; ++q) r[size_t(q)] = dbits(double(f32(b[size_t(q / 2)], q & 1)));
+                    put(x.reg, r, L);
+                } else {
+                    for (int q = 0; q < lanes; ++q) r[size_t(q / 2)] |= uint64_t(uint32_t(fbits(float(bitsd(b[size_t(q)]))))) << (32 * (q & 1));
+                    put(x.reg, r, false);
+                }
+                return true;
+            }
             if (o == 0x5A && (x.pp == 2 || x.pp == 3)) {  // vcvtss2sd / vcvtsd2ss
                 Y b;
                 if (!vld(x, x.pp == 2 ? 4 : 8, b)) return false;
@@ -16321,6 +16432,25 @@ private:
             const Y r{s[hi], s[hi + 1], 0, 0};
             if (x.mem) return vst(addr(x.m), r, 16);
             put(x.rm, r, false);
+            return true;
+        }
+        if (x.map == 3 && x.opc == 0x04 && x.pp == 1) {  // vpermilps dst, rm, imm8
+            Y b;
+            if (!vld(x, P, b)) return false;
+            Y r{};
+            for (size_t l = 0; l < P / 4; ++l) {
+                const size_t s = (l & ~size_t(3)) + size_t((x.imm >> (2 * (l & 3))) & 3);
+                r[l / 2] |= uint64_t(uint32_t(b[s / 2] >> (32 * (s & 1)))) << (32 * (l & 1));
+            }
+            put(x.reg, r, L);
+            return true;
+        }
+        if (x.map == 3 && x.opc == 0x01 && x.pp == 1 && x.W && L) {  // vpermpd dst, rm, imm8
+            Y b;
+            if (!vld(x, P, b)) return false;
+            Y r{};
+            for (size_t q = 0; q < 4; ++q) r[q] = b[size_t((x.imm >> (2 * q)) & 3)];
+            put(x.reg, r, true);
             return true;
         }
         if (x.map == 3 && x.opc == 0x18 && x.pp == 1) {  // vinsertf128

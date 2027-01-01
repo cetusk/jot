@@ -4706,13 +4706,11 @@
     }
     wave.else {
       %r25:u64 = call.direct(vl_deffind, H, W, X, off, n, u)
-      %c26:bool = cmp.eq(elems, 0)
       %c27:bool = cmp.ne(%r25, 1073741824)
-      %c28:bool = bit.and(%c26, %c27)
       %t29:u64 = bit.shr(%r25, 32)
       %t30:u64 = bit.and(%t29, 255)
       %c31:bool = cmp.eq(%t30, 1)
-      %c32:bool = bit.and(%c28, %c31)
+      %c32:bool = bit.and(%c27, %c31)
       %t33:u64 = bit.shr(%r25, 40)
       %c34:bool = cmp.eq(%t33, 0)
       %c35:bool = bit.and(%c32, %c34)
@@ -4723,24 +4721,43 @@
         %t39:u64 = load.scalar<u64>(W, 196)
         %t40:u64 = load.scalar<u64>(W, 197)
         %r41:u64 = call.direct(vl_heq_t, H, W, %t39, %t40, 10746, 9)
-        %c42:bool = cmp.eq(%r41, 1)
+        %r41_s:u64 = call.direct(vl_heq_t, H, W, %t39, %t40, 23385, 12)
+        %r41_m:u64 = call.direct(vl_heq_t, H, W, %t39, %t40, 23398, 16)
+        %c42_a:bool = cmp.eq(%r41, 1)
+        %c42_b:bool = cmp.eq(%r41_s, 1)
+        %c42_c:bool = cmp.eq(%r41_m, 1)
+        %c42_ab:bool = bit.or(%c42_a, %c42_b)
+        %c42:bool = bit.or(%c42_ab, %c42_c)
         wave.if (%c42) {
           %t43:u64 = load.scalar<u64>(W, 194)
           %t44:u64 = load.scalar<u64>(W, 195)
           %r45:u64 = call.direct(vl_regtype, H, W, %t43, %t44)
-          %c46:bool = cmp.eq(%r45, 3)
+          %c46_a:bool = cmp.eq(%r45, 3)
+          %c46_b:bool = cmp.eq(%r45, 2)
+          %c46_c:bool = cmp.eq(%r45, 1)
+          %c46_ab:bool = bit.or(%c46_a, %c46_b)
+          %c46:bool = bit.or(%c46_ab, %c46_c)
           wave.if (%c46) {
             %t47:u64 = load.scalar<u64>(W, 263)
             %t48:u64 = load.scalar<u64>(W, 264)
-            %r49:u64 = call.direct(vl_pdec, H, W, %t47, %t48)
-            %t50:u64 = load.scalar<u64>(W, 250)
-            %t51:u64 = imul(%r49, %t50)
             %t52:u64 = load.scalar<u64>(W, 261)
             %t53:u64 = load.scalar<u64>(W, 262)
             %r54:u64 = call.direct(vl_esize, H, W, %t52, %t53)
-            %t55:u64 = imul(%t51, %r54)
-            %r56:u64 = call.direct(sb_const, W, X, %t55)
-            store.scalar(W, 425, %r56)
+            %c54_ok:bool = cmp.ne(%r54, 0)
+            %r54_sm:u64 = call.direct(se_simple, H, W, %t47, %t48)
+            %c54_sm:bool = cmp.eq(%r54_sm, 1)
+            %c54_go:bool = bit.and(%c54_ok, %c54_sm)
+            wave.if (%c54_go) {
+              %r55_v:u64 = call.direct(se_val, H, W, X, %t47, %t48, u)
+              %c55_el:bool = cmp.eq(elems, 1)
+              wave.if (%c55_el) {
+                store.scalar(W, 425, %r55_v)
+              }
+              wave.else {
+                %r56:u64 = call.direct(sb_mulc, W, X, %r55_v, %r54)
+                store.scalar(W, 425, %r56)
+              }
+            }
           }
         }
       }

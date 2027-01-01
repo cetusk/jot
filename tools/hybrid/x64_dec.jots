@@ -675,29 +675,36 @@
       wave.cond(%c21)
       %r22:u64 = call.direct(xd_one, S, W, %t16)
       %c25:bool = call.direct(hf_380, W)
-      %c26:bool = call.direct(hf_35, %r22, 0, %c25)
-      wave.if (%c26) {
+      wave.if (%c25) {
         store.scalar(W, 469, 1)
-        %t27:u64 = load.scalar<u64>(W, 556)
-        %r28:u64 = call.direct(hx_dbeg, W, 1, 6369, 10, %t27)
-        %c29:bool = cmp.eq(%r28, 1)
-        wave.if (%c29) {
-          call.direct(hx_mlit, W, E, 6379, 67)
-          %t32:u64 = load.scalar<u64>(W, 556)
-          %t33:u64 = call.direct(hf_86, W, %t32)
-          %t36:u64 = call.direct(hf_24, S, %t33)
-          call.direct(hx_mhex, W, E, %t36)
-          call.direct(hx_mlit, W, E, 2016, 1)
-          call.direct(hx_dend, W)
-        }
+        %t27_lim:u64 = load.scalar<u64>(W, 556)
+        call.direct(hx_diag1, W, E, 1, 16512, 14, %t27_lim, 16526, 65)
       }
       wave.else {
-        %t41:u64 = call.direct(hf_130, W)
-        %t44:u64 = call.direct(hf_281, W)
-        call.direct(hf_1, W, 2490368, %t44, %t41)
-        %t48:u64 = call.direct(hf_130, W)
-        store.scalar(W, 468, %t48)
-        call.direct(hf_610, W, %r22)
+        %c26:bool = cmp.eq(%r22, 0)
+        wave.if (%c26) {
+          store.scalar(W, 469, 1)
+          %t27:u64 = load.scalar<u64>(W, 556)
+          %r28:u64 = call.direct(hx_dbeg, W, 1, 6369, 10, %t27)
+          %c29:bool = cmp.eq(%r28, 1)
+          wave.if (%c29) {
+            call.direct(hx_mlit, W, E, 6379, 67)
+            %t32:u64 = load.scalar<u64>(W, 556)
+            %t33:u64 = call.direct(hf_86, W, %t32)
+            %t36:u64 = call.direct(hf_24, S, %t33)
+            call.direct(hx_mhex, W, E, %t36)
+            call.direct(hx_mlit, W, E, 2016, 1)
+            call.direct(hx_dend, W)
+          }
+        }
+        wave.else {
+          %t41:u64 = call.direct(hf_130, W)
+          %t44:u64 = call.direct(hf_281, W)
+          call.direct(hf_1, W, 2490368, %t44, %t41)
+          %t48:u64 = call.direct(hf_130, W)
+          store.scalar(W, 468, %t48)
+          call.direct(hf_610, W, %r22)
+        }
       }
       %w51:u64 = iadd(%w15, 1)
       wave.yield(%w51)

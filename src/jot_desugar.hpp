@@ -68,6 +68,46 @@ inline std::string join_lines(const std::vector<std::string>& lines) {
     return out;
 }
 
+inline std::string escape_utf8_in_strings(std::string_view line) {
+    bool has_hi = false;
+    for (char c : line) {
+        if (static_cast<unsigned char>(c) >= 0x80u) { has_hi = true; break; }
+    }
+    if (!has_hi) return std::string(line);
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(line.size() + 16);
+    bool in_str = false;
+    bool esc = false;
+    for (size_t i = 0; i < line.size(); ++i) {
+        const char c = line[i];
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (in_str) {
+            if (esc) {
+                out.push_back(c);
+                esc = false;
+            } else if (c == '\\') {
+                out.push_back(c);
+                esc = true;
+            } else if (c == '"') {
+                out.push_back(c);
+                in_str = false;
+            } else if (u >= 0x80u) {
+                out.push_back('\\');
+                out.push_back('x');
+                out.push_back(kHex[(u >> 4) & 0xFu]);
+                out.push_back(kHex[u & 0xFu]);
+            } else {
+                out.push_back(c);
+            }
+        } else {
+            if (c == '"') in_str = true;
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
 inline std::string strip_line_comment(std::string_view line) {
     bool in_str = false;
     bool esc = false;
@@ -485,12 +525,14 @@ inline uint64_t type_elem_bytes(std::string_view ty) {
     return 8;
 }
 
-inline void resolve_auto_stack_bounds(std::vector<std::string>& lines) {
+inline void resolve_auto_stack_bounds(std::vector<std::string>& lines,
+                                      const std::unordered_map<std::string, uint64_t>* ext_bounds = nullptr) {
     struct FnInfo {
         std::string name;
         size_t start_line = 0;
         size_t end_line = 0;
         uint64_t local_bytes = 0;
+        uint64_t explicit_bound = 0;
         uint64_t stmt_count = 0;
         std::vector<std::string> callees;
     };
@@ -540,6 +582,15 @@ inline void resolve_auto_stack_bounds(std::vector<std::string>& lines) {
                         }
                     }
                 }
+                if (auto sb = lt.find("proof.stack_bound("); sb != std::string_view::npos) {
+                    const size_t rp = lt.find(')', sb + 18);
+                    if (rp != std::string_view::npos) {
+                        uint64_t eb = 0;
+                        if (parse_u64_token(lt.substr(sb + 18, rp - (sb + 18)), eb) && eb > 0) {
+                            fi.explicit_bound = std::max(fi.explicit_bound, eb);
+                        }
+                    }
+                }
                 if (auto cd = lt.find("call.direct("); cd != std::string_view::npos) {
                     size_t cs = cd + 12;
                     while (cs < lt.size() && (lt[cs] == ' ' || lt[cs] == '\t')) ++cs;
@@ -562,7 +613,7 @@ inline void resolve_auto_stack_bounds(std::vector<std::string>& lines) {
     for (size_t i = 0; i < fns.size(); ++i) {
         const uint64_t spill = std::min<uint64_t>(512, 128 + fns[i].stmt_count * 16);
         const uint64_t base = fns[i].local_bytes + spill;
-        total[i] = std::clamp<uint64_t>((base + 63u) & ~uint64_t(63u), 128, 65536);
+        total[i] = std::max(fns[i].explicit_bound, std::clamp<uint64_t>((base + 63u) & ~uint64_t(63u), 128, 65536));
     }
     for (size_t iter = 0; iter < fns.size() + 1; ++iter) {
         bool changed = false;
@@ -571,6 +622,12 @@ inline void resolve_auto_stack_bounds(std::vector<std::string>& lines) {
             for (const auto& cal : fns[i].callees) {
                 if (auto it = fn_idx.find(cal); it != fn_idx.end()) {
                     max_cal = std::max(max_cal, total[it->second]);
+                } else if (ext_bounds) {
+                    if (auto eit = ext_bounds->find(cal); eit != ext_bounds->end()) {
+                        max_cal = std::max(max_cal, eit->second);
+                    } else {
+                        max_cal = std::max<uint64_t>(max_cal, 256);
+                    }
                 } else {
                     max_cal = std::max<uint64_t>(max_cal, 256);
                 }
@@ -628,19 +685,43 @@ inline bool needs_desugar(std::string_view src) {
         if (q < src.size() && src[q] != '%') return true;
         p += 13;
     }
+    if (src.find("utf8(\"") != std::string_view::npos) {
+        for (char c : src) {
+            if (static_cast<unsigned char>(c) >= 0x80u) return true;
+        }
+    }
     return false;
 }
 
 struct SugarDecls {
     std::unordered_map<std::string, std::string> scalars;
     std::unordered_map<std::string, std::string> dotted;
-    bool empty() const { return scalars.empty() && dotted.empty(); }
+    std::unordered_map<std::string, uint64_t> fn_stack_bounds;
+    bool empty() const { return scalars.empty() && dotted.empty() && fn_stack_bounds.empty(); }
 };
 
 inline void collect_sugar_decls(std::string_view src, SugarDecls& out) {
     using namespace detail;
-    if (!needs_desugar(src)) return;
     std::vector<std::string> lines = split_lines_keep(src);
+    {
+        // Always collect imported @fn proof.stack_bound(N) for transitive proof.stack_bound(auto) resolution.
+        std::string cur_fn;
+        for (const std::string& raw_line : lines) {
+            const std::string_view tr = trim_sv(raw_line);
+            if (tr.starts_with("@fn ")) {
+                const size_t lp = tr.find('(', 4);
+                cur_fn = (lp != std::string_view::npos) ? std::string(trim_sv(tr.substr(4, lp - 4))) : std::string();
+            } else if (!cur_fn.empty() && tr.starts_with("proof.stack_bound(")) {
+                const size_t rp = tr.find(')', 18);
+                uint64_t sb = 0;
+                if (rp != std::string_view::npos && parse_u64_token(tr.substr(18, rp - 18), sb) && sb > 0) {
+                    out.fn_stack_bounds[cur_fn] = std::max(out.fn_stack_bounds[cur_fn], sb);
+                }
+                cur_fn.clear();
+            }
+        }
+    }
+    if (!needs_desugar(src)) return;
     for (std::string& line : lines) {
         line = strip_line_comment(line);
         const std::string_view tr = trim_sv(line);
@@ -749,9 +830,9 @@ inline std::string desugar_jots_with_decls(std::string_view src, const SugarDecl
     std::unordered_map<std::string, std::string> scalars = inherited.scalars;
     std::unordered_map<std::string, std::string> dotted = inherited.dotted;
 
-    // Pass 1 & 2: strip // comments, collect @const scalar / @layout / @enum / @slice / @const f32|f64 tables
+    // Pass 1 & 2: strip // comments, escape raw non-ASCII UTF-8 inside "...", collect @const/@layout/@enum/@slice
     for (std::string& line : lines) {
-        line = strip_line_comment(line);
+        line = escape_utf8_in_strings(strip_line_comment(line));
         const std::string_view tr = trim_sv(line);
         if (tr.starts_with("@const u64 ") || tr.starts_with("@const u32 ")) {
             const size_t eq = tr.find('=');
@@ -1074,8 +1155,8 @@ inline std::string desugar_jots_with_decls(std::string_view src, const SugarDecl
                                 out.push_back(std::format("{}{}:{} = const.{}({})", ind, res_name, ty_sv, ty_sv, lit));
                             } else if (is_fp) {
                                 const std::string zt = std::format("%__ev{}", tmp_id++);
-                                out.push_back(std::format("{}{}:{} = const.{}(0.0)", ind, zt, ty_sv, ty_sv));
-                                out.push_back(std::format("{}{}:{} = fadd({}, {})", ind, res_name, ty_sv, final_val, zt));
+                                out.push_back(std::format("{}{}:{} = const.{}(1.0)", ind, zt, ty_sv, ty_sv));
+                                out.push_back(std::format("{}{}:{} = fmul({}, {})", ind, res_name, ty_sv, final_val, zt));
                             } else {
                                 out.push_back(std::format("{}{}:{} = iadd({}, 0)", ind, res_name, ty_sv, final_val));
                             }
@@ -1091,7 +1172,7 @@ inline std::string desugar_jots_with_decls(std::string_view src, const SugarDecl
     }
 
     // Pass 5: resolve `proof.stack_bound(auto)`
-    resolve_auto_stack_bounds(lines);
+    resolve_auto_stack_bounds(lines, &inherited.fn_stack_bounds);
 
     return join_lines(lines);
 }

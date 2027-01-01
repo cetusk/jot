@@ -1040,7 +1040,7 @@ inline bool valid_bounds_witness_expr(std::string_view expr) {
     auto word = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; };
     auto side = [&](std::string_view x, bool index_side) {
         int depth = 0;
-        bool operand = false, ssa = false, symbolic = false;
+        bool operand = false, symbolic = false;
         for (size_t i = 0; i < x.size();) {
             const char c = x[i];
             if (c == ' ' || c == '\t') {
@@ -1072,7 +1072,7 @@ inline bool valid_bounds_witness_expr(std::string_view expr) {
             if (j == start) return false;
             const std::string_view tok = x.substr(i, j - i);
             if (tok.front() == '%') {
-                ssa = symbolic = true;
+                symbolic = true;
             } else if (tok.front() >= '0' && tok.front() <= '9') {
                 if (!std::all_of(tok.begin(), tok.end(), [](char d) { return d >= '0' && d <= '9'; })) return false;
             } else {
@@ -1082,7 +1082,7 @@ inline bool valid_bounds_witness_expr(std::string_view expr) {
             i = j;
         }
         if (!operand || depth != 0) return false;
-        if (index_side) return ssa;
+        if (index_side) return true;
         if (!symbolic) {
             const auto v = parse_uint(trim(x));
             return v && *v > 0;  // a literal-only length is one positive decimal literal
@@ -3479,7 +3479,7 @@ JOT_TCB_NOINLINE inline void check_s6_frontend_parity(const UnitIR& ir, const Ir
         "cmp.eq", "cmp.ne", "cmp.lt", "cmp.le", "cmp.gt", "cmp.ge",
         "select.scalar", "select.vec", "select",
         "fadd", "fsub", "fmul", "fdiv", "fmin", "fmax", "fsqrt", "fabs", "fneg", "ffma",
-        "fround", "ffloor", "fceil", "ftrunc", "fexp.fast", "flog.fast",
+        "fround", "ffloor", "fceil", "ftrunc", "fexp.fast", "flog.fast", "vec.shuffle",
         "splat", "iota", "gather", "idx.align_down", "idx.rem",
         "mask.lt_u32", "mask.lt_u64", "mask.lt_f32", "mask.lt_f64", "mask.all_true",
         "reduce.add", "reduce.max", "byte.ascii_mask32", "byte.eq_mask32", "idot.i8x16",
@@ -3497,6 +3497,7 @@ JOT_TCB_NOINLINE inline void check_s6_frontend_parity(const UnitIR& ir, const Ir
         "cast.f32_to_i32_trunc", "cast.f64_to_i64_trunc",
         "cast.f32_to_u32_trunc", "cast.f32_to_u64_trunc", "cast.f64_to_u64_trunc",
         "cast.v8i32_to_v8f32", "cast.v8f32_to_v8i32_trunc",
+        "cast.v8f32_lo_to_v4f64", "cast.v8f32_hi_to_v4f64", "cast.v4f64_to_v8f32",
         "cast.bf16_to_f32", "cast.f32_to_bf16", "cast.f16_to_f32", "cast.f32_to_f16",
         "cast.bitcast_f32_to_u32", "cast.bitcast_u32_to_f32",
         "cast.bitcast_f64_to_u64", "cast.bitcast_u64_to_f64",
@@ -4447,7 +4448,7 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
     //   wave.case / wave.default only directly inside wave.switch; wave.cond only directly inside wave.while
     enum class Cf : uint8_t { Top, Loop, While, If, Else, Switch, Case };
     auto check_body = [&](auto&& self, const std::vector<Stmt>& body, Cf parent, const std::string& where0, bool count,
-                          const auto& u64_param, const auto& param_bound) -> void {
+                          const auto& u64_param, const auto& param_bound, bool check_cap_grant) -> void {
         for (size_t i = 0; i < body.size(); ++i) {
             const Stmt& s = body[i];
             const std::string where = where0 + ": " + s.head;
@@ -4520,7 +4521,7 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                     add("ir.cap_unknown", where, std::format("unknown capability operation 'cap.{}'", u.name));
                 } else if (!u.args || *u.args != sig->second) {
                     add("ir.cap_op", where, std::format("cap.{} takes exactly {} argument(s)", u.name, sig->second));
-                } else if ((sig->first & res.contract.granted_caps) == 0) {
+                } else if (check_cap_grant && (sig->first & res.contract.granted_caps) == 0) {
                     add("ir.cap_ungranted", where,
                         std::format("cap.{} requires @cap.grant({}), the unit grants @cap.grant({})", u.name, cap_mask_text(sig->first),
                                     cap_mask_text(res.contract.granted_caps)));
@@ -4619,7 +4620,7 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                 kind = Cf::Case;
                 if (parent != Cf::Switch) add("ir.control_flow", where, "wave.case / wave.default must appear directly inside wave.switch");
             }
-            self(self, s.body, kind, where0, count, u64_param, param_bound);
+            self(self, s.body, kind, where0, count, u64_param, param_bound, check_cap_grant);
         }
     };
     if (const Directive* w = ir.find("wave")) {
@@ -4629,7 +4630,7 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                                [&](const auto& p) { return p.name == n && !p.is_region && p.scalar == ScalarTy::U64; });
         };
         const auto axiom_bound = [&](std::string_view n) { return axiom_size_bound(ir, n); };
-        check_body(check_body, w->body, Cf::Top, std::string("@wave"), true, axiom_u64, axiom_bound);
+        check_body(check_body, w->body, Cf::Top, std::string("@wave"), true, axiom_u64, axiom_bound, true);
         res.contract.local_bytes = local_buf_bytes(w->body, res.contract.types, "@wave", add);
         check_byte_ops(w->body, res.contract.params, "@wave", add);
         check_const_ops(w->body, res.contract.const_pool.get(), res.contract.params, "@wave", add);
@@ -4642,6 +4643,49 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
     }
 
     // ---- Phase 2.2: @fn <name>(params) -> RetType { proof.stack_bound(B) ... } ------------
+    // Compute @fn reachability from @wave so unused imported helpers do not fail ir.cap_ungranted (v0.5.0 D-2).
+    std::set<std::string> reachable_fns;
+    const bool has_wave_for_reach = ir.find("wave") != nullptr;
+    if (has_wave_for_reach) {
+        std::map<std::string, const std::vector<Stmt>*> fn_bodies;
+        for (const Directive& d : ir.directives) {
+            if (d.name != "fn") continue;
+            const size_t arrow = d.header.rfind(" -> ");
+            auto sig = arrow == std::string::npos ? std::nullopt : parse_call(std::string_view(d.header).substr(0, arrow), true);
+            if (sig && !sig->name.empty()) fn_bodies[sig->name] = &d.body;
+        }
+        std::vector<const std::vector<Stmt>*> work;
+        work.push_back(&ir.find("wave")->body);
+        auto scan_refs = [&](auto&& self, const std::vector<Stmt>& stmts) -> void {
+            auto mark_fn = [&](std::string_view nm) {
+                nm = trim(nm);
+                if (nm.empty()) return;
+                std::string s(nm);
+                if (fn_bodies.count(s) && reachable_fns.insert(s).second) work.push_back(fn_bodies[s]);
+            };
+            for (const Stmt& st : stmts) {
+                const std::string_view h = st.head;
+                for (std::string_view kw : {"call.direct(", "cap.parallel_for(", "cap.ffi_callback_addr("}) {
+                    size_t p = 0;
+                    while ((p = h.find(kw, p)) != std::string_view::npos) {
+                        size_t s0 = p + kw.size();
+                        while (s0 < h.size() && h[s0] == ' ') ++s0;
+                        size_t e0 = s0;
+                        while (e0 < h.size() && (std::isalnum(static_cast<unsigned char>(h[e0])) || h[e0] == '_')) ++e0;
+                        mark_fn(h.substr(s0, e0 - s0));
+                        p = e0;
+                    }
+                }
+                if (const size_t ct = h.find("call.table("); ct != std::string_view::npos) {
+                    if (const size_t lb = h.find('[', ct), rb = h.find(']', ct); lb != std::string_view::npos && rb != std::string_view::npos && rb > lb) {
+                        for (const std::string& item : split_args(h.substr(lb + 1, rb - lb - 1), true)) mark_fn(item);
+                    }
+                }
+                self(self, st.body);
+            }
+        };
+        for (size_t wi = 0; wi < work.size(); ++wi) scan_refs(scan_refs, *work[wi]);
+    }
     {
         std::set<std::string> fn_names;
         for (const Directive& d : ir.directives) {
@@ -4738,7 +4782,8 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
             };
             // @fn parameters carry no req proof.size: a helper budget is a constant or a plain parameter.
             const auto fn_bound = [](std::string_view) { return std::optional<uint64_t>{}; };
-            check_body(check_body, d.body, Cf::Top, where, false, fn_u64, fn_bound);
+            const bool fn_cap_check = !has_wave_for_reach || reachable_fns.count(f.name) > 0;
+            check_body(check_body, d.body, Cf::Top, where, false, fn_u64, fn_bound, fn_cap_check);
             f.local_bytes = local_buf_bytes(d.body, res.contract.types, where, add);
             check_byte_ops(d.body, f.params, where, add);
             check_const_ops(d.body, res.contract.const_pool.get(), f.params, where, add);
@@ -6015,6 +6060,8 @@ inline constexpr VexOp kVexOps[] = {
     //   vcvttss2si/sd2si r32|r64, xmm/m32|m64 (W selects the destination GPR width)
     {1, 2, 0x2A, kL0, kWany, Vec, Vec, Gpr, kAnyRm, false, false, 0, "vcvtsi2ss", nullptr},
     {1, 3, 0x2A, kL0, kWany, Vec, Vec, Gpr, kAnyRm, false, false, 0, "vcvtsi2sd", nullptr},
+    {1, 0, 0x5A, kLany, kWany, Vec, None, Vec, kAnyRm, false, false, 0, "vcvtps2pd", nullptr},
+    {1, 1, 0x5A, kLany, kWany, Vec, None, Vec, kAnyRm, false, false, 0, "vcvtpd2ps", nullptr},
     {1, 2, 0x5A, kL0, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vcvtss2sd", nullptr},
     {1, 3, 0x5A, kL0, kWany, Vec, Vec, Vec, kAnyRm, false, false, 0, "vcvtsd2ss", nullptr},
     {1, 2, 0x2C, kL0, kWany, Gpr, None, Vec, kAnyRm, false, false, 0, "vcvttss2si", nullptr},

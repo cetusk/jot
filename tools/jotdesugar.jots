@@ -206,6 +206,8 @@
   call.direct(ds_w64, S, 1605640, 0)
   call.direct(ds_w64, S, 1605648, 0)
   call.direct(ds_w64, S, 1605656, 0)
+  call.direct(ds_w64, S, 1648000, 0)
+  call.direct(ds_w64, S, 1648008, 0)
   call.direct(ds_w64, S, 2900000, 0)
   call.direct(ds_w64, S, 2900008, 0)
   call.direct(ds_w64, S, 2900016, 0)

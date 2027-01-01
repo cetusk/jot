@@ -690,6 +690,11 @@
     %t80:u64 = call.direct(hf_12, %t78)
     %t81:u64 = bit.and(%t75, 255)
     %t84:u64 = call.direct(hf_7, %t75)
+    %c_test_jb0:bool = call.direct(hf_6, %t81, 1, %t84, 8)
+    %c_test_jb:bool = call.direct(hf_19, %c_test_jb0, %t24, 2)
+    wave.if (%c_test_jb) {
+      store.scalar(W, 796, 1)
+    }
     %c86:bool = call.direct(hf_6, %t81, 1, %t84, 7)
     wave.if (%c86) {
       %r87:u64 = call.direct(t3_loc, W, %t22)

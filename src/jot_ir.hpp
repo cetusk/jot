@@ -1013,8 +1013,11 @@ struct ImportLoader {
             const auto text = read_source(file);
             if (!text) return fail_at(d, std::format("ir.import_not_found: {}: @import {}: {}", from, d.header, text.error()));
 #ifndef JOT_GENESIS_ONLY
-            const std::string child_ds = !shared_sugar.empty() ? desugar::desugar_jots_with_decls(*text, shared_sugar) : std::string();
-            auto child = parse_jots(!shared_sugar.empty() ? std::string_view(child_ds) : std::string_view(*text));
+            const bool do_child_ds = !shared_sugar.empty() || desugar::needs_desugar(*text);
+            const std::string child_ds = do_child_ds ? desugar::desugar_jots_with_decls(*text, shared_sugar) : std::string();
+            const std::string_view child_sv = do_child_ds ? std::string_view(child_ds) : std::string_view(*text);
+            if (child_sv.find_first_not_of(" \t\r\n") == std::string_view::npos) continue;  // const/enum/layout/slice-only imported file
+            auto child = parse_jots(child_sv);
 #else
             auto child = parse_jots(*text);
 #endif
@@ -1093,8 +1096,9 @@ inline std::expected<UnitIR, ParseError> load_jots_with_imports(const std::files
             ir_detail::ImportLoader::collect_imported_sugar(canon_root, *text, imported_sugar, visited);
         }
     }
-    const std::string ds_root = !imported_sugar.empty() ? desugar::desugar_jots_with_decls(*text, imported_sugar) : std::string();
-    auto ir = parse_jots(!imported_sugar.empty() ? std::string_view(ds_root) : std::string_view(*text));
+    const bool do_root_ds = !imported_sugar.empty() || desugar::needs_desugar(*text);
+    const std::string ds_root = do_root_ds ? desugar::desugar_jots_with_decls(*text, imported_sugar) : std::string();
+    auto ir = parse_jots(do_root_ds ? std::string_view(ds_root) : std::string_view(*text));
 #else
     auto ir = parse_jots(*text);
 #endif

@@ -676,7 +676,7 @@
   %t23:bool = bit.or(%t22, %text)
   call.direct(need_4, Work, %t23)
   %t24:u64 = isub(%bytes, 1)
-  %t25:bool = cmp.lt(%t24, 65536)
+  %t25:bool = cmp.lt(%t24, 262144)
   call.direct(need_4, Work, %t25)
   %t26:u64 = iadd(%at, %bytes)
   %next:u64 = call.direct(align_up_8, %t26)
@@ -1484,6 +1484,10 @@
   %t11:u64 = load.scalar<u64>(Work, 32)
   %t12:bool = cmp.eq(%t11, 0)
   %t13:bool = bit.or(%t10, %t12)
+  %t13_bad:bool = bit.xor(%t13, 1)
+  wave.if (%t13_bad) {
+    store.scalar(Work, 121176, 1)
+  }
   call.direct(need_5, Work, %t13)
   %t15:bool = cmp.gt(%t9, 1)
   %t16:u64 = load.scalar<u64>(Work, 4099)

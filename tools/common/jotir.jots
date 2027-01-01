@@ -2618,7 +2618,9 @@
     wave.else {
       %t83:u64 = load.scalar<u64>(W, 74)
       %c84:bool = cmp.eq(%t83, %t1)
-      wave.if (%c84) {
+      %c84_rt:bool = cmp.eq(fid, 0)
+      %c84_e:bool = bit.and(%c84, %c84_rt)
+      wave.if (%c84_e) {
         %r85:u64 = call.direct(jc_perr, H, W, E, 0, 0)
         %c86:bool = cmp.eq(%r85, 1)
         wave.if (%c86) {

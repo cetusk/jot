@@ -907,6 +907,14 @@ public:
         b_.inst(std::format("vpslld ymm{}, ymm{}, {}", d, s, imm));
         b_.vex(1, 1, false, true, 0x72, 6, d, RM::r(s), imm);
     }
+    void vpsrld_imm(uint8_t d, uint8_t s, uint8_t imm) {  // VEX.256.66.0F.WIG 72 /2 ib (vvvv = destination)
+        b_.inst(std::format("vpsrld ymm{}, ymm{}, {}", d, s, imm));
+        b_.vex(1, 1, false, true, 0x72, 2, d, RM::r(s), imm);
+    }
+    void vpsrad_imm(uint8_t d, uint8_t s, uint8_t imm) {  // VEX.256.66.0F.WIG 72 /4 ib (vvvv = destination)
+        b_.inst(std::format("vpsrad ymm{}, ymm{}, {}", d, s, imm));
+        b_.vex(1, 1, false, true, 0x72, 4, d, RM::r(s), imm);
+    }
     void vcvtdq2ps(uint8_t d, uint8_t s) {  // VEX.256.0F.WIG 5B /r
         b_.inst(std::format("vcvtdq2ps ymm{}, ymm{}", d, s));
         b_.vex(1, 0, false, true, 0x5B, d, 0, RM::r(s));
@@ -915,9 +923,29 @@ public:
         b_.inst(std::format("vcvttps2dq ymm{}, ymm{}", d, s));
         b_.vex(1, 2, false, true, 0x5B, d, 0, RM::r(s));
     }
-    void vpshufd(uint8_t d, uint8_t s, uint8_t imm) {  // VEX.128.66.0F.WIG 70 /r ib
-        b_.inst(std::format("vpshufd xmm{}, xmm{}, 0x{:02x}", d, s, imm));
-        b_.vex(1, 1, false, false, 0x70, d, 0, RM::r(s), imm);
+    void vcvtps2pd(uint8_t d, uint8_t s) {  // VEX.256.0F.WIG 5A /r (ymm <- xmm)
+        b_.inst(std::format("vcvtps2pd ymm{}, xmm{}", d, s));
+        b_.vex(1, 0, false, true, 0x5A, d, 0, RM::r(s));
+    }
+    void vcvtpd2ps(uint8_t d, uint8_t s) {  // VEX.256.66.0F.WIG 5A /r (xmm <- ymm)
+        b_.inst(std::format("vcvtpd2ps xmm{}, ymm{}", d, s));
+        b_.vex(1, 1, false, true, 0x5A, d, 0, RM::r(s));
+    }
+    void vpshufd(uint8_t d, uint8_t s, uint8_t imm, bool l = false) {  // VEX.128/256.66.0F.WIG 70 /r ib
+        b_.inst(std::format("vpshufd {}, {}, 0x{:02x}", x64::vname(d, l), x64::vname(s, l), imm));
+        b_.vex(1, 1, false, l, 0x70, d, 0, RM::r(s), imm);
+    }
+    void vpermilps_imm(uint8_t d, uint8_t s, uint8_t imm) {  // VEX.256.66.0F3A.W0 04 /r ib
+        b_.inst(std::format("vpermilps ymm{}, ymm{}, 0x{:02x}", d, s, imm));
+        b_.vex(3, 1, false, true, 0x04, d, 0, RM::r(s), imm);
+    }
+    void vpermpd_imm(uint8_t d, uint8_t s, uint8_t imm) {  // VEX.256.66.0F3A.W1 01 /r ib
+        b_.inst(std::format("vpermpd ymm{}, ymm{}, 0x{:02x}", d, s, imm));
+        b_.vex(3, 1, true, true, 0x01, d, 0, RM::r(s), imm);
+    }
+    void vinsertf128(uint8_t d, uint8_t a, uint8_t b, uint8_t imm) {  // VEX.256.66.0F3A.W0 18 /r ib
+        b_.inst(std::format("vinsertf128 ymm{}, ymm{}, xmm{}, {}", d, a, b, imm));
+        b_.vex(3, 1, false, true, 0x18, d, a, RM::r(b), imm);
     }
     void vextracti128(uint8_t dst_xmm, uint8_t src_ymm, uint8_t imm) {  // VEX.256.66.0F3A.W0 39 /r ib
         b_.inst(std::format("vextracti128 xmm{}, ymm{}, {}", dst_xmm, src_ymm, imm));
