@@ -442,7 +442,7 @@
 }
 
 @fn spv_parse_f32_lit(Src:region<u8,65536>, pos:u64, len:u64) -> u64 {
-  proof.stack_bound(1024)
+  proof.stack_bound(2048)
   %Tmp:local_mut<u8,64> = local.buf<u8,64>()
   %OutF:local_mut<u64,2> = local.buf<u64,2>()
   %z8:u8 = const.u8(0)

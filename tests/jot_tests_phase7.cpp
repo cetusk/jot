@@ -3677,7 +3677,7 @@ static void test_phase_7_27_v042() {
         const std::string raw = read_text(os_elf);
         const auto sha = jot::to_hex(jot::sha256(std::span<const uint8_t>(
             reinterpret_cast<const uint8_t*>(raw.data()), raw.size())));
-        check(sha == "2599959e4ff2ecb5a475da786a877068de2c3c58b60d39866ecde775367168aa",
+        check(sha == "32ed731db5ca2768d626485d098a7fd3ea7390cf042b0a07267f838749d0f8fc",
               "v0.4.2 jot_os_pure.elf SHA-256 drifted: " + sha);
         ++passed;
     }
@@ -4146,7 +4146,7 @@ static void test_phase_7_30_v045() {
         std::ifstream f(os_elf, std::ios::binary);
         std::vector<uint8_t> raw((std::istreambuf_iterator<char>(f)), {});
         const auto sha = to_hex(sha256(std::span<const uint8_t>(raw.data(), raw.size())));
-        check(sha == "2599959e4ff2ecb5a475da786a877068de2c3c58b60d39866ecde775367168aa",
+        check(sha == "32ed731db5ca2768d626485d098a7fd3ea7390cf042b0a07267f838749d0f8fc",
               "v0.4.5 jot_os_pure.elf SHA-256 drifted: " + sha);
         ++passed;
     }

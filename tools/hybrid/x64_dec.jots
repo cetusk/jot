@@ -84,7 +84,22 @@
     wave.yield(%w27)
   }
   %t28:u64 = load.scalar<u64>(W, 537)
-  wave.return(%t28)
+  %c_nf:bool = cmp.eq(%t28, 1073741824)
+  wave.if (%c_nf) -> (%r_ext:u64) {
+    %e0:bool = cmp.eq(key, 5892)
+    %e1:bool = cmp.eq(key, 5889)
+    %e2:bool = cmp.eq(key, 4442)
+    %e3:bool = cmp.eq(key, 5466)
+    %s3:u64 = select.scalar(%e3, 13614, 1073741824)
+    %s2:u64 = select.scalar(%e2, 13606, %s3)
+    %s1:u64 = select.scalar(%e1, 13598, %s2)
+    %s0:u64 = select.scalar(%e0, 13590, %s1)
+    wave.yield(%s0)
+  }
+  wave.else {
+    wave.yield(%t28)
+  }
+  wave.return(%r_ext)
 }
 @fn xd_mem(S:region_mut<u8,4194304>, W:region_mut<u64,8388608>) -> void {
   proof.stack_bound(1088)

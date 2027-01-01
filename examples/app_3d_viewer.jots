@@ -188,7 +188,7 @@
   wave.return(%r)
 }
 @fn v3d_param(S:region<u8,N>, N:u64, from:u64, end:u64, dflt:u64, allow:u64, P:region_mut<f64,8>) -> u64 {
-  proof.stack_bound(1024)
+  proof.stack_bound(2048)
   %lit0:f64 = const.f64(-89.0)
   %lit1:f64 = const.f64(-36000.0)
   %lit2:f64 = const.f64(20.0)

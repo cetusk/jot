@@ -51,7 +51,7 @@
   wave.return(%a3)
 }
 @fn lg_line(L:region<u8,N>, N:u64, len:u64, K:region<u8,M>, M:u64, R:region_mut<u64,2>) -> u64 {
-  proof.stack_bound(1024)
+  proof.stack_bound(2048)
   %z:u64 = const.u64(0)
   %none:u64 = const.u64(18446744073709551615)
   %lm1:u64 = isub(len, 1)
