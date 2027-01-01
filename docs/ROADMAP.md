@@ -224,11 +224,13 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
 
 ---
 
-## v0.5.x：マイクロアーキテクチャ特化・`L3 @silicon` 活用ロードマップ（予定：`M-2`..`M-5`）
-`v0.5.0` で整えた汎用最適化・SIMD 拡充（`M-1`）を土台に、`jot` 本来の強みである **Intent-to-Silicon（`L0 @axiom` → `L3 @silicon`）** と極小高速ビルド（4.24 MiB・全 29 ユニット 3 秒）を最大限に引き出す次期計画です。
-- **`M-2`（高優先）：`jot probe` の純 `.jots` ツールチェーン統合とプロファイル駆動ビルド**
-  - ホスト CPU 実測ツール `jot probe --json`（AVX2 / FMA3 / AVX-512 / BMI2、物理コア／SMT、L1 / L2 / L3 実効容量、FMA レイテンシ／スループット計測）を純 `.jots` ツールチェーンへ移植。
-  - 既定の `jot build` はこれまで通り **決定的（SHA-256 ビット一致）・ポータブルな汎用 AVX2 バイナリ** を維持しつつ、オプトインの `--cpu native` / `--silicon-profile <host.json>` でローカル特化コードを生成し、同一の `jothybrid` で機械語検証する。
+## v0.5.x：実用強化・マイクロアーキテクチャ特化・`L3 @silicon` 活用ロードマップ（進行中：`M-2` 完了、`M-3`..`M-5` 予定）
+`v0.5.0` で整えた汎用最適化・SIMD 拡充（`M-1`）を土台に、`jot` 本来の強みである **Intent-to-Silicon（`L0 @axiom` → `L3 @silicon`）** と極小高速ビルド（4.24 MiB・全 29 ユニット 3 秒）を最大限に引き出すシリーズです。
+- **`v0.5.1` / `M-2`（完了・Suite 115）**：`v0.5.0` 実戦フィードバック 11 件（`F-1`..`F-5` `.cmd`/`.bat` 遮断・UTF-8 パス・`jotopt` 65K 行 / 4 MiB・権限 `ensures`・6 引数 C ABI コールバック、`R-1`..`R-4` 純ツール SIMD/キャスト・112+ リージョン/`@const` DCE/`call.table`・`--tree` 清掃・0-ULP 非正規化 `strconv`、`C-1`..`C-2` `@cap.grant(none)` exe・`region.slice -> cap.*`・厳格検証＆診断）を全完遂し、純 `.jots` 製 **`tools/jotprobe.jots`**（`cap.cpu_probe` `CapOpId 112`、`jot probe --json`）とオプトインの **`jot build --cpu native` / `--silicon-profile <host.json>`**（既定は決定的・ビット一致のポータブル AVX2 を維持、`JOT-AOT/1` `silicon_profile=` 束縛＋同一 `jothybrid` 機械語検証）を統合（**115 / 115 スイート Dual-OS 全通過・22 純 `.jots` プログラム**）。
+- **`v0.5.2`〜`v0.5.x` 汎用科学計算・GPU コンピュート実用フィードバック（予定：`S-1`..`S-3`, `G-1`..`G-3`, `V-1`, `D-1`..`D-4`）**：純 `.jots` 製 LLM 学習・GPU パイプライン実証（RTX 4070 Ti SUPER `sm_89` にて 1,482 GB/s・CPU 比 84.8×・0-ULP 一致）から得られた 11 件のフィードバックを段階統合：
+  - **Quick Wins & 記述性（`S-3`, `S-2`, `D-1`, `G-3`, `D-3`, `D-4`）**：`jot verify --only <fn>` の標準 `lib/` 解決修正、SSA 重複の行番号付き診断強化、`jotc_ptx` の UTF-8 BOM 透過スキップ、`jotc_ptx` の `flog.fast` / `cast.u32_to_f32` / `true`・`false` パリティ、副作用結果の明示破棄構文（`wave.drop` 等）、`jotdesugar` での複数行 `@axiom`/`@fn` シグネチャ展開。
+  - **健全性＆検証スケール（`S-1`, `V-1`）**：`proof.stack_bound(auto)` の Win64/SysV 保守上界修正、純 `jothybrid` への `--step-limit` および `--only <fn>` モジュラー Hybrid 検証統合。
+  - **ゼロトラスト Pure GPU 基盤＆配布完結（`G-1`, `G-2`, `D-2`）**：純ツールチェイン＋スタンドアロン実行ファイルでの `@cap.grant(gpu)`（事前検証ロード `cap.gpu_load_ptx`・低オーバーヘッド `cap.gpu_launch`・非同期 `cap.gpu_sync`・`cap.gpu_memset32`・VRAM オフセット渡し・最大 16 引数）、純 `jotc_ptx` の TensorCore MMA（`bf16`/`f16`/`fp8`）・`cp_async`・Warp Shuffle（`gpu.shfl_xor`/`shfl_down`）、およびリリース ZIP への `kernels/morph/` 同梱。
 - **`M-3`（高優先）：`@silicon[...]` の実パラメータ化と AVX-512（EVEX / ZMM）段階対応**
   - `@silicon[x86_64.avx2_generic | avx2_golden_cove | avx512_zen5 | ...]` を注釈ではなくコード生成・検証パラメータへ接続し、ベクトル幅（256 / 512 bit）・FMA アキュムレータ展開数・キャッシュタイリング係数・分岐レス選択コストを自動切替。
   - 浮動小数点ホットループで効果最大の AVX-512 基本命令群（16-wide `f32` / 8-wide `f64` のロード／ストア・`vaddps`/`vmulps`/`vfmadd231ps`/`vmaxps`・水平縮約）から `jotbuild` と独立 `jothybrid` TCB へ段階導入する。

@@ -51,9 +51,13 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
+#include <intrin.h>
 #pragma comment(lib, "ws2_32.lib")
 #else
 #include <arpa/inet.h>
+#if defined(__x86_64__) || defined(__i386__)
+#include <cpuid.h>
+#endif
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -2820,6 +2824,109 @@ inline uint64_t dispatch_hi(CapContext& c, uint32_t op_id, const std::array<uint
                 c.telemetry.io_bytes += take;
                 return uint64_t(path_u8.size());
             }
+            case kOpCpuProbe: {  // (Out:region_mut<u8>, cap:u64) -> 128
+                if (a[1] < 128) return fail(c, "cap.invalid_arg");
+                if (!in_bounds(c, a[0], a[1], true)) return fail(c, "cap.buffer_bounds");
+                uint8_t rec[128]{};
+#if defined(_WIN32) || defined(__x86_64__) || defined(__i386__)
+                auto do_cpuid = [](uint32_t r[4], uint32_t leaf, uint32_t sub) noexcept {
+#ifdef _WIN32
+                    int ir[4]{};
+                    __cpuidex(ir, int(leaf), int(sub));
+                    for (int i = 0; i < 4; ++i) r[i] = uint32_t(ir[i]);
+#else
+                    __cpuid_count(leaf, sub, r[0], r[1], r[2], r[3]);
+#endif
+                };
+                auto do_xgetbv0 = []() noexcept -> uint64_t {
+#ifdef _WIN32
+                    return uint64_t(_xgetbv(0));
+#else
+                    uint32_t lo = 0, hi = 0;
+                    asm volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
+                    return (uint64_t(hi) << 32) | uint64_t(lo);
+#endif
+                };
+                uint32_t r[4]{};
+                do_cpuid(r, 0, 0);
+                const uint32_t max_std = r[0];
+                std::memcpy(rec + 0, &r[1], 4);
+                std::memcpy(rec + 4, &r[3], 4);
+                std::memcpy(rec + 8, &r[2], 4);
+                std::memcpy(rec + 120, &max_std, 4);
+                do_cpuid(r, 0x80000000u, 0);
+                const uint32_t max_ext = r[0];
+                std::memcpy(rec + 124, &max_ext, 4);
+                if (max_ext >= 0x80000004u) {
+                    for (uint32_t i = 0; i < 3; ++i) {
+                        do_cpuid(r, 0x80000002u + i, 0);
+                        std::memcpy(rec + 16 + 16 * i, r, 16);
+                    }
+                }
+                uint64_t isa = 0, xcr0 = 0;
+                uint16_t logical = 1;
+                if (max_std >= 1) {
+                    do_cpuid(r, 1, 0);
+                    const uint32_t ecx1 = r[2];
+                    const uint32_t lcnt = (r[1] >> 16) & 0xFFu;
+                    if (lcnt != 0) logical = uint16_t(lcnt);
+                    if ((ecx1 >> 12) & 1u) isa |= 2u;  // fma3
+                    const bool osxsave = ((ecx1 >> 27) & 1u) != 0;
+                    const bool avx = ((ecx1 >> 28) & 1u) != 0;
+                    if (osxsave) {
+                        xcr0 = do_xgetbv0();
+                        if (avx && (xcr0 & 0x6u) == 0x6u) isa |= 64u;  // ymm_os
+                    }
+                }
+                if (max_std >= 7) {
+                    do_cpuid(r, 7, 0);
+                    const uint32_t ebx7 = r[1], edx7 = r[3];
+                    if ((ebx7 >> 5) & 1u) isa |= 1u;   // avx2
+                    if ((ebx7 >> 3) & 1u) isa |= 4u;   // bmi1
+                    if ((ebx7 >> 8) & 1u) isa |= 8u;   // bmi2
+                    if ((ebx7 >> 16) & 1u) {
+                        isa |= 16u;                    // avx512f_hw
+                        if ((xcr0 & 0xE6u) == 0xE6u) isa |= 32u;  // avx512_os
+                    }
+                    if ((edx7 >> 15) & 1u) isa |= 128u;  // hybrid
+                }
+                uint64_t l1d = 0, l2 = 0, l3 = 0;
+                uint32_t line = 0, l1w = 0;
+                uint16_t l2w = 0, l3w = 0, leaf_kind = 0;
+                auto scan_cache = [&](uint32_t leaf, uint16_t kind) {
+                    for (uint32_t sub = 0; sub < 32; ++sub) {
+                        do_cpuid(r, leaf, sub);
+                        const uint32_t type = r[0] & 0x1Fu;
+                        if (type == 0) break;
+                        const uint32_t level = (r[0] >> 5) & 7u;
+                        const uint64_t ln = (r[1] & 0xFFFu) + 1;
+                        const uint64_t parts = ((r[1] >> 12) & 0x3FFu) + 1;
+                        const uint64_t ways = ((r[1] >> 22) & 0x3FFu) + 1;
+                        const uint64_t sets = uint64_t(r[2]) + 1;
+                        const uint64_t bytes = ways * parts * ln * sets;
+                        if (level == 1 && type == 1) { l1d = bytes; line = uint32_t(ln); l1w = uint32_t(ways); }
+                        else if (level == 2 && (type == 3 || type == 1)) { l2 = bytes; l2w = uint16_t(ways); }
+                        else if (level == 3 && (type == 3 || type == 1)) { l3 = bytes; l3w = uint16_t(ways); }
+                    }
+                    if (l1d != 0) leaf_kind = kind;
+                };
+                if (max_std >= 4) scan_cache(4, 1);
+                if (l1d == 0 && max_ext >= 0x8000001Du) scan_cache(0x8000001Du, 2);
+                if (l1d == 0) { l1d = 32768; l2 = 262144; l3 = 8388608; line = 64; leaf_kind = 0; }
+                const uint64_t line_w = uint64_t(line) | (uint64_t(l1w) << 32);
+                const uint64_t topo = uint64_t(logical) | (uint64_t(l2w) << 16) | (uint64_t(l3w) << 32) | (uint64_t(leaf_kind) << 48);
+                std::memcpy(rec + 64, &isa, 8);
+                std::memcpy(rec + 72, &l1d, 8);
+                std::memcpy(rec + 80, &l2, 8);
+                std::memcpy(rec + 88, &l3, 8);
+                std::memcpy(rec + 96, &line_w, 8);
+                std::memcpy(rec + 104, &topo, 8);
+                std::memcpy(rec + 112, &xcr0, 8);
+#endif
+                std::memcpy(ptr(a[0]), rec, 128);
+                c.telemetry.io_bytes += 128;
+                return 128;
+            }
             default: return fail(c, "cap.permission_denied");
         }
     } catch (...) {
@@ -2835,7 +2942,7 @@ inline uint64_t dispatch_hi(CapContext& c, uint32_t op_id, const std::array<uint
 // min(length, capacity) of it.
 inline bool trace_counted(uint32_t op, size_t k) noexcept {
     switch (op) {
-        case kOpStdioRead: case kOpSelfExePath: return k == 0;
+        case kOpStdioRead: case kOpSelfExePath: case kOpCpuProbe: return k == 0;
         case kOpArgsCopy: case kOpFsFdRead: case kOpFsFdReadAt: case kOpNetRecv: case kOpNetRecvAt: case kOpNetUdpRecvFrom: return k == 1;
         case kOpFsRead: case kOpEnvGet: case kOpFsReaddir: case kOpNetResolve: case kOpProcIo: case kOpMmapRead: case kOpGpuDownload: return k == 2;
         default: return false;

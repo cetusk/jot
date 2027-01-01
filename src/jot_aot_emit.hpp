@@ -173,6 +173,8 @@ struct EmitInput {
     uint32_t max_stack_bytes = 0;
     // Phase 4.6B (executables only): the restrictions the program enforces on itself (jot build --sandbox / ...)
     exe::ExePolicy exe_policy{};
+    // v0.5.1 (M-2): optional profile-driven silicon provenance (--cpu native / --silicon-profile <host.json>; empty = portable default)
+    std::string silicon_profile{};
 };
 
 struct EmitResult {
@@ -647,7 +649,7 @@ inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in, bo
                         cfg.ext_ops_v033 |= uint64_t(1) << (o->id - kOpIoRingOpen);
                         continue;
                     }
-                    if (o->id >= kOpFfiOpen && o->id <= kOpSelfExePath) {
+                    if (o->id >= kOpFfiOpen && o->id <= kOpCpuProbe) {
                         cfg.ext_ops_v048 |= uint64_t(1) << (o->id - kOpFfiOpen);
                         continue;
                     }
@@ -999,6 +1001,7 @@ inline std::string cert_record(const EmitInput& in, Format f) {
     s += std::format("cert_digest={}\n", to_hex(in.cert_digest));
     s += std::format("code_bytes={}\n", in.code.size());
     if (is_exe(f) || is_kernel(f)) s += std::format("granted_caps={}\n", cap_mask_text(in.contract.granted_caps));
+    if (!in.silicon_profile.empty()) s += std::format("silicon_profile={}\n", in.silicon_profile);
     s += std::format("record_sha256={}\n", to_hex(sha256(std::string_view(s))));
     return s;
 }

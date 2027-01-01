@@ -4415,10 +4415,10 @@
     %t3:u64 = isub(until, %t1)
     %t4:u64 = load.scalar<u64>(W, 219)
     %t5:bool = cmp.ne(%t4, 0)
-    %t6:bool = cmp.gt(%t3, 1500000)
+    %t6:bool = cmp.gt(%t3, 3000000)
     %t7:bool = bit.and(%t5, %t6)
     wave.if (%t7) {
-      %t8:u64 = isub(%t3, 1000000)
+      %t8:u64 = isub(%t3, 2500000)
       %t9:bool = cmp.lt(most, %t8)
       %t10:u64 = select.scalar(%t9, most, %t8)
       %t11:u64 = cap.sleep_ns(%t10)

@@ -13286,6 +13286,31 @@ private:
                 if (take != 0) std::memcpy(b[0].bytes->data() + b[0].off, kMockExe.data(), size_t(take));
                 return uint64_t(kMockExe.size());
             }
+            case kOpCpuProbe: {  // (Out:region_mut<u8>, cap:u64) -> 128
+                if (w[1] < 128) return fail("cap.invalid_arg");
+                if (!in_bounds(b[0], w[1], true)) return fail("cap.buffer_bounds");
+                uint8_t* dst = b[0].bytes->data() + b[0].off;
+                std::memset(dst, 0, 128);
+                std::memcpy(dst + 0, "GenuineIntel", 12);
+                std::memcpy(dst + 16, "JotMockCPU x86_64 AVX2", 22);
+                const uint64_t isa = 0x4Fu;       // avx2|fma3|bmi1|bmi2|ymm_os
+                const uint64_t l1d = 32768u;
+                const uint64_t l2 = 262144u;
+                const uint64_t l3 = 8388608u;
+                const uint64_t line_w = 64u | (8ull << 32);
+                const uint64_t topo = 8u | (8ull << 16) | (16ull << 32) | (1ull << 48);
+                const uint64_t xcr0 = 0x7u;
+                const uint64_t leaves = 7u | (0x80000004ull << 32);
+                std::memcpy(dst + 64, &isa, 8);
+                std::memcpy(dst + 72, &l1d, 8);
+                std::memcpy(dst + 80, &l2, 8);
+                std::memcpy(dst + 88, &l3, 8);
+                std::memcpy(dst + 96, &line_w, 8);
+                std::memcpy(dst + 104, &topo, 8);
+                std::memcpy(dst + 112, &xcr0, 8);
+                std::memcpy(dst + 120, &leaves, 8);
+                return 128;
+            }
             case kOpFfiCallPtr: {  // (fn_ptr, Args:region<u64, N>, argc, fp_mask) -> u64
                 if (w[0] == 0 || w[2] > kFfiMaxArgs) return fail("cap.invalid_arg");
                 if (!in_bounds(b[1], w[2] << 3, false)) return fail("cap.buffer_bounds");

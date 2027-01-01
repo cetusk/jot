@@ -78,7 +78,7 @@ for t in jotfmt jotview jotverify jotbuild jothybrid jotc_ptx jotc_arm64 jotc_wa
     step "BUILT " "${PURE}/jotc2" "tools/${t}.jots" "${PURE}/${t}" elf-exe
 done
 # A unit with proc takes no --net-loopback-only (aot.exe_policy): jottest itself connects to 127.0.0.1 only.
-for t in jotrun jotmorph jot jotos jotbridge jottest; do
+for t in jotrun jotmorph jot jotprobe jotos jotbridge jottest; do
     opts=()
     case "${t}" in jotmorph | jotbridge | jottest) opts=(--max-io-ops 0 --max-io-mb 0) ;; esac
     [[ "${t}" != jotos ]] || opts=(--net-loopback-only --max-io-ops 0 --max-io-mb 0)
@@ -90,8 +90,8 @@ for t in jotrun jotmorph jot jotos jotbridge jottest; do
     done
 done
 
-echo "[pure] jothybrid: jottest, jotos, jotbridge and jotc2 against their sources"
-for t in jottest jotos jotbridge; do
+echo "[pure] jothybrid: jotprobe, jottest, jotos, jotbridge and jotc2 against their sources"
+for t in jotprobe jottest jotos jotbridge; do
     extra=()
     if [[ "${t}" == "jotbridge" ]]; then extra=(--allow-deferred); fi
     step "VERIFIED " "${PURE}/jothybrid" "tools/${t}.jots" --binary "${PURE}/${t}" --no-cache "${extra[@]}"
@@ -126,6 +126,6 @@ if [[ -n "${OUT}" ]]; then
         [[ "${name}" != jotc2 ]] || name=jotc
         cp -f "${f}" "${OUT}/${name}"
     done
-    echo "[pure] jotc and nineteen tools -> ${OUT}"
+    echo "[pure] jotc and twenty-one tools -> ${OUT}"
 fi
-echo "[pure] OK: fixed point reached from jot_genesis, twenty-one pure-.jots programs, ${verdict}"
+echo "[pure] OK: fixed point reached from jot_genesis, twenty-two pure-.jots programs, ${verdict}"

@@ -6,6 +6,34 @@
 
 ---
 
+## [v0.5.1] - 2027-01-02 — 実用フィードバック完遂（`F-1`..`F-5`, `R-1`..`R-4`, `C-1`..`C-2`）＆ `M-2` 純 `.jots` `jot probe`／プロファイル駆動ビルド
+
+`v0.5.1` では、`v0.5.0` 実戦投入後に報告された 11 件のフィードバック項目（`F-1`..`F-5`, `R-1`..`R-4`, `C-1`..`C-2`）をすべて解決するとともに、ロードマップ **`M-2`** として純 `.jots` 製 Ring-3 シリコン実測ツール（`tools/jotprobe.jots`, `jot probe [--json]`）およびオプトインのプロファイル駆動ビルド（`jot build --cpu native` / `--silicon-profile <host.json>`）を実装しました。ゼロトラスト Minimal TCB・`JOT-HYBRID/8`・Stage 1 クロス OS 自己ホスト不動点（`SHA-256(jotc2) == SHA-256(jotc3)`）を一切緩和せず維持しています。
+
+### 主な変更点
+
+- **Stage A — P0 セキュリティ・健全性・ABI 修正（`F-1`..`F-5`）**:
+  - **`F-1`**: Windows `cap.proc_spawn` の `.cmd`/`.bat` 起動におけるシェルメタ文字インジェクション（`&`, `|`, `^`, `<`, `>`, `%`, `!`, 改行）を完全遮断。
+  - **`F-2`**: `cap.fs_read` / `cap.fs_write` / `cap.mmap_open_ro` / `cap.self_exe_path` の非 ASCII UTF-8 パス完全対応（Windows UTF-8 ↔ UTF-16LE 変換・Linux ネイティブ UTF-8）。
+  - **`F-3`**: `tools/jotopt.jots` の容量上限を `65,536` 行 / `4 MiB` へ引き上げ、超過時は無音切断せず `capacity_exceeded` でフェイルクローズ終了。
+  - **`F-4`**: `@cap.grant(...)` 付き権限ユニットでも未証明の `ensures` 句を Stage 0・純 `jotverify` 双方でフェイルクローズ拒否。
+  - **`F-5`**: 6 引数 C ABI コールバック（`cap.ffi_callback_addr(<fn>)`）の Win64（`[rsp+40]`/`[rsp+48]`）および SysV AMD64（`r8`/`r9`）受け渡しを修正し、ユーザーコールバック上限を 64 へ拡張・`ffi_open` ハンドル重複排除を追加。
+- **Stage B — 純ツールパリティ・スケール拡張・標準ライブラリ精度（`R-1`..`R-4`, `C-1`..`C-2`）**:
+  - **`R-1`**: `flog.fast`・`vec.shuffle`・`cast.v8f32_{lo,hi}_to_v4f64`・`cast.v4f64_to_v8f32`・ベクトル `bit.shl`/`shr`/`sar`・`cast.f32_to_f16`・`cast.f16_to_f32`・`cast.i32_to_f64` を純 `.jots` ツール群（`jotverify` / `jotbuild` / `jothybrid`）へ完全統合。
+  - **`R-2`**: `jothybrid` の 112 リージョン超追跡、`jotbuild` の未使用 `@const` テーブル DCE、`call.table` のコード生成／検証完全パリティを追加。
+  - **`R-3`**: `jotdesugar --tree` の一時ファイル `*.ds.tmp.jots` 残留を解消し、128 個超 `@enum` 対応と相対 `@import` パス重複排除（`./leaf.jots` == `leaf.jots`）を実装。
+  - **`R-4`**: `lib/strconv.jots` `strconv_parse_f64` の `< 1e-323` 非正規化数および偶数丸めを `std::strtod` 比 0-ULP 完全一致へ修正。
+  - **`C-1` / `C-2`**: 補助 `@fn` 付き `@cap.grant(none)` `pe-exe`/`elf-exe` および `region.slice -> cap.*` の `jothybrid` 検証に対応。`jotverify` の型・証明・戻り値・閉スコープ SSA 検査を厳格化しつつベアメタル HAL（`examples/jot_os_kernel_v7.jots`）を維持、`jotbuild`（`ffi_callbacks 65 > 64` 等）・`jothybrid` の容量診断強化および `skills/jot/SKILL.md` 更新を実施。
+- **Stage D — `M-2`: 純 `.jots` `jot probe` ＆ オプトインのプロファイル駆動ビルド**:
+  - OS システムコール／外部インポート一切なしの Ring-3 CPU 実測命令 `cap.cpu_probe`（`CapOpId 112`, `clock` 権限配下：`CPUID` / `XGETBV(0)` / キャッシュ階層リーフを 128 B レコードへ格納）を Stage 0・`jotverify`・`jotbuild`・`jothybrid` 全層に追加。
+  - 純 `.jots` 製 **`tools/jotprobe.jots`**（22 本目の純ブートストラッププログラム、`jotverify` 0 deferred、`jothybrid VERIFIED`）を新設。CPUID トポロジ・AVX2/FMA3/AVX-512/BMI2・L1D/L2/L3 容量に加え、検証済み AVX2 4 並列 `ffma` と L1D 帯域のライブ実測を行い、`gemm_blocking` と `recommended_silicon` を含む `jot.silicon_probe/1` JSON（`jot probe --json`）を出力。
+  - Stage 0（`src/jot_main.cpp`）と純ツール群（`tools/jot.jots`＋`tools/jotbuild.jots`）の双方にオプトインの `jot build --cpu portable|native` および `--silicon-profile <host.json>` を統合。既定の `jot build` はこれまで通り **決定的・ビット完全一致のポータブル AVX2**（`default == --cpu portable`）を維持し、`--cpu native` / `--silicon-profile` 指定時はプロファイルをフェイルクローズ検証して `JOT-AOT/1`（`record_sha256=` 保護対象）に `silicon_profile=...` を記録、同一の `jothybrid` で機械語検証を通過。
+- **敵対的 Suite 115 ＆ Dual-OS 最終検証（全 `115 / 115` スイート）**:
+  - `F-1`..`F-5`, `R-1`..`R-4`, `C-1`..`C-2`, `M-2` を Stage 0・純ツール双方で網羅する **Suite 115**（`tests/jot_tests_phase7.cpp`）を追加。
+  - Windows MSVC（`/W4 /WX` 警告 0）および Linux WSL2 GCC 14.3（`-Wall -Wextra -Werror` 警告 0）で全 `115 / 115` スイート PASS、`bootstrap_stage1` 不動点＆RSS 予算無劣化、`bootstrap_pure` PASS（22 純 `.jots` プログラム・14 スイート `jottest`）。
+
+---
+
 ## [v0.5.0] - 2027-01-01 — 大規模アプリ健全性・スケール拡張・ネイティブ OS/FFI・SIMD/最適化 ＆ Glaux 39.4 万行実践事例
 
 `v0.5.0` では、約 39.4 万行規模の純 `.jots` ネイティブ AI DAW（**Glaux**）移植検証で得られた 13 件の総合フィードバック（`S-1`..`S-6`, `P-1`..`P-4`, `D-1`..`D-3`）およびマイクロアーキテクチャ最適化の土台 **`M-1`** を全項目完遂しました。ゼロトラスト Minimal TCB・`JOT-HYBRID/8`・Stage 1 クロス OS 自己ホスト不動点（`SHA-256(jotc2) == SHA-256(jotc3)`）・Linux Peak RSS 予算（`<= 768 KiB` / `<= 1,800 KiB`）を一切緩和せず維持しています。

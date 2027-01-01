@@ -6091,7 +6091,7 @@
   store.scalar(W, 705, 0)
   %c5a:bool = cmp.le(%t3, 82)
   %c5f1:bool = cmp.ge(%t3, 103)
-  %c5f2:bool = cmp.le(%t3, 111)
+  %c5f2:bool = cmp.le(%t3, 112)
   %c5ff:bool = bit.and(%c5f1, %c5f2)
   %c5:bool = bit.or(%c5a, %c5ff)
   wave.if (%c5) {
@@ -7126,7 +7126,7 @@
   store.scalar(W, 732, 0)
   %c22_0:bool = cmp.gt(%t20, 82)
   %c22_f1:bool = cmp.ge(%t20, 103)
-  %c22_f2:bool = cmp.le(%t20, 111)
+  %c22_f2:bool = cmp.le(%t20, 112)
   %c22_ff:bool = bit.and(%c22_f1, %c22_f2)
   %c22_nf:bool = bit.xor(%c22_ff, 1)
   %c22:bool = bit.and(%c22_0, %c22_nf)

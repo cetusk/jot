@@ -1,5 +1,5 @@
 @const bytes PL_TEXT = utf8("/proc/self/mapsjotfmt|jotview|jotverify|jothybrid|jotbuild|jotc_ptx|jotc_arm64|jotrun|jotmorph|jot|jottest|jotc_wasm|jotos.exeSystemRoot\\System32\\WindowsPowerShell\\v1.0\\powershell.exe-NoProfile\0-NonInteractive\0-Command\0[Console]::OutputEncoding=New-Object Text.UTF8Encoding $false;$p=(Get-CimInstance Win32_Process -Filter ('ProcessId='+$PID)).ParentProcessId;[Console]::Out.Write((Get-Process -Id $p).Path)\0JOT_TOOLS_DIRPATH.;bin;build;tools;..;../bin;../build;u.dll|u.exe|u.elf|u.jots|u.dll.jotmap|u.exe.jotmap|u.elf.jotmapTMPDIRTEMP/tmp/jot-")
-@const bytes PL_EXT_TOOLS = utf8("jotlink|jotopt|jotc_rv64|jotc_spirv|jotmigrate|jotdesugar")
+@const bytes PL_EXT_TOOLS = utf8("jotlink|jotopt|jotc_rv64|jotc_spirv|jotmigrate|jotdesugar|jotprobe")
 @fn pl_nb(W:region_mut<u64,524288>, N:region_mut<u8,65536>, b:u64) -> void {
   proof.stack_bound(128)
   %t1:u64 = load.scalar<u64>(W, 12000)
@@ -191,14 +191,14 @@
   wave.if (%ext_k) {
     %ek:u64 = isub(k, 13)
     wave.while iter(%e6 = %t1) -> (%e7) {
-      proof.terminates(max_steps = 64)
+      proof.terminates(max_steps = 128)
       %e8:u64 = load.scalar<u64>(W, 12024)
       %e9:bool = cmp.lt(%e8, %ek)
       %e10:u64 = load.scalar<u64>(W, 12023)
-      %e11:bool = cmp.lt(%e10, 57)
+      %e11:bool = cmp.lt(%e10, 66)
       %e12:bool = bit.and(%e9, %e11)
       wave.cond(%e12)
-      %e14:bool = cmp.lt(%e10, 57)
+      %e14:bool = cmp.lt(%e10, 66)
       %e15:u64 = select.scalar(%e14, %e10, 0)
       %e16:u8 = const.load<u8>(PL_EXT_TOOLS, %e15)
       %e17:u64 = cast.zext<u64>(%e16)
@@ -213,10 +213,10 @@
       wave.yield(%e21)
     }
     wave.while iter(%e22 = %t1) -> (%e23) {
-      proof.terminates(max_steps = 64)
+      proof.terminates(max_steps = 128)
       %e24:u64 = load.scalar<u64>(W, 12023)
-      %e25:bool = cmp.lt(%e24, 57)
-      %e27:bool = cmp.lt(%e24, 57)
+      %e25:bool = cmp.lt(%e24, 66)
+      %e27:bool = cmp.lt(%e24, 66)
       %e28:u64 = select.scalar(%e27, %e24, 0)
       %e29:u8 = const.load<u8>(PL_EXT_TOOLS, %e28)
       %e30:u64 = cast.zext<u64>(%e29)

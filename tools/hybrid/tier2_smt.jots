@@ -1495,7 +1495,7 @@
   }
   %has_se:u64 = bit.and(%gc_f, 2)
   %c_hasse:bool = cmp.ne(%has_se, 0)
-  wave.if (%c_hasse) -> (%r9:u64) {
+  wave.if (%c_hasse) -> (%r9_5:u64) {
     %k111:u64 = call.direct(sb_const, W, X, 111)
     %lt111:u64 = call.direct(sb_ult, W, X, %r1, %k111)
     %gt111:u64 = call.direct(sb_ult, W, X, %k111, %r1)
@@ -1505,6 +1505,19 @@
   }
   wave.else {
     wave.yield(%r9_4)
+  }
+  %has_cp:u64 = bit.and(%gc_f, 8)
+  %c_hascp:bool = cmp.ne(%has_cp, 0)
+  wave.if (%c_hascp) -> (%r9:u64) {
+    %k112:u64 = call.direct(sb_const, W, X, 112)
+    %lt112:u64 = call.direct(sb_ult, W, X, %r1, %k112)
+    %gt112:u64 = call.direct(sb_ult, W, X, %k112, %r1)
+    %ne112:u64 = call.direct(sa_or, W, X, %lt112, %gt112)
+    %r9_c:u64 = call.direct(sa_and, W, X, %r9_5, %ne112)
+    wave.yield(%r9_c)
+  }
+  wave.else {
+    wave.yield(%r9_5)
   }
   store.scalar(W, 843, %r9)
   %z10:u64 = const.u64(0)

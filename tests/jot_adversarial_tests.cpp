@@ -21187,7 +21187,7 @@ void bootstrap(const Run& q) {
 
 void contracts(const Run& q) {
     q.test(kCapProc==(1u<<16) && kCapExec==(1u<<17) && kCapWin==(1u<<18) && kCapMmap==(1u<<19) && kCapGpu==(1u<<20) &&
-           kHostedCapsMask==0x1f1fff && kKnownCapsMask==0x1fffff && kCapOpAotHiLast==71 && kCapOpLast==111,"capability ABI");
+           kHostedCapsMask==0x1f1fff && kKnownCapsMask==0x1fffff && kCapOpAotHiLast==71 && kCapOpLast==112,"capability ABI");
     constexpr std::string_view calls[]{"proc_spawn(V, 1, B, 0, B, 0)","proc_io(1, 1, B, 8, 0)",
         "proc_wait(1, 0, M)","proc_kill(1)","proc_close(1)","exec_load(V, 64, B, 64)",
         "exec_call(1, M, 512)","exec_free(1)"};
@@ -21788,7 +21788,7 @@ void bootstrap(const Run& q) {
 }
 
 constexpr const char* compilers[]{"jotfmt","jotview","jotverify","jotbuild","jothybrid","jotc_ptx","jotc_arm64","jotc_wasm","jotlink","jotopt","jotc_rv64","jotc_spirv","jotmigrate","jotdesugar"};
-constexpr const char* clients[]{"jotrun","jotmorph","jot","jotos","jotbridge","jottest"};
+constexpr const char* clients[]{"jotrun","jotmorph","jot","jotos","jotbridge","jotprobe","jottest"};
 
 void stage0(const Run& q) {
     const auto ir=s2::load(root/"tools/jottest.jots");
@@ -21937,9 +21937,9 @@ void script(const Run& q,phase410c::Child& child) {
            (log.contains("jotc2: VERIFIED") || log.contains("jotc2.exe: VERIFIED") ||
             log.contains("REJECTED tier1.unsupported (no other finding")),"pure bootstrap milestones");
     q.test(fs::is_empty(tmp),"bootstrap removed its working directory");
-    static_assert(1+std::size(compilers)+std::size(clients)==21);
-    q.test(fs::is_directory(out) && std::distance(fs::directory_iterator(out),fs::directory_iterator{})==21,
-           "exactly twenty-one exported files");
+    static_assert(1+std::size(compilers)+std::size(clients)==22);
+    q.test(fs::is_directory(out) && std::distance(fs::directory_iterator(out),fs::directory_iterator{})==22,
+           "exactly twenty-two exported files");
     const auto compare=[&](const std::string& name) {
         const auto file=out/native(name);
         const auto own=q.tool(name=="jotc" ? "jotc2" : name);

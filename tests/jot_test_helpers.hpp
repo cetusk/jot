@@ -246,11 +246,23 @@ struct PureToolsCache {
         return tools.emplace(name, dst).first->second;
     }
 
+    const fs::path& ensure_jb_tool(const std::string& name) {
+        if (auto it = tools.find(name); it != tools.end()) return it->second;
+        const fs::path& jb = ensure_tool("jotbuild");
+        const fs::path dst = tools_dir / (name + ext);
+        const fs::path src = repo_root() / ("tools/" + name + ".jots");
+        auto [rb, ob] = quote_run_cmd(jb.string(), {src.string(), "-o", dst.string(), "--format", native_fmt, "--diag"});
+        check(rb == 0 && ob.contains("BUILT "), "PureToolsCache jotbuild -> " + name + " failed: " + ob);
+        make_exec_file(dst);
+        return tools.emplace(name, dst).first->second;
+    }
+
     const fs::path& ensure_unified_jot() {
         if (!jot_bin.empty()) return jot_bin;
         const fs::path& jb = ensure_tool("jotbuild");
         (void)ensure_tool("jotverify");
         (void)ensure_tool("jotdesugar");
+        (void)ensure_jb_tool("jotprobe");
         const fs::path dst = tools_dir / ("jot" + ext);
         auto [rj, oj] = quote_run_cmd(
             jb.string(), {(repo_root() / "tools/jot.jots").string(), "-o", dst.string(), "--format", native_fmt, "--diag"});

@@ -95,6 +95,25 @@
       call.direct(format_by_name, Work, Path, %olen0)
     }
     call.direct(jb_check, Work)
+    %sp_nat:u64 = load.scalar<u64>(Work, 222003)
+    %sp_idx:u64 = load.scalar<u64>(Work, 222002)
+    %sp_both:bool = cmp.ne(%sp_nat, 0)
+    wave.if (%sp_both) {
+      %k9_nat:u64 = const.u64(9)
+      %ci_nat:u64 = load.scalar<u64>(Work, 222001)
+      call.direct(jb_bad, Work, %k9_nat, %ci_nat)
+    }
+    %sp_has:bool = cmp.ne(%sp_idx, 0)
+    %sp_ok0:u64 = load.scalar<u64>(Work, 200020)
+    %sp_go0:bool = cmp.eq(%sp_ok0, 0)
+    %sp_go:bool = bit.and(%sp_has, %sp_go0)
+    wave.if (%sp_go) {
+      %spi_1:u64 = isub(%sp_idx, 1)
+      %splen:u64 = cap.args_copy(%spi_1, Path, 4096)
+      %splen_m:u64 = bit.and(%splen, 4095)
+      %sp_got:u64 = cap.fs_read(Path, %splen_m, Out, 4096)
+      call.direct(jb_load_profile, Work, Out, %sp_got)
+    }
     wave.for %e = 0 to 4 step 1 unroll(1) {
       proof.terminates(steps = 4)
       proof.affine_bounds(%e < 4)

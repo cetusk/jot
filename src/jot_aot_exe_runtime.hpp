@@ -698,13 +698,14 @@ struct ExeConstV048 {
 static_assert(sizeof(ExeConstV048) == 16);
 inline constexpr uint64_t allowed_v048_ops(uint32_t granted_caps) noexcept {
     uint64_t m = 0;
-    for (uint32_t op = kOpFfiOpen; op <= kOpSelfExePath; ++op) {
+    for (uint32_t op = kOpFfiOpen; op <= kOpCpuProbe; ++op) {
         if ((required_cap_bit(op) & granted_caps) != 0) m |= uint64_t(1) << (op - kOpFfiOpen);
     }
     return m;
 }
 static_assert(allowed_v048_ops(kCapFfi) == 0xFFu && allowed_v048_ops(kCapFsRead) == 0x100u &&
-              allowed_v048_ops(kCapFfi | kCapFsRead) == 0x1FFu && allowed_v048_ops(kCapStdio) == 0u);
+              allowed_v048_ops(kCapClock) == 0x200u &&
+              allowed_v048_ops(kCapFfi | kCapFsRead | kCapClock) == 0x3FFu && allowed_v048_ops(kCapStdio) == 0u);
 
 // ---- Phase 4.5 §3: the persistent cap.parallel_for pool (an extended image with cfg.persistent_pool) ----------------------
 // PoolState follows ExtState (64-byte aligned). The workspace (kParallelMaxThreads blocks of kParallelBlockBytes, mapped once)
@@ -1135,6 +1136,8 @@ public:
     void ret() { u8(0xC3); }
     void ud2() { raw({0x0F, 0x0B}); }
     void syscall() { raw({0x0F, 0x05}); }
+    void cpuid() { raw({0x0F, 0xA2}); }
+    void xgetbv() { raw({0x0F, 0x01, 0xD0}); }
     void rep_movsb() { raw({0xFC, 0xF3, 0xA4}); }                     // cld ; rep movsb
     // ---- Phase 4.4B additions (cap.parallel_for only)
     void ldmxcsr(const M& m) { rm(false, {0x0F, 0xAE}, 2, m); }
@@ -12333,7 +12336,7 @@ inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
     // ---- entry: ecx = op id, rdx = &KernelCtx -----------------------------------------------------------------------
     a.lea(rax, M{rcx, -int32_t(kOpFfiOpen)});
     a.mov32(rax, rax);
-    cmp_j(rax, int32_t(kOpSelfExePath - kOpFfiOpen), CC::A, next_disp);
+    cmp_j(rax, int32_t(kOpCpuProbe - kOpFfiOpen), CC::A, next_disp);
     for (Reg r : kSaved) a.push(r);
     a.alu(Alu::Sub, rsp, kFrame);
     a.lea(rbx, Sym::Data, kCtxAt);
@@ -12387,8 +12390,8 @@ inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         a.store(fs(offsetof(S, args) + 8 * k), rax);
     }
 
-    std::array<Asm::Label, kOpSelfExePath - kOpFfiOpen + 1> op{};
-    for (uint32_t k = kOpFfiOpen; k <= kOpSelfExePath; ++k) {
+    std::array<Asm::Label, kOpCpuProbe - kOpFfiOpen + 1> op{};
+    for (uint32_t k = kOpFfiOpen; k <= kOpCpuProbe; ++k) {
         op[k - kOpFfiOpen] = a.label();
         if (has(k)) cmp_j(rbp, int32_t(k - kOpFfiOpen), CC::E, op[k - kOpFfiOpen]);
     }
@@ -12575,40 +12578,51 @@ inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
                 a.jmp(tramp_common);
             }
             a.bind(tramp_common);
-            // v0.5.1 (F-5): SysV C ABI -> jot @fn (0..12 args + reentrant local.buf stack window)
-            a.alu(Alu::Sub, rsp, 120);
-            a.store(M{rsp, 32}, r8);   // arg5
-            a.store(M{rsp, 40}, r9);   // arg6
+            // v0.5.1 (F-5): SysV C ABI -> jot @fn (0..12 args for BOTH Stage 0 kFnArgGpr & jotbuild stack ABI + reentrant local.buf stack window)
+            a.push(rbx); a.push(rsi); a.push(rdi); a.push(r12); a.push(r13); a.push(r14); a.push(r15);
+            a.alu(Alu::Sub, rsp, 96);
+            a.store(M{rsp, 0}, r8);   // arg4
+            a.store(M{rsp, 8}, r9);   // arg5
             for (int i = 0; i < 6; ++i) {
-                a.load(r11, M{rsp, 128 + 8 * i});
-                a.store(M{rsp, 48 + 8 * i}, r11);
+                a.load(r11, M{rsp, 160 + 8 * i});
+                a.store(M{rsp, 16 + 8 * i}, r11);
             }
             a.mov(r9, rcx);
             a.mov(r8, rdx);
             a.mov(rdx, rsi);
             a.mov(rcx, rdi);
             a.lea(r10, Sym::Data, kCtxAt);
-            a.load(r11, M{r10, int32_t(L.v048_at + offsetof(S, cb_targets)), rax, 8});
-            zero_j(r11, tramp_null);
-            a.load(rax, M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_hi))});
-            a.store(M{rsp, 96}, rax);
-            a.load(rax, M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_min))});
-            a.store(M{rsp, 104}, rax);
-            a.mov(rax, rsp);
-            a.store(M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_hi))}, rax);
-            a.alu(Alu::Sub, rax, 65536);
-            a.store(M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_min))}, rax);
-            a.call_reg(r11);
-            a.lea(r10, Sym::Data, kCtxAt);
-            a.load(r11, M{rsp, 96});
+            a.load(rax, M{r10, int32_t(L.v048_at + offsetof(S, cb_targets)), rax, 8});
+            zero_j(rax, tramp_null);
+            a.load(r11, M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_hi))});
+            a.store(M{rsp, 64}, r11);
+            a.load(r11, M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_min))});
+            a.store(M{rsp, 72}, r11);
+            a.mov(r11, rsp);
             a.store(M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_hi))}, r11);
-            a.load(r11, M{rsp, 104});
+            a.alu(Alu::Sub, r11, 65536);
             a.store(M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_min))}, r11);
-            a.alu(Alu::Add, rsp, 120);
+            a.load(r11, M{rsp, 0});
+            a.load(rsi, M{rsp, 8});
+            a.load(rdi, M{rsp, 16});
+            a.load(rbx, M{rsp, 24});
+            a.load(r12, M{rsp, 32});
+            a.load(r13, M{rsp, 40});
+            a.load(r14, M{rsp, 48});
+            a.load(r15, M{rsp, 56});
+            a.call_reg(rax);
+            a.lea(r10, Sym::Data, kCtxAt);
+            a.load(r11, M{rsp, 64});
+            a.store(M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_hi))}, r11);
+            a.load(r11, M{rsp, 72});
+            a.store(M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_min))}, r11);
+            a.alu(Alu::Add, rsp, 96);
+            a.pop(r15); a.pop(r14); a.pop(r13); a.pop(r12); a.pop(rdi); a.pop(rsi); a.pop(rbx);
             a.ret();
             a.bind(tramp_null);
             a.imm(rax, 0);
-            a.alu(Alu::Add, rsp, 120);
+            a.alu(Alu::Add, rsp, 96);
+            a.pop(r15); a.pop(r14); a.pop(r13); a.pop(r12); a.pop(rdi); a.pop(rsi); a.pop(rbx);
             a.ret();
         }
         // ===================================================================== Linux cap.self_exe_path (111)
@@ -13152,34 +13166,45 @@ inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
                 a.jmp(tramp_common);
             }
             a.bind(tramp_common);
-            // v0.5.1 (F-5): Win64 C ABI -> jot @fn (0..12 args + reentrant local.buf stack window)
-            a.alu(Alu::Sub, rsp, 120);
+            // v0.5.1 (F-5): Win64 C ABI -> jot @fn (0..12 args for BOTH Stage 0 kFnArgGpr & jotbuild stack ABI + reentrant local.buf stack window)
+            a.push(rbx); a.push(rsi); a.push(rdi); a.push(r12); a.push(r13); a.push(r14); a.push(r15);
+            a.alu(Alu::Sub, rsp, 96);
             for (int i = 0; i < 8; ++i) {
-                a.load(r10, M{rsp, 160 + 8 * i});
-                a.store(M{rsp, 32 + 8 * i}, r10);
+                a.load(r10, M{rsp, 192 + 8 * i});
+                a.store(M{rsp, 8 * i}, r10);
             }
             a.lea(r10, Sym::Data, kCtxAt);
-            a.load(r11, M{r10, int32_t(L.v048_at + offsetof(S, cb_targets)), rax, 8});
-            zero_j(r11, tramp_null);
-            a.load(rax, M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_hi))});
-            a.store(M{rsp, 96}, rax);
-            a.load(rax, M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_min))});
-            a.store(M{rsp, 104}, rax);
-            a.mov(rax, rsp);
-            a.store(M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_hi))}, rax);
-            a.alu(Alu::Sub, rax, 65536);
-            a.store(M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_min))}, rax);
-            a.call_reg(r11);
-            a.lea(r10, Sym::Data, kCtxAt);
-            a.load(r11, M{rsp, 96});
+            a.load(rax, M{r10, int32_t(L.v048_at + offsetof(S, cb_targets)), rax, 8});
+            zero_j(rax, tramp_null);
+            a.load(r11, M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_hi))});
+            a.store(M{rsp, 64}, r11);
+            a.load(r11, M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_min))});
+            a.store(M{rsp, 72}, r11);
+            a.mov(r11, rsp);
             a.store(M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_hi))}, r11);
-            a.load(r11, M{rsp, 104});
+            a.alu(Alu::Sub, r11, 65536);
             a.store(M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_min))}, r11);
-            a.alu(Alu::Add, rsp, 120);
+            a.load(r11, M{rsp, 0});
+            a.load(rsi, M{rsp, 8});
+            a.load(rdi, M{rsp, 16});
+            a.load(rbx, M{rsp, 24});
+            a.load(r12, M{rsp, 32});
+            a.load(r13, M{rsp, 40});
+            a.load(r14, M{rsp, 48});
+            a.load(r15, M{rsp, 56});
+            a.call_reg(rax);
+            a.lea(r10, Sym::Data, kCtxAt);
+            a.load(r11, M{rsp, 64});
+            a.store(M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_hi))}, r11);
+            a.load(r11, M{rsp, 72});
+            a.store(M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_min))}, r11);
+            a.alu(Alu::Add, rsp, 96);
+            a.pop(r15); a.pop(r14); a.pop(r13); a.pop(r12); a.pop(rdi); a.pop(rsi); a.pop(rbx);
             a.ret();
             a.bind(tramp_null);
             a.imm(rax, 0);
-            a.alu(Alu::Add, rsp, 120);
+            a.alu(Alu::Add, rsp, 96);
+            a.pop(r15); a.pop(r14); a.pop(r13); a.pop(r12); a.pop(rdi); a.pop(rsi); a.pop(rbx);
             a.ret();
         }
 
@@ -13255,6 +13280,212 @@ inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
             a.bind(fn_wc);
             a.bytes(std::string_view("WideCharToMultiByte\0", 20));
         }
+    }
+
+    // ========================================================================= OS-independent cap.cpu_probe (112)
+    // Pure Ring-3 CPUID + XGETBV(0): writes 128-byte CpuProbeRecord to Out[0..127], returns 128.
+    if (has(kOpCpuProbe)) {
+        a.bind(op[9]);
+        const Asm::Label no_brand = a.label(), brand_loop = a.label(),
+                         no_leaf1 = a.label(), no_xsave = a.label(), no_ymm = a.label(),
+                         no_leaf7 = a.label(), no_avx512 = a.label(),
+                         try_amd_cache = a.label(), cache_done = a.label(),
+                         scan_cache = a.label(), scan_loop = a.label(), scan_end = a.label(),
+                         chk_l2 = a.label(), chk_l3 = a.label(), scan_next = a.label();
+        a.load(r12, fs(offsetof(S, args) + 0));  // Out
+        a.load(r13, fs(offsetof(S, args) + 8));  // cap
+        cmp_j(r13, 128, CC::B, invalid);
+        check_buf(r12, r13, true);
+        a.imm(rax, 0);
+        for (int off = 0; off < 128; off += 8) a.store(M{r12, off}, rax);
+        a.mov(r15, rbx);  // preserve &KernelCtx across cpuid
+
+        // Leaf 0: vendor + max_std_leaf (r14)
+        a.imm(rax, 0); a.imm(rcx, 0); a.cpuid();
+        a.mov32(r14, rax);
+        a.store32(M{r12, 0}, rbx);
+        a.store32(M{r12, 4}, rdx);
+        a.store32(M{r12, 8}, rcx);
+        a.store32(M{r12, 120}, r14);
+
+        // Leaf 0x80000000: max_ext_leaf (r13) + brand string 0x80000002..0x80000004
+        a.imm(rax, 0x80000000u); a.imm(rcx, 0); a.cpuid();
+        a.mov32(r13, rax);
+        a.store32(M{r12, 124}, r13);
+        a.imm(rax, 0x80000004u);
+        a.alu(Alu::Cmp, r13, rax);
+        a.jcc(CC::B, no_brand);
+        a.imm(r8, 0);
+        a.bind(brand_loop);
+        a.imm(rax, 0x80000002u);
+        a.alu(Alu::Add, rax, r8);
+        a.imm(rcx, 0);
+        a.cpuid();
+        a.mov(r9, r8);
+        a.shl(r9, 4);
+        a.store32(M{r12, 16, r9, 1}, rax);
+        a.store32(M{r12, 20, r9, 1}, rbx);
+        a.store32(M{r12, 24, r9, 1}, rcx);
+        a.store32(M{r12, 28, r9, 1}, rdx);
+        a.inc(r8);
+        cmp_j(r8, 3, CC::B, brand_loop);
+        a.bind(no_brand);
+
+        // Default logical_cpus = 1 at [r12+104]
+        a.imm(rax, 1);
+        a.store16(M{r12, 104}, rax);
+
+        // Leaf 1: logical_cpus, fma3, osxsave, avx, xgetbv(0) -> isa_mask in r9
+        a.imm(r9, 0);
+        cmp_j(r14, 1, CC::B, no_leaf1);
+        a.imm(rax, 1); a.imm(rcx, 0); a.cpuid();
+        a.mov32(r8, rcx);  // ecx1
+        a.mov32(rax, rbx);
+        a.shr(rax, 16);
+        a.alu(Alu::And, rax, 0xFF);
+        a.test(rax, rax);
+        a.imm(rdx, 1);
+        a.cmov(CC::E, rax, rdx);
+        a.store16(M{r12, 104}, rax);
+        // fma3: bit 12 of ecx1 -> bit 1 of isa
+        a.mov(rax, r8);
+        a.shr(rax, 12);
+        a.alu(Alu::And, rax, 1);
+        a.shl(rax, 1);
+        a.alu(Alu::Or, r9, rax);
+        // osxsave: bit 27 of ecx1
+        a.test_imm(r8, 1 << 27);
+        a.jcc(CC::E, no_xsave);
+        a.imm(rcx, 0);
+        a.xgetbv();
+        a.mov32(rax, rax);
+        a.mov32(rdx, rdx);
+        a.shl(rdx, 32);
+        a.alu(Alu::Or, rax, rdx);
+        a.store(M{r12, 112}, rax);  // xcr0
+        a.test_imm(r8, 1 << 28);    // avx
+        a.jcc(CC::E, no_ymm);
+        a.alu(Alu::And, rax, 6);
+        cmp_j(rax, 6, CC::NE, no_ymm);
+        a.alu(Alu::Or, r9, 64);     // ymm_os
+        a.bind(no_ymm);
+        a.bind(no_xsave);
+        a.bind(no_leaf1);
+
+        // Leaf 7 sub 0: avx2, bmi1, bmi2, avx512f_hw, avx512_os, hybrid
+        cmp_j(r14, 7, CC::B, no_leaf7);
+        a.imm(rax, 7); a.imm(rcx, 0); a.cpuid();
+        a.mov32(r8, rbx);   // ebx7
+        a.mov32(r10, rdx);  // edx7
+        // avx2: bit 5 -> bit 0
+        a.mov(rax, r8); a.shr(rax, 5); a.alu(Alu::And, rax, 1); a.alu(Alu::Or, r9, rax);
+        // bmi1: bit 3 -> bit 2
+        a.mov(rax, r8); a.shr(rax, 3); a.alu(Alu::And, rax, 1); a.shl(rax, 2); a.alu(Alu::Or, r9, rax);
+        // bmi2: bit 8 -> bit 3
+        a.mov(rax, r8); a.shr(rax, 8); a.alu(Alu::And, rax, 1); a.shl(rax, 3); a.alu(Alu::Or, r9, rax);
+        // hybrid: edx7 bit 15 -> bit 7
+        a.mov(rax, r10); a.shr(rax, 15); a.alu(Alu::And, rax, 1); a.shl(rax, 7); a.alu(Alu::Or, r9, rax);
+        // avx512f_hw: bit 16 -> bit 4 (+ avx512_os bit 5 if (xcr0 & 0xE6) == 0xE6)
+        a.test_imm(r8, 1 << 16);
+        a.jcc(CC::E, no_avx512);
+        a.alu(Alu::Or, r9, 16);
+        a.load(rax, M{r12, 112});
+        a.alu(Alu::And, rax, 0xE6);
+        cmp_j(rax, 0xE6, CC::NE, no_avx512);
+        a.alu(Alu::Or, r9, 32);
+        a.bind(no_avx512);
+        a.bind(no_leaf7);
+        a.store(M{r12, 64}, r9);
+
+        // Cache hierarchy: try Intel leaf 4, else AMD leaf 0x8000001D, else fallback
+        cmp_j(r14, 4, CC::B, try_amd_cache);
+        a.imm(rsi, 4);
+        a.imm(rdi, 1);
+        a.call(scan_cache);
+        a.load(rax, M{r12, 72});
+        a.test(rax, rax);
+        a.jcc(CC::NE, cache_done);
+
+        a.bind(try_amd_cache);
+        a.imm(rax, 0x8000001Du);
+        a.alu(Alu::Cmp, r13, rax);
+        a.jcc(CC::B, cache_done);
+        a.imm(rsi, 0x8000001Du);
+        a.imm(rdi, 2);
+        a.call(scan_cache);
+
+        a.bind(cache_done);
+        a.load(rax, M{r12, 72});
+        a.test(rax, rax);
+        const Asm::Label have_cache = a.label();
+        a.jcc(CC::NE, have_cache);
+        // Fallback cache sizes
+        a.imm(rax, 32768); a.store(M{r12, 72}, rax);
+        a.imm(rax, 262144); a.store(M{r12, 80}, rax);
+        a.imm(rax, 8388608); a.store(M{r12, 88}, rax);
+        a.imm(rax, 64); a.store32(M{r12, 96}, rax);
+        a.bind(have_cache);
+
+        a.mov(rbx, r15);  // restore &KernelCtx
+        a.imm(rax, 128);
+        a.jmp(leave);
+
+        // Local helper scan_cache(rsi = leaf, rdi = leaf_kind); preserves r12..r15, rsi, rdi
+        a.bind(scan_cache);
+        a.imm(r8, 0);  // sub = 0..31
+        a.bind(scan_loop);
+        cmp_j(r8, 32, CC::AE, scan_end);
+        a.mov32(rax, rsi);
+        a.mov32(rcx, r8);
+        a.cpuid();
+        a.mov32(r9, rax);
+        a.alu(Alu::And, r9, 0x1F);  // type
+        zero_j(r9, scan_end);
+        a.mov32(r10, rax);
+        a.shr(r10, 5);
+        a.alu(Alu::And, r10, 7);    // level
+        // r11 = line = (ebx & 0xFFF) + 1; rax = ways = ((ebx >> 22) & 0x3FF) + 1
+        a.mov32(r11, rbx);
+        a.alu(Alu::And, r11, 0xFFF);
+        a.inc(r11);
+        a.mov32(rax, rbx);
+        a.shr(rax, 12);
+        a.alu(Alu::And, rax, 0x3FF);
+        a.inc(rax);                 // parts
+        a.mov32(rdx, rbx);
+        a.shr(rdx, 22);
+        a.alu(Alu::And, rdx, 0x3FF);
+        a.inc(rdx);                 // ways
+        a.mov(rbp, rdx);            // save ways in rbp (safe: dispatch already finished reading rbp)
+        a.mul(rdx);                 // rax = parts * ways
+        a.mul(r11);                 // rax = parts * ways * line
+        a.mov32(rcx, rcx);
+        a.inc(rcx);                 // sets = ecx + 1
+        a.mul(rcx);                 // rax = total bytes
+        // level 1 data (type == 1)
+        cmp_j(r10, 1, CC::NE, chk_l2);
+        cmp_j(r9, 1, CC::NE, scan_next);
+        a.store(M{r12, 72}, rax);
+        a.store32(M{r12, 96}, r11);   // line
+        a.store32(M{r12, 100}, rbp);  // l1d_ways
+        a.store16(M{r12, 110}, rdi);  // leaf_kind
+        a.jmp(scan_next);
+        a.bind(chk_l2);
+        cmp_j(r10, 2, CC::NE, chk_l3);
+        cmp_j(r9, 2, CC::E, scan_next);  // ignore instr-only
+        a.store(M{r12, 80}, rax);
+        a.store16(M{r12, 106}, rbp);  // l2_ways
+        a.jmp(scan_next);
+        a.bind(chk_l3);
+        cmp_j(r10, 3, CC::NE, scan_next);
+        cmp_j(r9, 2, CC::E, scan_next);
+        a.store(M{r12, 88}, rax);
+        a.store16(M{r12, 108}, rbp);  // l3_ways
+        a.bind(scan_next);
+        a.inc(r8);
+        a.jmp(scan_loop);
+        a.bind(scan_end);
+        a.ret();
     }
 
     // ---- exit paths & helpers ---------------------------------------------------------------------------------------

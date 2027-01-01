@@ -910,7 +910,7 @@ void print_usage(FILE* f) {
     jot_io::println(f, "               [--max-parallel-threads <1..32>] [--ffi SLOT=add_u64|fnv1a64|fill_u8...]   (Phase 4.4 host policy; 0 = unlimited)");
     jot_io::println(f, "               [--record <trace.jotlog>]   |   jot run --replay <trace.jotlog> [<file.jots>]   (Phase 4.7C JOT-TRACE/1 deterministic replay)");
     jot_io::println(f, "           verify + W^X load + execute under the host CapPolicy sandbox and a SupervisoryWatchdog");
-    jot_io::println(f, "       jot build <file.jots> --format <coff|dll|elf-obj|elf-so|pe-exe|elf-exe|elf-kernel> [--arch x86_64|arm64] -o <out> [--emit-c-header <h>] [--emit-rs <rs>] [--emit-map] [--json]");
+    jot_io::println(f, "       jot build <file.jots> --format <coff|dll|elf-obj|elf-so|pe-exe|elf-exe|elf-kernel> [--arch x86_64|arm64] -o <out> [--emit-c-header <h>] [--emit-rs <rs>] [--emit-map] [--cpu portable|native] [--silicon-profile <host.json>] [--json]");
     jot_io::println(f, "               pe-exe / elf-exe: [--max-io-mb <MB> (256)] [--max-io-ops <N> (16777216)] [--max-alloc-mb <MB> (512)]   (0 = unlimited)");
     jot_io::println(f, "               [--sandbox <root>] [--net-loopback-only] [--env-allow <A,B,..>] [--max-parallel-threads <1..32>]   built into the program");
     jot_io::println(f, "           standalone AOT artifact of a verified pure unit (zero external assembler / linker) + C23 / Rust FFI bindings;");
@@ -1359,9 +1359,111 @@ int cmd_build_rv64(const std::string& file, const std::string& out, const std::s
     return 0;
 }
 
+// v0.5.1 (M-2): parse and validate a jot.silicon_probe/1 JSON profile (fail-closed on malformed JSON or unsupported ISA)
+std::expected<std::string, std::string> parse_silicon_profile_json(std::string_view text) {
+    auto skip_ws = [&](size_t p) {
+        while (p < text.size() && (text[p] == ' ' || text[p] == '\t' || text[p] == '\r' || text[p] == '\n')) ++p;
+        return p;
+    };
+    auto find_val = [&](std::string_view key) -> std::optional<size_t> {
+        const std::string needle = std::format("\"{}\"", key);
+        size_t p = 0;
+        while ((p = text.find(needle, p)) != std::string_view::npos) {
+            const size_t after = skip_ws(p + needle.size());
+            if (after < text.size() && text[after] == ':') return skip_ws(after + 1);
+            p += needle.size();
+        }
+        return std::nullopt;
+    };
+    auto read_str = [&](std::string_view key) -> std::optional<std::string> {
+        const auto pos = find_val(key);
+        if (!pos || *pos >= text.size() || text[*pos] != '"') return std::nullopt;
+        std::string out;
+        for (size_t i = *pos + 1; i < text.size(); ++i) {
+            const char c = text[i];
+            if (c == '"') return out;
+            if (c == '\\' || uint8_t(c) < 0x20 || uint8_t(c) >= 0x7F) return std::nullopt;
+            out.push_back(c);
+        }
+        return std::nullopt;
+    };
+    auto read_bool = [&](std::string_view key) -> std::optional<bool> {
+        const auto pos = find_val(key);
+        if (!pos) return std::nullopt;
+        if (text.substr(*pos).starts_with("true")) return true;
+        if (text.substr(*pos).starts_with("false")) return false;
+        return std::nullopt;
+    };
+    auto read_u64 = [&](std::string_view key) -> std::optional<uint64_t> {
+        const auto pos = find_val(key);
+        if (!pos || *pos >= text.size() || text[*pos] < '0' || text[*pos] > '9') return std::nullopt;
+        uint64_t v = 0;
+        for (size_t i = *pos; i < text.size() && text[i] >= '0' && text[i] <= '9'; ++i) {
+            if (v > (UINT64_MAX - 9) / 10) return std::nullopt;
+            v = v * 10 + uint64_t(text[i] - '0');
+        }
+        return v;
+    };
+    const size_t first = skip_ws(0);
+    if (first >= text.size() || text[first] != '{') return std::unexpected("silicon_profile.invalid_json: expected JSON object");
+    const auto schema = read_str("schema");
+    if (!schema || *schema != "jot.silicon_probe/1") return std::unexpected("silicon_profile.invalid_schema: expected schema \"jot.silicon_probe/1\"");
+    const auto avx2 = read_bool("avx2");
+    const auto fma3 = read_bool("fma3");
+    if (!avx2 || !fma3) return std::unexpected("silicon_profile.missing_isa: profile must specify boolean avx2 and fma3");
+    if (!*avx2 || !*fma3) return std::unexpected("silicon_profile.incompatible_isa: host profile lacks required AVX2 + FMA3");
+    const auto l1d = read_u64("l1d_bytes");
+    const auto l2 = read_u64("l2_bytes");
+    const auto line = read_u64("cache_line_bytes");
+    if (!l1d || !l2 || !line || *l1d == 0 || *l2 == 0 || *line < 32 || *line > 256) {
+        return std::unexpected("silicon_profile.invalid_cache: profile must include positive l1d_bytes, l2_bytes, and cache_line_bytes (32..256)");
+    }
+    std::string vendor = read_str("vendor").value_or("unknown");
+    if (vendor.empty() || vendor.size() > 32) vendor = "unknown";
+    std::string target = read_str("recommended_silicon").value_or("");
+    if (target.empty()) {
+        if (vendor == "AuthenticAMD") target = "x86_64.avx2_zen4";
+        else if (*l1d >= 49152) target = "x86_64.avx2_golden_cove";
+        else target = "x86_64.avx2_generic";
+    }
+    for (char c : target) {
+        if (!( (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' )) {
+            return std::unexpected("silicon_profile.invalid_target: malformed recommended_silicon identifier");
+        }
+    }
+    return std::format("{}:l1d={}K:l2={}K:line={}B:target={}", vendor, *l1d / 1024, *l2 / 1024, *line, target);
+}
+
+std::expected<std::string, std::string> probe_native_silicon_tag() {
+    SiliconPhysicsProfile p;
+    p.vendor = probe_detail::cpu_vendor();
+    probe_detail::read_isa(p);
+    if (!p.avx2 || !p.fma3 || !p.ymm_os_enabled) {
+        return std::unexpected(std::format("silicon_profile.incompatible_isa: host lacks OS-enabled AVX2 + FMA3 (avx2={} fma3={} xcr0=0x{:x})",
+                                           p.avx2, p.fma3, p.xcr0));
+    }
+    int r[4]{};
+    plat::cpuid(r, 0);
+    const bool intel_leaf4 = r[0] >= 4 && probe_detail::read_cache_leaf(4, p);
+    plat::cpuid(r, int(0x80000000u));
+    const bool amd_leaf = !intel_leaf4 && static_cast<unsigned>(r[0]) >= 0x8000001Du && probe_detail::read_cache_leaf(0x8000001Du, p);
+    if (!intel_leaf4 && !amd_leaf) {
+        p.l1d_bytes = 32768;
+        p.l2_bytes = 262144;
+        p.cache_line_bytes = 64;
+    }
+    std::string target = (p.vendor == "AuthenticAMD") ? "x86_64.avx2_zen4"
+                       : (p.l1d_bytes >= 49152)       ? "x86_64.avx2_golden_cove"
+                                                      : "x86_64.avx2_generic";
+    std::string vendor = p.vendor.empty() ? std::string("unknown") : p.vendor;
+    return std::format("{}:l1d={}K:l2={}K:line={}B:target={}", vendor, p.l1d_bytes / 1024, p.l2_bytes / 1024,
+                       p.cache_line_bytes ? p.cache_line_bytes : 64u, target);
+}
+
 int cmd_build(const std::vector<std::string>& args, bool json, const CacheOptions& copt) {
-    std::string file, out, c_header, rs, fmt_s, arch_s, sm_s;
+    std::string file, out, c_header, rs, fmt_s, arch_s, sm_s, cpu_s, profile_path;
     bool fmt_given = false, arch_given = false, out_given = false, h_given = false, rs_given = false, sm_given = false;
+    bool cpu_given = false, profile_given = false;
     bool emit_map = false;  // Phase 4.7C: --emit-map writes the <out>.jotmap sidecar
     std::string bad;
     // Phase 4.4: standalone executable quotas (0: unlimited)
@@ -1423,6 +1525,8 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
         else if (a == "--emit-c-header") dst = &c_header, seen = &h_given;
         else if (a == "--emit-rs") dst = &rs, seen = &rs_given;
         else if (a == "--sm") dst = &sm_s, seen = &sm_given;
+        else if (a == "--cpu") dst = &cpu_s, seen = &cpu_given;
+        else if (a == "--silicon-profile") dst = &profile_path, seen = &profile_given;
         if (dst) {
             if (*seen) bad = std::format("{} given twice", a);
             else if (i + 1 >= args.size() || args[i + 1].empty() || args[i + 1].starts_with("--")) bad = std::format("{} needs a value", a);
@@ -1460,6 +1564,12 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
         if (bad.empty()) return cmd_build_rv64(file, out, fmt_s, json);
     }
     if (bad.empty() && sm_given) bad = "--sm applies to --format ptx only";
+    if (bad.empty() && cpu_given && cpu_s != "native" && cpu_s != "portable") {
+        bad = std::format("invalid --cpu '{}' (native|portable)", cpu_s);
+    }
+    if (bad.empty() && cpu_given && cpu_s == "native" && profile_given) {
+        bad = "--cpu native and --silicon-profile are mutually exclusive";
+    }
     if (bad.empty() && (max_io_mb || max_io_ops || max_alloc_mb) && fmt_given && fmt_s != "pe-exe" && fmt_s != "elf-exe") {
         bad = "--max-io-mb / --max-io-ops / --max-alloc-mb apply to --format pe-exe / elf-exe only";
     }
@@ -1602,6 +1712,17 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
     }
 
     // ---- emit (in memory) -> write every artifact or none ----------------------------------------
+    if (profile_given) {
+        auto prof_txt = ir_detail::read_source(profile_path);
+        if (!prof_txt) return fail(std::format("silicon_profile.read_failed: {}", prof_txt.error()));
+        auto tag = parse_silicon_profile_json(*prof_txt);
+        if (!tag) return fail(tag.error());
+        in.silicon_profile = *tag;
+    } else if (cpu_given && cpu_s == "native") {
+        auto tag = probe_native_silicon_tag();
+        if (!tag) return fail(tag.error());
+        in.silicon_profile = *tag;
+    }
     if (max_io_mb) in.exe_max_io_bytes = *max_io_mb ? (*max_io_mb << 20) : UINT64_MAX;
     if (max_io_ops) in.exe_max_io_ops = *max_io_ops ? *max_io_ops : UINT64_MAX;
     if (max_alloc_mb) in.exe_max_alloc_bytes = *max_alloc_mb ? (*max_alloc_mb << 20) : UINT64_MAX;
@@ -1671,6 +1792,7 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
                                   .add("c_header", h_given ? jstr(c_header) : std::string("null"))
                                   .add("rust_ffi", rs_given ? jstr(rs) : std::string("null"))
                                   .add("jotmap", emit_map ? jstr(map_path) : std::string("null"))
+                                  .add("silicon_profile", in.silicon_profile.empty() ? std::string("null") : jstr(in.silicon_profile))
                                   .add("result", jstr("BUILT"))
                                   .str());
         return 0;
@@ -1683,6 +1805,7 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
     if (!ex.empty()) jot_io::println("  [exports]   {}", ex);
     jot_io::println("  [caps]      @cap.grant({})", granted);
     if (!policy_text.empty()) jot_io::println("  [policy]    {}", policy_text);
+    if (!in.silicon_profile.empty()) jot_io::println("  [silicon]   {}", in.silicon_profile);
     jot_io::println("  [cert]      {}  cert_digest = {}", in.cert_schema, cert_digest);
     jot_io::println("  [ir_root]   {}", ir_root);
     if (h_given) jot_io::println("  [c_header]  {}  ({} B, C23 / C++23)", c_header, files[1].second.size());

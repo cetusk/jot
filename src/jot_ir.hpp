@@ -1880,6 +1880,8 @@ enum CapOpId : uint32_t {
     kOpFfiCallPtr = 110,
     // v0.5.0 (P-2): executable's own absolute UTF-8 path
     kOpSelfExePath = 111,
+    // v0.5.1 (M-2): unprivileged Ring-3 CPUID / XCR0 / cache-hierarchy probe (128-byte record)
+    kOpCpuProbe = 112,
 };
 // The Phase 2.4 / S2 range (the standalone S1 permission mask and the Stage 1 runtime are defined over it) ...
 inline constexpr uint32_t kCapOpMin = kOpStdioWrite;
@@ -1893,9 +1895,9 @@ inline constexpr uint32_t kCapOpHalMin = kOpHalSerialWrite;
 inline constexpr uint32_t kCapOpHalLast = kOpHalHalt;
 inline constexpr uint32_t kCapOpHiMin = kOpProcSpawn;
 inline constexpr uint32_t kCapOpAotHiLast = kOpExecFree;  // last hi op supported by standalone zero-linker pe-exe/elf-exe
-inline constexpr uint32_t kCapOpLast = kOpSelfExePath;
+inline constexpr uint32_t kCapOpLast = kOpCpuProbe;
 static_assert(kCapOpHostedLast == 54 && kCapOpHalMin == kCapOpHostedLast + 1 && kCapOpHalLast == 63 && kCapOpHiMin == 64 &&
-              kCapOpAotHiLast == 71 && kCapOpLast == 111);
+              kCapOpAotHiLast == 71 && kCapOpLast == 112);
 inline constexpr bool cap_op_is_hal(uint32_t op) noexcept {
     return (op >= kCapOpHalMin && op <= kCapOpHalLast) || op == kOpHalRing3Exec ||
            op == kOpHalBlkRw || op == kOpHalFbBlit || op == kOpHalNetTx || op == kOpHalNetRx ||
@@ -2070,6 +2072,8 @@ inline constexpr CapOpInfo kCapOps[] = {
     {kOpFfiCallPtr, "ffi_call_ptr", kCapFfi, "uRuu"},
     // v0.5.0 (P-2): self executable UTF-8 path
     {kOpSelfExePath, "self_exe_path", kCapFsRead, "Wu"},
+    // v0.5.1 (M-2): unprivileged Ring-3 CPUID / XCR0 / cache-hierarchy probe
+    {kOpCpuProbe, "cpu_probe", kCapClock, "Wu"},
 };
 static_assert([] {
     uint32_t id = kCapOpMin;

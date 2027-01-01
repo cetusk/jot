@@ -6,6 +6,34 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.5.1] - 2027-01-02 — Production Hardening (`F-1`..`F-5`, `R-1`..`R-4`, `C-1`..`C-2`) & `M-2` Pure `jot probe` / Profile-Driven Builds
+
+`v0.5.1` resolves all 11 items from the post-`v0.5.0` real-world feedback audit (`F-1`..`F-5`, `R-1`..`R-4`, `C-1`..`C-2`) and delivers **`M-2`** — the pure-`.jots` Ring-3 silicon auto-prober (`tools/jotprobe.jots`, `jot probe [--json]`) and opt-in profile-driven builds (`jot build --cpu native` / `--silicon-profile <host.json>`) verified by the unchanged zero-trust Minimal TCBs, `JOT-HYBRID/8`, and cross-OS Stage 1 fixed point (`SHA-256(jotc2) == SHA-256(jotc3)`).
+
+### Highlights
+
+- **Stage A — P0 Security, Soundness & ABI Fixes (`F-1`..`F-5`)**:
+  - **`F-1`**: Hardened Windows `.cmd`/`.bat` launch in `cap.proc_spawn` against shell metacharacter injection (`&`, `|`, `^`, `<`, `>`, `%`, `!`, newlines).
+  - **`F-2`**: Full UTF-8 non-ASCII path support (UTF-8 ↔ UTF-16LE conversion on Windows; native UTF-8 on Linux) across `cap.fs_read`, `cap.fs_write`, `cap.mmap_open_ro`, and `cap.self_exe_path`.
+  - **`F-3`**: Raised `tools/jotopt.jots` limits to `65,536` lines / `4 MiB` with fail-closed `capacity_exceeded` reporting instead of silent truncation.
+  - **`F-4`**: Enforced fail-closed `ensures` verification on capability-bearing units (`@cap.grant(...)`) in both Stage 0 and pure `jotverify`.
+  - **`F-5`**: Fixed 6-argument C ABI FFI callback trampolines (`cap.ffi_callback_addr(<fn>)`) on Win64 (`[rsp+40]`/`[rsp+48]`) and SysV AMD64 (`r8`/`r9`), and expanded user callback capacity to 64 with `ffi_open` handle deduplication.
+- **Stage B — Pure-Toolchain Parity, Scale & Stdlib Accuracy (`R-1`..`R-4`, `C-1`..`C-2`)**:
+  - **`R-1`**: Full pure-`.jots` (`jotverify` + `jotbuild` + `jothybrid`) parity for `flog.fast`, `vec.shuffle`, `cast.v8f32_{lo,hi}_to_v4f64`, `cast.v4f64_to_v8f32`, vector `bit.shl`/`shr`/`sar`, `cast.f32_to_f16`, `cast.f16_to_f32`, and `cast.i32_to_f64`.
+  - **`R-2`**: Expanded `jothybrid` region tracking past 112 regions, enabled `@const` table DCE in `jotbuild`, and added full `call.table` lowering/verification parity.
+  - **`R-3`**: Fixed `jotdesugar --tree` temporary `*.ds.tmp.jots` cleanup, raised `@enum` capacity past 128 items, and deduplicated relative `@import` paths (`./leaf.jots` == `leaf.jots`).
+  - **`R-4`**: Completed 0-ULP `< 1e-323` subnormal & tie-to-even rounding in `lib/strconv.jots` `strconv_parse_f64` (bit-exact vs. `std::strtod`).
+  - **`C-1` / `C-2`**: Enabled `jothybrid` verification of `@cap.grant(none)` `pe-exe`/`elf-exe` binaries with helper `@fn`s and direct `region.slice -> cap.*` arguments; tightened `jotverify` type/proof/return/SSA checks while preserving freestanding HAL ops (`examples/jot_os_kernel_v7.jots`); added explicit capacity diagnostics in `jotbuild` (`ERROR 5`/`7` incl. `ffi_callbacks 65 > 64`) and `jothybrid`; updated `skills/jot/SKILL.md`.
+- **Stage D — `M-2`: Pure-`.jots` `jot probe` & Opt-In Profile-Driven Builds**:
+  - Added `cap.cpu_probe` (`CapOpId 112`, gated by `clock`, zero OS syscalls/imports — executes Ring-3 `CPUID`, `XGETBV(0)`, and cache-hierarchy leaf queries into a 128-byte record) across Stage 0, `jotverify`, `jotbuild`, and `jothybrid`.
+  - Created pure-`.jots` `tools/jotprobe.jots` (22nd pure bootstrap program, `jotverify` 0 deferred, `jothybrid VERIFIED`): probes CPUID topology, AVX2/FMA3/AVX-512/BMI2, L1D/L2/L3 cache hierarchy, and live AVX2 4-way `ffma` + L1D bandwidth micro-probes, emitting `jot.silicon_probe/1` JSON (`jot probe --json`) with derived `gemm_blocking` (`mr`, `nr`, `kc`, `mc`, `nc`) and `recommended_silicon`.
+  - Added opt-in `jot build --cpu portable|native` and `--silicon-profile <host.json>` in both Stage 0 (`src/jot_main.cpp`) and pure toolchain (`tools/jot.jots` + `tools/jotbuild.jots`): default `jot build` remains 100% deterministic, bit-identical portable AVX2 (`default == --cpu portable`), while `--cpu native` / `--silicon-profile` validate profiles fail-closed, bind `silicon_profile=...` into `JOT-AOT/1` (covered by `record_sha256=`), and pass unchanged `jothybrid` verification.
+- **Adversarial Suite 115 & Dual-OS Verification (`115 / 115 suites`)**:
+  - Added **Suite 115** (`tests/jot_tests_phase7.cpp`) covering `F-1`..`F-5`, `R-1`..`R-4`, `C-1`..`C-2`, and `M-2` across both Stage 0 and pure-`.jots` tools.
+  - Verified on Windows MSVC (`/W4 /WX`, 0 warnings) and Linux WSL2 GCC 14.3 (`-Wall -Wextra -Werror`, 0 warnings): `115 / 115` suites PASS, `bootstrap_stage1` fixed point & RSS budgets untouched, `bootstrap_pure` PASS (22 pure-`.jots` programs + 14-suite `jottest`).
+
+---
+
 ## [v0.5.0] - 2027-01-01 — Application-Scale Soundness, Scale Ceilings, Native OS/FFI, SIMD/Optimizer & Glaux 394k-LOC Case Study
 
 `v0.5.0` completes all 13 items from the application-scale feedback audit (`S-1`..`S-6`, `P-1`..`P-4`, `D-1`..`D-3`) plus microarchitecture groundwork **`M-1`** (found during the ~394k-LOC pure-`.jots` rewrite of the **Glaux** AI DAW), while preserving the zero-trust Minimal TCBs, `JOT-HYBRID/8`, and the cross-OS Stage 1 self-hosting fixed point (`SHA-256(jotc2) == SHA-256(jotc3)`, Linux Peak RSS `<= 768 KiB` / `<= 1,800 KiB`).
