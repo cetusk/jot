@@ -102,9 +102,9 @@ To stress-test `jot` beyond single compute kernels, **Glaux v0.3.3** (~194k LOC 
 | Item | Status | Notes |
 | :--- | :--- | :--- |
 | **3-Stage Self-Hosting Fixed Point** | `SHA-256(jotc2) == SHA-256(jotc3)` | Bit-identical across Windows (`pe-exe`) and Linux (`elf-exe` static PIE) |
-| **Pure-`.jots` Toolchain** | **21 programs** (`stage1/jotc` + 20 `tools/`) | Zero libc / external linker; all 6 backends (`x86-64`, `ARM64`, `RV64+RVV`, `PTX`, `SPIR-V 1.3`, `Wasm 1.0`) + `jotlink`/`jotopt`/`jotmigrate`/`jotdesugar` built after discarding C++ |
+| **Pure-`.jots` Toolchain** | **22 programs** (`stage1/jotc` + 21 `tools/`) | Zero libc / external linker; all 6 backends (`x86-64`, `ARM64`, `RV64+RVV`, `PTX`, `SPIR-V 1.3`, `Wasm 1.0`) + `jotlink`/`jotopt`/`jotmigrate`/`jotdesugar`/`jotprobe` built after discarding C++ |
 | **Standard Library (`lib/`)** | **32 modules** (`@import` pure `.jots`, `@import "std/..."`) | Math (`1 ULP`), **128-bit Eisel-Lemire `strconv` (`0 ULP`)**, **Linear Algebra (`linalg`)**, **FFT (`fft`)**, **Bounded String Builder (`strbuf`)**, Crypto (SHA-256/ChaCha20-Poly1305), **TLS 1.3 + X.509 v3 PKI + HTTPS Client + Bare-Metal Net (`net_baremetal`)**, **Thompson NFA Regex (`regex`)**, **CSV/TOML (`csv_toml`)**, **UTF-8 (`RFC 3629`)**, **B-Tree**, **Vector Font (`vfont`)**, **Bounded-Tick**, **Zero-JS Text2D**, DEFLATE, PNG, JSON, HTTP, ECS, 2D/Audio/UI |
-| **Verification Suites** | **115 / 115 suites** · **0 warnings** | MSVC (`/W4 /WX`) & GCC 13/14 (`-Wall -Wextra -Werror`); **14-suite zero-C++ `jottest`** (76 checks); `--review` 3,607 Win / 3,604 Linux checks |
+| **Verification Suites** | **116 / 116 suites** · **0 warnings** | MSVC (`/W4 /WX`) & GCC 13/14 (`-Wall -Wextra -Werror`); **14-suite zero-C++ `jottest`** (76 checks); `--review` 3,607 Win / 3,604 Linux checks |
 
 - **Sandboxing, Explainability, and Deterministic Replay**: `jot run --sandbox <dir>`, `jot run --record / --replay` (`JOT-TRACE/1`), `jot view --explain [--json]`, and `.jotmap` (PC → `file:line` fault attribution).
 - **Verified Live Binary Reconfiguration (`jot morph`)**: Re-synthesizes specialized AVX2 kernels in the background under a fixed `L0 @axiom`, runs full independent verification, seals `RW→RX`, and performs lock-free atomic hot-swaps (rejecting 5/5 injected sabotage cases live).

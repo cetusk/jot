@@ -6,6 +6,30 @@
 
 ---
 
+## [v0.5.2] - 2027-01-02 — LLM・GPU パイプライン実用強化・健全性・PTX 演算パリティ（`S-1`..`S-3`, `G-3`, `V-1`, `D-1`, `D-2a`, `D-3`, `D-4`）
+
+`v0.5.2` では、純 `.jots` LLM 学習・GPU パイプライン実証から得られたフィードバックのうち 9 項目（`S-1`..`S-3`, `G-3`, `V-1`, `D-1`, `D-2a`, `D-3`, `D-4`）を Stage 0 および自己ホスト純 `.jots` ツール群へ完全統合しました。ゼロトラスト Minimal TCB（`JOT-CERT/6`, `JOT-HYBRID/8`, `JOT-PTX-CERT/1`）・Dual-OS 警告 0・Stage 1 クロス OS 不動点（`SHA-256(jotc2) == SHA-256(jotc3)`）を一切緩和せず維持しています。
+
+### 主な変更点
+
+- **健全性＆モジュラー検証（`S-1`, `S-2`, `S-3`, `V-1`）**:
+  - **`S-1`**: Stage 0（`src/jot_desugar.hpp`）および純 `tools/common/desugar.jots` の `proof.stack_bound(auto)` を Win64/SysV 保守フレーム／スピル上界へ強化し、`tools/jotdesugar.jots` に `-I <dir>` および `$JOT_LIB_PATH` 検索パスを追加。
+  - **`S-2`**: 同一 `@fn` 内の分岐跨ぎ SSA 重複定義（`ir.dup_ssa`）の関数全体検査と `(first defined at line <L1>)` 診断を Stage 0（`src/jot_tcb.hpp`）および純 `tools/verify/verify_ir.jots` で完全パリティ化。
+  - **`S-3`**: `tools/jot.jots` の `jot verify <file> --only <fn>` および透過デシュガー経路で `@import "lib/..."` が確実に解決されるよう修正。
+  - **`V-1`**: 純 `tools/jothybrid.jots` および `tools/jot.jots` に `--only <fn>`（`--fn` エイリアス）・`--step-limit <N>`・`--allow-deferred` 転送および CLI ヘルプを追加。
+- **PTX 演算パリティ＆UTF-8 BOM 透過処理（`G-3`, `D-1`）**:
+  - **`G-3`**: Stage 0（`src/jot_ptx_compiler.hpp`＋`src/jot_ptx_tcb.hpp`）および純 `tools/ptx/`（`ptx_ir.jots` / `ptx_codegen.jots` / `ptx_tcb.jots`）の双方で `flog.fast`（`strict_ieee` での CPU `LogFast` 比 0-ULP 実装＋`bounded_reassoc` での `lg2.approx.f32 * ln2`、`JOT-PTX-CERT/1` の `allow_approx` で厳格ゲート）・各種キャスト（`cast.u32_to_f32`, `cast.u64_to_f32`, `cast.u64_to_f64`, `cast.i64_to_f32`, `cast.u32_to_f64`, `cast.f32_to_u32_trunc`, `cast.f32_to_u64_trunc`, `cast.f64_to_u64_trunc`, `cast.bitcast_{f32_to_u32,u32_to_f32,f64_to_u64,u64_to_f64}`）・`true`/`false`/`const.bool` リテラルを完全対応。
+  - **`D-1`**: Stage 0・純パーサ・デシュガー・`jotc_ptx` 字句解析／TCB 全般で UTF-8 BOM（`EF BB BF`）を透過スキップ。
+- **記述性＆配布パッケージング（`D-2a`, `D-3`, `D-4`）**:
+  - **`D-2a`**: `.github/workflows/release.yml` の Linux/Windows リリースアーカイブへ `kernels/morph/*.jots` を同梱し、`tools/morph/engine.jots` の Windows バックスラッシュ経路探索を修正。
+  - **`D-3`**: Stage 0・純 `jotdesugar` に副作用結果の明示破棄構文（`_:T = <rhs>` および `wave.drop(...)`）を追加。
+  - **`D-4`**: Stage 0・純 `jotdesugar` に行番号を保持した複数行 `@axiom` / `@fn` シグネチャ結合を追加。
+- **敵対的 Suite 116 ＆ Dual-OS 最終検証（全 `116 / 116` スイート）**:
+  - 全 9 項目（CPU / Stage 0 PTX / 純 `jotc_ptx` エミュレーションでの `flog.fast` 32 レーン 0-ULP 完全一致を含む）を検証する **Suite 116**（`tests/jot_tests_phase7.cpp`）を追加。
+  - Windows MSVC（`/W4 /WX` 警告 0）および Linux WSL2 GCC 14.3（`-Wall -Wextra -Werror` 警告 0）で全 `116 / 116` スイート PASS、`bootstrap_stage1` 不動点＆Linux Peak RSS 予算（`512 / 1,536 KiB`）無劣化、`bootstrap_pure` PASS（22 純 `.jots` プログラム・14 スイート `jottest`）。
+
+---
+
 ## [v0.5.1] - 2027-01-02 — 実用フィードバック完遂（`F-1`..`F-5`, `R-1`..`R-4`, `C-1`..`C-2`）＆ `M-2` 純 `.jots` `jot probe`／プロファイル駆動ビルド
 
 `v0.5.1` では、`v0.5.0` 実戦投入後に報告された 11 件のフィードバック項目（`F-1`..`F-5`, `R-1`..`R-4`, `C-1`..`C-2`）をすべて解決するとともに、ロードマップ **`M-2`** として純 `.jots` 製 Ring-3 シリコン実測ツール（`tools/jotprobe.jots`, `jot probe [--json]`）およびオプトインのプロファイル駆動ビルド（`jot build --cpu native` / `--silicon-profile <host.json>`）を実装しました。ゼロトラスト Minimal TCB・`JOT-HYBRID/8`・Stage 1 クロス OS 自己ホスト不動点（`SHA-256(jotc2) == SHA-256(jotc3)`）を一切緩和せず維持しています。

@@ -9,6 +9,7 @@
 @const bytes VB_FP_OPS = utf8("fadd|fsub|fmul|fdiv|fmin|fmax|ffma|fsqrt|fabs|fneg|fround|ffloor|fceil|ftrunc|fexp.fast|flog.fast")
 @const bytes VB_FP_TYS = utf8("f32|f64|v<8,f32>|v<4,f64>")
 @const bytes VB_S6_KW = utf8("eval(cap.wave.proof.gpu.shared.call.directwave.for wave.whilewave.ifwave.switchiter(-> to  step truefalsewave.elsewave.defaultwave.return_voidwave.case wave.loop wave.return(")
+@const bytes VB_DUP_SFX = utf8(" (first defined at line ")
 @fn vi_capinfo(H:region_mut<u8,4194304>, W:region_mut<u64,4194304>, off:u64, n:u64) -> u64 {
   proof.stack_bound(1152)
   store.scalar(W, 443, 1073741824)
@@ -6881,13 +6882,15 @@
   %res:u64 = bit.or(%fE, %zi)
   wave.return(%res)
 }
-@fn vb_s6_ssa_add(S:region_mut<u8,4194304>, H:region_mut<u8,4194304>, W:region_mut<u64,4194304>, X:region_mut<u64,4194304>, ni:u64, off:u64, len:u64) -> void {
+@fn vb_s6_ssa_add(S:region_mut<u8,4194304>, H:region_mut<u8,4194304>, W:region_mut<u64,4194304>, X:region_mut<u64,4194304>, ni:u64, raw_off:u64, raw_len:u64) -> void {
   proof.stack_bound(1280)
   %k0:u64 = const.u64(0)
   %k1:u64 = const.u64(1)
-  %has:u64 = call.direct(vb_s6_ssa_has, H, W, X, off, len)
+  %tr_s:u64 = call.direct(vl_trim, H, W, raw_off, raw_len)
+  %off:u64 = load.scalar<u64>(W, 190)
+  %len:u64 = load.scalar<u64>(W, 191)
   %acnt:u64 = load.scalar<u64>(X, 939999)
-  wave.while iter(%ai = %k0, %afnd = %has) -> (%aiE, %afE) {
+  wave.while iter(%ai = %k0, %afnd = %k0, %hit_ln = %k0) -> (%aiE, %afE, %hlnE) {
     proof.terminates(max_steps = 8192)
     %ac0:bool = cmp.lt(%ai, %acnt)
     %ac1:bool = cmp.eq(%afnd, 0)
@@ -6898,11 +6901,14 @@
     %ap1:u64 = iadd(%ap0, 1)
     %aeo:u64 = call.direct(vl_wd, X, %ap0)
     %aen:u64 = call.direct(vl_wd, X, %ap1)
-    %aeq:u64 = call.direct(jc_heq_h, H, W, %aeo, %aen, off, len)
+    %aeq:u64 = call.direct(jc_heq_h, H, W, %aeo, %aen, %off, %len)
     %aeqb:bool = cmp.eq(%aeq, 1)
     %anf:u64 = select.scalar(%aeqb, %k1, %k0)
+    %ln_a:u64 = iadd(950000, %ai)
+    %ln_v:u64 = call.direct(vl_wd, X, %ln_a)
+    %nhln:u64 = select.scalar(%aeqb, %ln_v, %hit_ln)
     %ani:u64 = iadd(%ai, 1)
-    wave.yield(%ani, %anf)
+    wave.yield(%ani, %anf, %nhln)
   }
   %dup:bool = cmp.eq(%afE, 1)
   wave.if (%dup) {
@@ -6910,7 +6916,22 @@
     %db1:bool = cmp.eq(%db, 1)
     wave.if (%db1) {
       call.direct(vl_mlit, S, W, 24151, 26)
-      call.direct(vl_mspan, S, H, W, off, len)
+      call.direct(vl_mspan, S, H, W, %off, %len)
+      %has_ln:bool = cmp.gt(%hlnE, 0)
+      wave.if (%has_ln) {
+        wave.while iter(%di = %k0) -> (%diE) {
+          proof.terminates(max_steps = 24)
+          %dg:bool = cmp.lt(%di, 24)
+          wave.cond(%dg)
+          %db_c:u8 = const.load<u8>(VB_DUP_SFX, %di)
+          %du_c:u64 = cast.zext<u64>(%db_c)
+          call.direct(vl_mbyte, S, W, %du_c)
+          %ndi:u64 = iadd(%di, 1)
+          wave.yield(%ndi)
+        }
+        call.direct(vl_mdec, S, W, %hlnE)
+        call.direct(vl_mbyte, S, W, 41)
+      }
       call.direct(vl_dend, W)
     }
   }
@@ -6921,10 +6942,10 @@
       %sh:u64 = bit.shl(%cnt, 1)
       %p0:u64 = iadd(920000, %sh)
       %m0:u64 = bit.and(%p0, 4194303)
-      store.scalar(X, %m0, off)
+      store.scalar(X, %m0, %off)
       %p1:u64 = iadd(%p0, 1)
       %m1:u64 = bit.and(%p1, 4194303)
-      store.scalar(X, %m1, len)
+      store.scalar(X, %m1, %len)
       %t0:u64 = iadd(930000, %sh)
       %tm0:u64 = bit.and(%t0, 4194303)
       store.scalar(X, %tm0, 0)
@@ -6939,10 +6960,14 @@
       %ash2:u64 = bit.shl(%acnt, 1)
       %aq0:u64 = iadd(940000, %ash2)
       %am0:u64 = bit.and(%aq0, 4194303)
-      store.scalar(X, %am0, off)
+      store.scalar(X, %am0, %off)
       %aq1:u64 = iadd(%aq0, 1)
       %am1:u64 = bit.and(%aq1, 4194303)
-      store.scalar(X, %am1, len)
+      store.scalar(X, %am1, %len)
+      %dln:u64 = call.direct(vl_nf, W, ni, 3)
+      %aln0:u64 = iadd(950000, %acnt)
+      %alnm:u64 = bit.and(%aln0, 4194303)
+      store.scalar(X, %alnm, %dln)
       %nac:u64 = iadd(%acnt, 1)
       store.scalar(X, 939999, %nac)
     }

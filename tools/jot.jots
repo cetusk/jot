@@ -8,7 +8,7 @@
 @const bytes JO_EXT = utf8("link|opt|rv64|spirv|migrate|desugar|probe")
 @const bytes JO_GTEXT = utf8(".jotg@node --format\0-o\0dll\0elf-so\0pe-exe\0elf-exe\0elf-kernel\0.dll.so.exe.elfJOT-GRAPH-BUILD/1 BUILT nodes=--unsafe-skip-verify--allow-deferred\0.jots")
 @const bytes JO_GMERGED = utf8(".merged.jots@import @module @unit @cap.grant(@const @type @fn ")
-@const bytes JO_V48 = utf8("--emit-map\0--step-limit--fn--map.jotmap")
+@const bytes JO_V48 = utf8("--emit-map\0--step-limit--fn--map.jotmap--allow-deferred")
 @const bytes JO_DS_T = utf8("--check-needs\0-o\0.ds.tmp.jots--tree\0.list")
 @const bytes JO_CPU_T = utf8("--cpu\0--silicon-profile\0native\0--json\0.profile.json")
 @fn jo_cpu_eq(H:region_mut<u8,1048576>, off:u64, n:u64, co:u64, cn:u64) -> u64 {
@@ -270,8 +270,9 @@
     %hp:u64 = iadd(off, %i)
     %hm:u64 = bit.and(%hp, 1048575)
     %hb:u8 = load.scalar<u8>(H, %hm)
+    %vlen:u64 = const.len(JO_V48)
     %vp:u64 = iadd(vo, %i)
-    %vok:bool = cmp.lt(%vp, 39)
+    %vok:bool = cmp.lt(%vp, %vlen)
     %vs:u64 = select.scalar(%vok, %vp, %k0)
     %vb:u8 = const.load<u8>(JO_V48, %vs)
     %eqb:bool = cmp.eq(%hb, %vb)
@@ -290,8 +291,9 @@
     proof.terminates(max_steps = 64)
     %go:bool = cmp.lt(%i, vn)
     wave.cond(%go)
+    %vlen:u64 = const.len(JO_V48)
     %vp:u64 = iadd(vo, %i)
-    %vok:bool = cmp.lt(%vp, 39)
+    %vok:bool = cmp.lt(%vp, %vlen)
     %vs:u64 = select.scalar(%vok, %vp, %k0)
     %vb:u8 = const.load<u8>(JO_V48, %vs)
     %vu:u64 = cast.zext<u64>(%vb)
@@ -1750,6 +1752,7 @@
     wave.if (%ok_h) {
       call.direct(pl_npack, W)
       call.direct(jo_narg, H, W, N, ai)
+      call.direct(jo_pack_incs, H, W, N)
       call.direct(jo_ds_nlit, W, N, 0, 14)
       call.direct(jo_mode, W, 2, 2)
       store.scalar(W, 12008, 760000)
@@ -1791,6 +1794,7 @@
         %tn:u64 = iadd(%hn, 12)
         call.direct(pl_npack, W)
         call.direct(jo_narg, H, W, N, ai)
+        call.direct(jo_pack_incs, H, W, N)
         call.direct(jo_ds_nlit, W, N, 14, 3)
         call.direct(pl_nh, H, W, N, %dst0, %tn)
         call.direct(jo_ds_nlit, W, N, 29, 7)
@@ -1817,6 +1821,7 @@
         wave.if (%err_c) {
           call.direct(pl_npack, W)
           call.direct(jo_narg, H, W, N, ai)
+          call.direct(jo_pack_incs, H, W, N)
           call.direct(jo_ds_nlit, W, N, 0, 14)
           %erc:u64 = call.direct(jo_run, P, H, W, E, N, 18)
           store.scalar(W, 246, %erc)
@@ -2485,6 +2490,31 @@
   wave.if (%t4) {
     call.direct(jo_nlit, W, N, 2084, 7)
   }
+  %z_ad0:u64 = const.u64(0)
+  wave.while iter(%ad_i = %z_ad0) -> (%ad_iE) {
+    proof.terminates(max_steps = 256)
+    %ad_n:u64 = load.scalar<u64>(W, 198)
+    %ad_g:bool = cmp.lt(%ad_i, %ad_n)
+    wave.cond(%ad_g)
+    %ad_m:u64 = bit.and(%ad_i, 255)
+    %ad_p:u64 = iadd(390144, %ad_m)
+    %ad_pm:u64 = bit.and(%ad_p, 524287)
+    %ad_ai:u64 = load.scalar<u64>(W, %ad_pm)
+    %ad_a2:u64 = imul(2, %ad_ai)
+    %ad_ap:u64 = iadd(389632, %ad_a2)
+    %ad_am0:u64 = bit.and(%ad_ap, 524287)
+    %ad_ao:u64 = load.scalar<u64>(W, %ad_am0)
+    %ad_ap1:u64 = iadd(%ad_ap, 1)
+    %ad_am1:u64 = bit.and(%ad_ap1, 524287)
+    %ad_al:u64 = load.scalar<u64>(W, %ad_am1)
+    %ad_eq:u64 = call.direct(jo_v48_eq, H, %ad_ao, %ad_al, 39, 16)
+    %ad_is:bool = cmp.eq(%ad_eq, 1)
+    wave.if (%ad_is) {
+      call.direct(pl_nh, H, W, N, %ad_ao, %ad_al)
+    }
+    %nad_i:u64 = iadd(%ad_i, 1)
+    wave.yield(%nad_i)
+  }
   %t5:u64 = select.scalar(%t4, 2, 1)
   call.direct(jo_mode, W, %t5, 1)
   store.scalar(W, 12008, 0)
@@ -2556,7 +2586,10 @@
           %t37:u64 = bit.and(%t36, 524287)
           %t38:u64 = load.scalar<u64>(W, %t37)
           %t39:u64 = call.direct(jo_kw, H, W, %t35, %t38, 2241, 47)
-          %t40:bool = cmp.le(%t39, 1)
+          %v48_ad:u64 = call.direct(jo_v48_eq, H, %t35, %t38, 39, 16)
+          %b_ad_h:bool = cmp.eq(%v48_ad, 1)
+          %t40a:bool = cmp.le(%t39, 1)
+          %t40:bool = bit.or(%t40a, %b_ad_h)
           wave.if (%t40) {
             call.direct(pl_nh, H, W, N, %t35, %t38)
           }
@@ -2694,12 +2727,16 @@
         %cv_sl:u64 = call.direct(jo_v48_eq, H, %t15, %t18, 11, 12)
         %cv_fn:u64 = call.direct(jo_v48_eq, H, %t15, %t18, 23, 4)
         %cv_mp:u64 = call.direct(jo_v48_eq, H, %t15, %t18, 27, 5)
+        %cv_ad:u64 = call.direct(jo_v48_eq, H, %t15, %t18, 39, 16)
         %cv_0:u64 = bit.or(%cv_sl, %cv_fn)
         %cv_1:u64 = bit.or(%cv_0, %cv_mp)
         %is_v48_v:bool = cmp.ne(%cv_1, 0)
-        %is_ext_v:bool = bit.or(%is_inc_v, %is_v48_v)
+        %is_ad_v:bool = cmp.eq(%cv_ad, 1)
+        %is_ext_v0:bool = bit.or(%is_inc_v, %is_v48_v)
+        %is_ext_v:bool = bit.or(%is_ext_v0, %is_ad_v)
         wave.if (%is_ext_v) {
-          %is_sep_i:bool = cmp.eq(%t18, 2)
+          %is_sep_i0:bool = cmp.eq(%t18, 2)
+          %is_sep_i:bool = bit.and(%is_inc_v, %is_sep_i0)
           %is_sep_v:bool = bit.or(%is_sep_i, %is_v48_v)
           wave.if (%is_sep_v) {
             store.scalar(W, 215, 1)
@@ -2813,8 +2850,34 @@
       call.direct(pl_npack, W)
       call.direct(pl_nh, H, W, N, %t65, %t70)
       wave.if (%t55) {
+        call.direct(jo_pack_incs, H, W, N)
         call.direct(jo_nlit, W, N, 2407, 7)
         call.direct(jo_narg, H, W, N, %t38)
+        %z_ad1:u64 = const.u64(0)
+        wave.while iter(%ad1_i = %z_ad1) -> (%ad1_iE) {
+          proof.terminates(max_steps = 256)
+          %ad1_n:u64 = load.scalar<u64>(W, 198)
+          %ad1_g:bool = cmp.lt(%ad1_i, %ad1_n)
+          wave.cond(%ad1_g)
+          %ad1_m:u64 = bit.and(%ad1_i, 255)
+          %ad1_p:u64 = iadd(390144, %ad1_m)
+          %ad1_pm:u64 = bit.and(%ad1_p, 524287)
+          %ad1_ai:u64 = load.scalar<u64>(W, %ad1_pm)
+          %ad1_a2:u64 = imul(2, %ad1_ai)
+          %ad1_ap:u64 = iadd(389632, %ad1_a2)
+          %ad1_am0:u64 = bit.and(%ad1_ap, 524287)
+          %ad1_ao:u64 = load.scalar<u64>(W, %ad1_am0)
+          %ad1_ap1:u64 = iadd(%ad1_ap, 1)
+          %ad1_am1:u64 = bit.and(%ad1_ap1, 524287)
+          %ad1_al:u64 = load.scalar<u64>(W, %ad1_am1)
+          %ad1_eq:u64 = call.direct(jo_v48_eq, H, %ad1_ao, %ad1_al, 39, 16)
+          %ad1_is:bool = cmp.eq(%ad1_eq, 1)
+          wave.if (%ad1_is) {
+            call.direct(pl_nh, H, W, N, %ad1_ao, %ad1_al)
+          }
+          %nad1_i:u64 = iadd(%ad1_i, 1)
+          wave.yield(%nad1_i)
+        }
       }
       wave.else {
         call.direct(jo_nlit, W, N, 2414, 9)

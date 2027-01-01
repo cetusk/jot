@@ -278,6 +278,28 @@ inline float ptx_ex2_approx_model(float x) {
     return float(std::ldexp(p, int(n)));
 }
 
+// Phase 7.44 (G-3): deterministic, host-independent model of lg2.approx.f32 (no libm log2 call):
+// IEEE double frexp + degree-13 atanh series, relative error < 2^-40, rounded once to f32.
+// Special values follow PTX ISA: NaN or x < 0 -> canonical NaN, +/-0 -> -Inf, +Inf -> +Inf.
+inline float ptx_lg2_approx_model(float x) {
+    if (x != x || x < 0.0f) return std::bit_cast<float>(0x7FFFFFFFu);
+    if (x == 0.0f) return std::bit_cast<float>(0xFF800000u);
+    if (std::bit_cast<uint32_t>(x) == 0x7F800000u) return x;
+    int exp = 0;
+    double m = std::frexp(double(x), &exp);
+    if (m < 0.70710678118654752440) {
+        m *= 2.0;
+        --exp;
+    }
+    const double y = (m - 1.0) / (m + 1.0);
+    const double y2 = y * y;
+    static constexpr double c[7] = {1.0, 1.0 / 3.0, 1.0 / 5.0, 1.0 / 7.0, 1.0 / 9.0, 1.0 / 11.0, 1.0 / 13.0};
+    double p = c[6];
+    for (int k = 5; k >= 0; --k) p = std::fma(p, y2, c[k]);
+    const double ln_m = 2.0 * y * p;
+    return float(double(exp) + ln_m * 1.44269504088896340736);
+}
+
 // =====================================================================================
 // Types, operands, instructions
 // =====================================================================================
@@ -401,7 +423,7 @@ struct Opnd {
 
 enum class Op : uint8_t {
     Mov, LdParam, LdGlobal, StGlobal, LdShared, StShared, Add, Sub, MulLo, MulWide, MulF, MadLo, MadWide, Fma, Div, Rem, Sqrt,
-    Ex2, Min, Max, Neg, Abs, And, Or, Xor, Not, Shl, Shr, Setp, Selp, Cvt, Cvta, Bra, Bar, ShflBfly, ShflDown, Membar, Ret,
+    Ex2, Lg2, Min, Max, Neg, Abs, And, Or, Xor, Not, Shl, Shr, Setp, Selp, Cvt, Cvta, Bra, Bar, ShflBfly, ShflDown, Membar, Ret,
     CpAsync, CpAsyncCommit, CpAsyncWait, MmaSync
 };
 
@@ -477,6 +499,9 @@ inline std::vector<Tok> tokenize(std::string_view t, std::vector<Diagnostic>& di
     std::vector<Tok> out;
     uint32_t line = 1;
     size_t i = 0;
+    if (t.size() >= 3 && static_cast<uint8_t>(t[0]) == 0xEF && static_cast<uint8_t>(t[1]) == 0xBB && static_cast<uint8_t>(t[2]) == 0xBF) {
+        i = 3;
+    }
     while (i < t.size()) {
         const char c = t[i];
         if (c == '\n') {
@@ -1366,14 +1391,14 @@ private:
             in.ty = *t;
             return dst_src(3);
         }
-        if (b == "sqrt" || b == "ex2") {
+        if (b == "sqrt" || b == "ex2" || b == "lg2") {
             if (p.size() != 3) return illegal(opc);
             const auto t = parse_ty(p[2]);
             if (!t || !ty_float(*t)) return illegal(opc);
             if (b == "sqrt" && p[1] == "rn") in.rnd = Rnd::Rn;
             else if (p[1] == "approx" && *t == Ty::F32) in.rnd = Rnd::Approx;
             else return illegal(opc);
-            in.op = b == "sqrt" ? Op::Sqrt : Op::Ex2;
+            in.op = b == "sqrt" ? Op::Sqrt : b == "ex2" ? Op::Ex2 : Op::Lg2;
             in.ty = *t;
             return dst_src(2);
         }
@@ -2343,7 +2368,7 @@ inline uint64_t ptx_inst_cost(const Inst& x) {
         case Op::CpAsyncCommit: case Op::CpAsyncWait: return 16;
         case Op::ShflBfly: case Op::ShflDown: case Op::MmaSync: return 32;
         case Op::Div: case Op::Rem: return ty_float(x.ty) ? 80 : 160;
-        case Op::Sqrt: case Op::Ex2: return 80;
+        case Op::Sqrt: case Op::Ex2: case Op::Lg2: return 80;
         default: return 4;
     }
 }
@@ -3396,6 +3421,7 @@ private:
             }
             case Op::Sqrt: wr(ti, dreg, t == Ty::F32 ? bf(std::sqrt(f(a(1)))) : bd(std::sqrt(d(a(1)))), t); break;
             case Op::Ex2: wr(ti, dreg, bf(ptx_ex2_approx_model(f(a(1)))), t); break;
+            case Op::Lg2: wr(ti, dreg, bf(ptx_lg2_approx_model(f(a(1)))), t); break;
             case Op::Min: case Op::Max: {
                 const bool mn = x.op == Op::Min;
                 uint64_t r;

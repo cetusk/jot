@@ -4619,7 +4619,9 @@
     %t44:u64 = bit.and(%t43, 1048575)
     %t45:u8 = load.scalar<u8>(H, %t44)
     %t46:u64 = cast.zext<u64>(%t45)
-    %t47:bool = cmp.ne(%t46, 47)
+    %t47a:bool = cmp.ne(%t46, 47)
+    %t47b:bool = cmp.ne(%t46, 92)
+    %t47:bool = bit.and(%t47a, %t47b)
     %t48:bool = bit.and(%t40, %t47)
     wave.if (%t48) {
       %t49:u64 = const.u64(47)

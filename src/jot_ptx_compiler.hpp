@@ -663,6 +663,14 @@ private:
             if (want && v.ty != *want) fail(std::format("parameter {} is {}, expected {}", tok, vt_name(v.ty), vt_name(*want)));
             return v;
         }
+        if (tok == "true" || tok == "false") {
+            if (want && *want != VT::Bool) fail(std::format("boolean literal {} used as {}", tok, vt_name(*want)));
+            Value v;
+            v.ty = VT::Bool;
+            v.vreg = newv(RC::P);
+            ins(tok == "true" ? "setp.eq.u32" : "setp.ne.u32", {V(v.vreg), T("0"), T("0")}, true);
+            return v;
+        }
         if (is_int_lit(tok)) {
             const VT t = want.value_or(VT::U64);
             if (!vt_int(t)) fail(std::format("integer literal {} used as {}", tok, vt_name(t)));
@@ -1154,6 +1162,50 @@ private:
         return bin("mul.rn.f32", p, V(e));
     }
 
+    // flog.fast under fp.mode(bounded_reassoc): SFU lg2.approx.f32 * ln(2).
+    int log_sfu(int x) {
+        static constexpr uint32_t ln2 = 0x3F317218u;
+        const int lg = newv(RC::F), r = newv(RC::F);
+        ins("lg2.approx.f32", {V(lg), V(x)}, true);
+        ins("mul.rn.f32", {V(r), V(lg), T(f32_hex(ln2))}, true);
+        return r;
+    }
+
+    // flog.fast: exact IEEE-754 range-reduction + atanh polynomial matching CPU LogFast (0-ULP parity).
+    int log_fast(int x) {
+        if (fast_exp_) return log_sfu(x);
+        static constexpr uint32_t inv_sqrt2 = 0x3F3504F3u, one = 0x3F800000u, two = 0x40000000u,
+                                  c3 = 0x3F2AAAABu, c5 = 0x3ECCCCCDu, c7 = 0x3E924925u, ln2 = 0x3F317218u;
+        auto bin = [&](const char* opc, int a, POp b) {
+            const int d = newv(RC::F);
+            ins(opc, {V(d), V(a), std::move(b)}, true);
+            return d;
+        };
+        auto fma = [&](int a, POp b, POp c) {
+            const int d = newv(RC::F);
+            ins("fma.rn.f32", {V(d), V(a), std::move(b), std::move(c)}, true);
+            return d;
+        };
+        const int xb = newv(RC::R), xi = newv(RC::R), ei = newv(RC::R), es = newv(RC::R), mb = newv(RC::R), m = newv(RC::F);
+        ins("mov.b32", {V(xb), V(x)}, true);
+        ins("sub.s32", {V(xi), V(xb), T(std::to_string(inv_sqrt2))}, true);
+        ins("shr.s32", {V(ei), V(xi), T("23")}, true);
+        ins("shl.b32", {V(es), V(ei), T("23")}, true);
+        ins("sub.s32", {V(mb), V(xb), V(es)}, true);
+        ins("mov.b32", {V(m), V(mb)}, true);
+        const int num = bin("sub.rn.f32", m, T(f32_hex(one)));
+        const int den = bin("add.rn.f32", m, T(f32_hex(one)));
+        const int y = bin("div.rn.f32", num, V(den));
+        const int y2 = bin("mul.rn.f32", y, V(y));
+        int p = fma(fconst(c7), V(y2), T(f32_hex(c5)));
+        p = fma(p, V(y2), T(f32_hex(c3)));
+        p = fma(p, V(y2), T(f32_hex(two)));
+        p = bin("mul.rn.f32", p, V(y));
+        const int ef = newv(RC::F);
+        ins("cvt.rn.f32.s32", {V(ef), V(ei)}, true);
+        return fma(ef, T(f32_hex(ln2)), V(p));
+    }
+
     // One `%x:T = op(args)` or effect statement.
     void simple(std::string_view head) {
         const auto [lhs, rhs] = split_def(head);
@@ -1324,6 +1376,15 @@ private:
             bind(name, out);
             return;
         }
+        if (op_name == "const.bool") {
+            nargs(1);
+            want(VT::Bool);
+            const std::string_view s = trim(a[0]);
+            if (s != "true" && s != "false") fail(std::format("bad bool literal '{}'", s));
+            ins(s == "true" ? "setp.eq.u32" : "setp.ne.u32", {V(def()), T("0"), T("0")}, true);
+            bind(name, out);
+            return;
+        }
         // --- thread geometry
         static constexpr std::pair<std::string_view, std::string_view> kSp[] = {
             {"gpu.tid_x", "%tid.x"},   {"gpu.tid_y", "%tid.y"},   {"gpu.tid_z", "%tid.z"},   {"gpu.bid_x", "%ctaid.x"},
@@ -1483,7 +1544,11 @@ private:
                 {"cast.i64_to_f64", VT::I64, VT::F64, "cvt.rn.f64.s64"}, {"cast.f32_to_f64", VT::F32, VT::F64, "cvt.f64.f32"},
                 {"cast.f64_to_f32", VT::F64, VT::F32, "cvt.rn.f32.f64"}, {"cast.f32_to_i32_trunc", VT::F32, VT::I32, "cvt.rzi.s32.f32"},
                 {"cast.f32_to_u32_trunc", VT::F32, VT::U32, "cvt.rzi.u32.f32"}, {"cast.f64_to_i64_trunc", VT::F64, VT::I64, "cvt.rzi.s64.f64"},
-                {"cast.bitcast_f32_to_u32", VT::F32, VT::U32, "mov.b32"}, {"cast.bitcast_u32_to_f32", VT::U32, VT::F32, "mov.b32"}};
+                {"cast.u64_to_f64", VT::U64, VT::F64, "cvt.rn.f64.u64"}, {"cast.i64_to_f32", VT::I64, VT::F32, "cvt.rn.f32.s64"},
+                {"cast.u32_to_f64", VT::U32, VT::F64, "cvt.rn.f64.u32"}, {"cast.f32_to_u64_trunc", VT::F32, VT::U64, "cvt.rzi.u64.f32"},
+                {"cast.f64_to_u64_trunc", VT::F64, VT::U64, "cvt.rzi.u64.f64"},
+                {"cast.bitcast_f32_to_u32", VT::F32, VT::U32, "mov.b32"}, {"cast.bitcast_u32_to_f32", VT::U32, VT::F32, "mov.b32"},
+                {"cast.bitcast_f64_to_u64", VT::F64, VT::U64, "mov.b64"}, {"cast.bitcast_u64_to_f64", VT::U64, VT::F64, "mov.b64"}};
             for (const CastRule& r : kC) {
                 if (r.name != op_name) continue;
                 want(r.to);
@@ -1530,6 +1595,14 @@ private:
             want(VT::F32);
             const Value x = get(a[0], VT::F32);
             out.vreg = exp_fast(reg(x));
+            bind(name, out);
+            return;
+        }
+        if (op_name == "flog.fast") {
+            nargs(1);
+            want(VT::F32);
+            const Value x = get(a[0], VT::F32);
+            out.vreg = log_fast(reg(x));
             bind(name, out);
             return;
         }

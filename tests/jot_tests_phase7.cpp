@@ -9966,6 +9966,445 @@ static void test_phase_7_43_v051() {
     std::printf("    [v0.5.1] F-1..F-5 + R-1..R-4 + C-1..C-2 + M-2 (pure jotprobe, --cpu native / --silicon-profile) (%u passed, 0 failed)\n", passed);
 }
 
+// =====================================================================================
+// Phase 7.44 (v0.5.2): Pure-jot LLM Feedback (S-1..S-3, G-3, V-1, D-1, D-2a, D-3, D-4)
+// =====================================================================================
+void test_phase_7_44_v052() {
+    using namespace jot;
+    namespace fs = std::filesystem;
+    const fs::path root = repo_root();
+    const fs::path tmp = fs::temp_directory_path() / "jot_phase7_44_v052";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    auto& ptc = PureToolsCache::get();
+    const fs::path& jotverify_bin = ptc.ensure_tool("jotverify");
+    const fs::path& jotbuild_bin = ptc.ensure_tool("jotbuild");
+    const fs::path& jothybrid_bin = ptc.ensure_tool("jothybrid");
+    const fs::path& jotc_ptx_bin = ptc.ensure_tool("jotc_ptx");
+    const fs::path& jotdesugar_bin = ptc.ensure_tool("jotdesugar");
+    const fs::path& jot_pure_bin = ptc.ensure_unified_jot();
+
+#if defined(_WIN32)
+    const std::string exe_ext = ".exe";
+    const std::string native_fmt = "pe-exe";
+#else
+    const std::string exe_ext = "";
+    const std::string native_fmt = "elf-exe";
+#endif
+
+    auto write_str = [](const fs::path& p, std::string_view s) {
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        check(bool(f), "cannot write " + p.string());
+        f.write(s.data(), std::streamsize(s.size()));
+    };
+
+    unsigned passed = 0;
+
+    // ---- 1. S-3 & S-1: `jot verify --only <fn>` resolves @import "lib/..." + proof.stack_bound(auto) cross-@import ----
+    {
+        const std::string src = R"jots(@import "lib/strconv.jots"
+@module s1s3_mod
+@unit s1s3_unit
+@cap.grant(stdio)
+@fn helper_fmt(Buf:region_mut<u8, 64>, x:f64) -> u64 {
+  proof.stack_bound(auto)
+  %n:u64 = call.direct(strconv_fmt_f64_sci, Buf, 64, 0, x, 4)
+  wave.return(%n)
+}
+@axiom spec(Buf:region_mut<u8, 64>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: Buf -> scalar)
+  req proof.align(Buf, 8)
+  ensures writes(Buf)
+}
+@topology topo(Buf) {
+  tier.residency(Buf, l1_cache)
+}
+@wave pipe<W=1>(Buf) verifies_algebraic(spec) {
+  %x:f64 = const.f64(3.1415)
+  %n:u64 = call.direct(helper_fmt, Buf, %x)
+  wave.return(%n)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(Buf=>rcx, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=256)
+  abi.call_graph(max_depth=16, max_stack_bytes=4096, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)jots";
+        const fs::path sp = tmp / "s1s3_app.jots";
+        const fs::path ds_out = tmp / "s1s3_ds.jots";
+        const fs::path exe_out = tmp / ("s1s3_app" + exe_ext);
+        write_str(sp, src);
+
+        // Pure jotdesugar -I <repo_root> resolves lib/strconv.jots and computes safe auto stack_bound >= 704 + own frame
+        auto [rds, ods] = quote_run_cmd(jotdesugar_bin.string(), {sp.string(), "-I", root.string(), "-o", ds_out.string()});
+        check(rds == 0, "S-1 pure jotdesugar -I failed: " + ods);
+        const std::string ds_txt = read_text(ds_out);
+        check(!ds_txt.contains("proof.stack_bound(auto)"), "S-1 auto stack_bound not expanded: " + ds_txt);
+        auto pos_sb = ds_txt.find("proof.stack_bound(");
+        check(pos_sb != std::string::npos, "S-1 missing proof.stack_bound in desugared output");
+        const uint64_t sb_val = std::stoull(ds_txt.substr(pos_sb + 18));
+        check(sb_val >= 960, "S-1 cross-@import auto stack_bound too small for strconv_fmt_f64_sci(704)+frame: " + std::to_string(sb_val));
+
+        // Pure `jot verify <file> --only helper_fmt -I <repo_root>`
+        auto [rv_only, ov_only] = quote_run_cmd(jot_pure_bin.string(),
+            {"verify", sp.string(), "--only", "helper_fmt", "-I", root.string(), "--tools-dir", ptc.tools_dir.string()});
+        check(rv_only == 0 && ov_only.contains("VERIFIED "), "S-3 pure `jot verify --only helper_fmt -I` failed: " + ov_only);
+
+        // Pure `jot build` with auto stack_bound calling lib/strconv.jots must pass JOT-S1-CERT/1 (no ERROR 8 stack overflow)
+        auto [rb, ob] = quote_run_cmd(jot_pure_bin.string(),
+            {"build", sp.string(), "-I", root.string(), "--format", native_fmt, "-o", exe_out.string(), "--tools-dir", ptc.tools_dir.string()});
+        check(rb == 0 && ob.contains("BUILT "), "S-1 pure `jot build` with cross-@import stack_bound(auto) failed: " + ob);
+
+        // Stage 0 desugarer with imported lib/strconv.jots decls also produces >= 960
+        desugar::SugarDecls s0_decls;
+        desugar::collect_sugar_decls(read_text(root / "lib/strconv.jots"), s0_decls);
+        const std::string s0_ds = desugar::desugar_jots_with_decls(src, s0_decls);
+        auto s0_pos = s0_ds.find("proof.stack_bound(");
+        check(s0_pos != std::string::npos && std::stoull(s0_ds.substr(s0_pos + 18)) >= 960,
+              "S-1 Stage 0 cross-@import auto stack_bound too small");
+        ++passed;
+    }
+
+    // ---- 2. S-2: Cross-branch SSA duplicate parity & first-defined line number (Stage 0 + Pure jotverify) ----
+    {
+        const std::string dup_src = R"jots(@unit s2_dup_ssa
+@cap.grant(none)
+@axiom spec(X:region_mut<u64, 4>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: X -> scalar)
+  req proof.align(X, 8)
+  ensures writes(X)
+}
+@topology topo(X) {
+  tier.residency(X, l1_cache)
+}
+@wave pipe<W=1>(X) verifies_algebraic(spec) {
+  %a:u64 = load.scalar<u64>(X, 0)
+  %c:bool = cmp.gt(%a, 0)
+  wave.if (%c) {
+    %dupv:u64 = const.u64(1)
+    store.scalar(X, 0, %dupv)
+  }
+  wave.else {
+    %dupv:u64 = const.u64(2)
+    store.scalar(X, 0, %dupv)
+  }
+  wave.return(%a)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(X=>rcx) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=128)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)jots";
+        // Stage 0 verify_ir must reject cross-branch duplicate SSA with first-defined line
+        const auto ir_dup = parse_jots(dup_src);
+        check(ir_dup.has_value(), "S-2 parse dup_src failed");
+        const auto vr_dup = verify_ir(*ir_dup);
+        bool s0_got_dup = false;
+        for (const auto& d : vr_dup.diagnostics) {
+            if (d.code == "ir.dup_ssa" && d.message.contains("%dupv") && d.message.contains("first defined at line 16")) {
+                s0_got_dup = true;
+            }
+        }
+        check(!vr_dup.ok && s0_got_dup, "S-2 Stage 0 verify_ir missed cross-branch duplicate SSA or first-defined line 16");
+
+        // Pure jotverify must also reject with ir.dup_ssa and first defined at line 16
+        const fs::path dp = tmp / "s2_dup.jots";
+        write_str(dp, dup_src);
+        auto [rv, ov] = quote_run_cmd(jotverify_bin.string(), {dp.string()});
+        check(rv != 0 && ov.contains("ir.dup_ssa") && ov.contains("%dupv") && ov.contains("first defined at line 16"),
+              "S-2 pure jotverify missed cross-branch dup SSA or first-defined line: " + ov);
+        ++passed;
+    }
+
+    // ---- 3. D-1 & G-3: UTF-8 BOM skip + PTX flog.fast (0-ULP strict_ieee + bounded_reassoc) + casts + bool literals ----
+    {
+        // Strict IEEE PTX kernel with UTF-8 BOM, flog.fast, cast.u32_to_f32, cast.u64_to_f32, cast.f32_to_u32_trunc,
+        // cast.bitcast_f32_to_u32/u32_to_f32, const.bool(true/false), and bare true/false literals
+        const std::string ptx_strict_body = R"jots(@unit g3_log_strict
+@cap.grant(none)
+@axiom spec(N:u64, X:region<f32, N>, Out:region_mut<f32, N>) -> void {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: X -> Out)
+  req proof.align(X, 4)
+  req proof.align(Out, 4)
+  req region.disjoint(X, Out)
+  ensures writes(Out)
+}
+@topology topo(N, X, Out) {
+  gpu.block(32, 1, 1)
+  gpu.grid(ceil_div(N, 32), 1, 1)
+  tier.residency(X, gpu_global)
+  tier.residency(Out, gpu_global)
+}
+@wave pipe<W=1>(N, X, Out) verifies_algebraic(spec) {
+  %tid:u64 = gpu.tid_x()
+  %bid:u64 = gpu.bid_x()
+  %bdim:u64 = gpu.bdim_x()
+  %base:u64 = imul(%bid, %bdim)
+  %idx:u64 = iadd(%base, %tid)
+  %inb:bool = cmp.lt(%idx, N)
+  %bt:bool = const.bool(true)
+  %bf:bool = const.bool(false)
+  %c1:bool = bit.and(%inb, %bt)
+  %c2:bool = bit.or(%c1, %bf)
+  %c3:bool = bit.and(%c2, true)
+  %c4:bool = bit.or(%c3, false)
+  wave.if (%c4) {
+    %x:f32 = load.scalar<f32>(X, %idx)
+    %lg:f32 = flog.fast(%x)
+    %u32v:u32 = cast.trunc<u32>(%idx)
+    %f_from_u32:f32 = cast.u32_to_f32(%u32v)
+    %f_from_u64:f32 = cast.u64_to_f32(%idx)
+    %diff_u:f32 = fsub(%f_from_u32, %f_from_u64)
+    %bits:u32 = cast.bitcast_f32_to_u32(%lg)
+    %lg_rt:f32 = cast.bitcast_u32_to_f32(%bits)
+    %res:f32 = fadd(%lg_rt, %diff_u)
+    store.scalar(Out, %idx, %res)
+  }
+  wave.return_void
+}
+@silicon[nvidia.ptx_sm80] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  gpu.max_regs(64)
+  proof.hazard_free(no_trap, no_syscall, no_indirect_branch, barrier_uniform, shared_bounds, no_local_memory)
+}
+)jots";
+        const std::string ptx_strict_bom = std::string("\xEF\xBB\xBF") + ptx_strict_body;
+        const fs::path sp_bom = tmp / "g3_log_strict_bom.jots";
+        const fs::path ptx_out_p = tmp / "g3_log_strict_pure.ptx";
+        write_str(sp_bom, ptx_strict_bom);
+
+        // Stage 0: parse_jots (BOM) + compile_ptx_unit + verify_ptx_kernel
+        const auto ir_s0 = parse_jots(ptx_strict_bom);
+        check(ir_s0.has_value(), "D-1 Stage 0 parse_jots failed on UTF-8 BOM PTX unit");
+        PtxBuildOptions ptx_opt;
+        ptx_opt.sm = "sm_80";
+        const auto s0_ptx = compile_ptx_unit(*ir_s0, ptx_opt);
+        check(s0_ptx.has_value(), "G-3 Stage 0 compile_ptx_unit(flog.fast strict_ieee) failed: " + (s0_ptx ? std::string{} : s0_ptx.error()));
+        check(!s0_ptx->ptx.contains("lg2.approx"), "G-3 strict_ieee PTX must not use lg2.approx");
+        const auto pol_s0 = ptx_policy_for_unit(*ir_s0);
+        check(pol_s0.has_value(), "G-3 ptx_policy_for_unit failed");
+        const auto cert_s0 = verify_ptx_kernel(s0_ptx->ptx, *pol_s0);
+        check(cert_s0.verified, "G-3 Stage 0 JOT-PTX-CERT/1 rejected strict_ieee flog.fast PTX");
+
+        // Pure jotc_ptx: compiles & verifies the exact BOM-prefixed file!
+        auto [rp_v, op_v] = quote_run_cmd(jotc_ptx_bin.string(), {sp_bom.string(), "--verify", "--arch", "sm_80"});
+        check(rp_v == 0 && op_v.contains("VERIFIED "), "D-1/G-3 pure jotc_ptx --verify (BOM + flog.fast + casts + bool) failed: " + op_v);
+        auto [rp_b, op_b] = quote_run_cmd(jotc_ptx_bin.string(), {sp_bom.string(), "-o", ptx_out_p.string(), "--arch", "sm_80"});
+        check(rp_b == 0 && op_b.contains("BUILT "), "D-1/G-3 pure jotc_ptx build failed: " + op_b);
+
+        // Verify pure-emitted PTX with Stage 0 JOT-PTX-CERT/1 + emulate both Stage 0 and pure PTX for 0-ULP CPU LogFast parity!
+        const std::string ptx_pure_raw = read_text(ptx_out_p);
+        const auto ptx_pure_body = ptx_artifact_body(ptx_pure_raw);
+        check(ptx_pure_body.has_value(), "G-3 ptx_artifact_body failed on pure strict PTX");
+        const std::string ptx_pure_txt(*ptx_pure_body);
+        const auto cert_p = verify_ptx_kernel(ptx_pure_txt, *pol_s0);
+        check(cert_p.verified, "G-3 Stage 0 JOT-PTX-CERT/1 rejected pure jotc_ptx flog.fast PTX");
+
+        // CPU LogFast reference (exact formula from src/jot_wave_compiler.hpp:364-374)
+        auto cpu_log_fast = [](float x) -> float {
+            const uint32_t xb = std::bit_cast<uint32_t>(x);
+            const int32_t xi = int32_t(xb - 0x3F3504F3u);
+            const int32_t ei = xi >> 23;
+            const uint32_t mb = xb - uint32_t(ei << 23);
+            const float m = std::bit_cast<float>(mb);
+            const float y = (m - 1.0f) / (m + 1.0f);
+            const float y2 = y * y;
+            float p = std::fma(std::bit_cast<float>(0x3E924925u), y2, std::bit_cast<float>(0x3ECCCCCDu));
+            p = std::fma(p, y2, std::bit_cast<float>(0x3F2AAAABu));
+            p = std::fma(p, y2, 2.0f);
+            p = p * y;
+            return std::fma(float(ei), std::bit_cast<float>(0x3F317218u), p);
+        };
+
+        std::vector<float> X_in(32), Out_s0(32, 0.0f), Out_pure(32, 0.0f);
+        for (uint32_t i = 0; i < 32; ++i) X_in[i] = 0.05f * float(i + 1) * float(i + 1);
+        std::vector<PtxEmuArg> a_s0 = {PtxEmuArg::u64(32), PtxEmuArg::region(std::span<const float>(X_in)), PtxEmuArg::region(std::span<float>(Out_s0))};
+        std::vector<PtxEmuArg> a_pu = {PtxEmuArg::u64(32), PtxEmuArg::region(std::span<const float>(X_in)), PtxEmuArg::region(std::span<float>(Out_pure))};
+        const auto emu_s0 = emulate_ptx_grid(cert_s0, s0_ptx->ptx, PtxLaunchDims{{1, 1, 1}, {32, 1, 1}}, a_s0);
+        const auto emu_pu = emulate_ptx_grid(cert_p, ptx_pure_txt, PtxLaunchDims{{1, 1, 1}, {32, 1, 1}}, a_pu);
+        check(emu_s0.ok && emu_pu.ok, "G-3 PTX emulation failed: " + emu_s0.message + " / " + emu_pu.message);
+        for (uint32_t i = 0; i < 32; ++i) {
+            const uint32_t ref_b = std::bit_cast<uint32_t>(cpu_log_fast(X_in[i]));
+            const uint32_t s0_b = std::bit_cast<uint32_t>(Out_s0[i]);
+            const uint32_t pu_b = std::bit_cast<uint32_t>(Out_pure[i]);
+            check(s0_b == ref_b && pu_b == ref_b,
+                  std::format("G-3 flog.fast strict_ieee 0-ULP mismatch[{}]: ref=0x{:08x} s0=0x{:08x} pure=0x{:08x}", i, ref_b, s0_b, pu_b));
+        }
+
+        // bounded_reassoc emits lg2.approx.f32 and passes JOT-PTX-CERT/1 (Stage 0 + pure),
+        // while strict_ieee policy MUST reject raw lg2.approx.f32 fail-closed!
+        std::string ptx_fast_body = ptx_strict_body;
+        const size_t fm_pos = ptx_fast_body.find("strict_ieee");
+        check(fm_pos != std::string::npos, "replace strict_ieee");
+        ptx_fast_body.replace(fm_pos, 11, "bounded_reassoc");
+        const fs::path sp_fast = tmp / "g3_log_fast.jots";
+        const fs::path ptx_fast_out = tmp / "g3_log_fast_pure.ptx";
+        write_str(sp_fast, ptx_fast_body);
+        auto [rf_b, of_b] = quote_run_cmd(jotc_ptx_bin.string(), {sp_fast.string(), "-o", ptx_fast_out.string(), "--arch", "sm_80"});
+        check(rf_b == 0 && of_b.contains("BUILT "), "G-3 pure jotc_ptx bounded_reassoc flog.fast failed: " + of_b);
+        const std::string ptx_fast_raw = read_text(ptx_fast_out);
+        const auto ptx_fast_b = ptx_artifact_body(ptx_fast_raw);
+        check(ptx_fast_b.has_value(), "G-3 ptx_artifact_body failed on pure fast PTX");
+        const std::string ptx_fast_txt(*ptx_fast_b);
+        check(ptx_fast_txt.contains("lg2.approx.f32"), "G-3 bounded_reassoc flog.fast should emit lg2.approx.f32");
+        const auto ir_fast = parse_jots(ptx_fast_body);
+        const auto pol_fast = ptx_policy_for_unit(*ir_fast);
+        check(pol_fast.has_value() && verify_ptx_kernel(ptx_fast_txt, *pol_fast).verified,
+              "G-3 Stage 0 JOT-PTX-CERT/1 rejected bounded_reassoc lg2.approx.f32");
+        // Fail-closed: strict_ieee policy MUST reject lg2.approx.f32!
+        const auto cert_strict_rej = verify_ptx_kernel(ptx_fast_txt, *pol_s0);
+        check(!cert_strict_rej.verified, "G-3 TCB MUST reject lg2.approx.f32 under strict_ieee policy");
+        // Raw PTX with UTF-8 BOM accepted by --verify-ptx
+        const fs::path ptx_bom_raw = tmp / "g3_raw_bom.ptx";
+        write_str(ptx_bom_raw, std::string("\xEF\xBB\xBF") + ptx_pure_txt);
+        auto [rp_raw, op_raw] = quote_run_cmd(jotc_ptx_bin.string(), {"--verify-ptx", ptx_bom_raw.string()});
+        check(rp_raw == 0 && op_raw.contains("VERIFIED "), "D-1 pure jotc_ptx --verify-ptx failed on BOM PTX: " + op_raw);
+        ++passed;
+    }
+
+    // ---- 4. V-1: Pure jothybrid --help documents --step-limit/--fn/--only and accepts --only <fn> ----
+    {
+        auto [rh_h, oh_h] = quote_run_cmd(jothybrid_bin.string(), {"--help"});
+        check(rh_h == 0 && oh_h.contains("--step-limit") && oh_h.contains("--fn") && oh_h.contains("--only"),
+              "V-1 jothybrid --help missing --step-limit/--fn/--only: " + oh_h);
+
+        const std::string mod_src = R"jots(@module v1_mod
+@unit v1_unit
+@cap.grant(none)
+@fn add7(x:u64) -> u64 {
+  proof.stack_bound(256)
+  %r:u64 = iadd(x, 7)
+  wave.return(%r)
+}
+@axiom spec(Buf:region_mut<u64, 4>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: Buf -> scalar)
+  req proof.align(Buf, 8)
+  ensures writes(Buf)
+}
+@topology topo(Buf) {
+  tier.residency(Buf, l1_cache)
+}
+@wave pipe<W=1>(Buf) verifies_algebraic(spec) {
+  %x:u64 = load.scalar<u64>(Buf, 0)
+  %y:u64 = call.direct(add7, %x)
+  store.scalar(Buf, 0, %y)
+  wave.return(%y)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(Buf=>rcx) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=128)
+  abi.call_graph(max_depth=16, max_stack_bytes=4096, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)jots";
+        const fs::path mp = tmp / "v1_mod.jots", md = tmp / "v1_mod.dll";
+        write_str(mp, mod_src);
+        auto [rb, ob] = quote_run_cmd(jotbuild_bin.string(), {mp.string(), "--format", "dll", "-o", md.string()});
+        check(rb == 0, "V-1 build v1_mod: " + ob);
+        auto [rh, oh] = quote_run_cmd(jothybrid_bin.string(), {mp.string(), "--binary", md.string(), "--only", "add7", "--step-limit", "50000", "--no-cache"});
+        check(rh == 0 && oh.contains("VERIFIED "), "V-1 jothybrid --only add7 --step-limit 50000 failed: " + oh);
+        ++passed;
+    }
+
+    // ---- 5. D-3 & D-4: Side-effect discard (_:T = ..., wave.drop(...)) + multi-line @axiom/@fn signatures ----
+    {
+        const std::string sugar_src = R"jots(@module d3d4_mod
+@unit d3d4_unit
+@cap.grant(stdio)
+@fn ml_helper(
+  a:u64,
+  b:u64,
+  c:u64
+) -> u64 {
+  proof.stack_bound(auto)
+  _:u64 = iadd(a, b)
+  _:u64 = eval(a + b * 2)
+  %s:u64 = iadd(a, b)
+  %t:u64 = iadd(%s, c)
+  wave.drop(%s)
+  wave.return(%t)
+}
+@axiom spec(
+  Buf:region_mut<u8, 16>,
+  Aux:region_mut<u8, 16>
+) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: Buf -> scalar)
+  req proof.align(Buf, 8)
+  req proof.align(Aux, 8)
+  req region.disjoint(Buf, Aux)
+  ensures writes(Buf, Aux)
+}
+@topology topo(Buf, Aux) {
+  tier.residency(Buf, l1_cache)
+  tier.residency(Aux, l1_cache)
+}
+@wave pipe<W=1>(Buf, Aux) verifies_algebraic(spec) {
+  %msg:local_mut<u8, 4> = local.buf<u8, 4>()
+  store.scalar(%msg, 0, 79)
+  store.scalar(%msg, 1, 75)
+  store.scalar(%msg, 2, 10)
+  wave.drop(cap.stdio_write(%msg, 3))
+  _:u64 = cap.stdio_write(%msg, 0)
+  %r:u64 = call.direct(ml_helper, 10, 20, 12)
+  store.scalar(Buf, 0, 1)
+  store.scalar(Aux, 0, 2)
+  wave.return(%r)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(Buf=>rcx, Aux=>rdx, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=256)
+  abi.call_graph(max_depth=16, max_stack_bytes=4096, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)jots";
+        // Stage 0 desugar + verify
+        check(desugar::needs_desugar(sugar_src), "D-3/D-4 Stage 0 needs_desugar should detect _:/wave.drop/multi-line sig");
+        const std::string s0_out = desugar::desugar_jots(sugar_src);
+        const auto s0_ir = parse_jots(s0_out);
+        check(s0_ir.has_value(), "D-3/D-4 Stage 0 parse_jots(desugar_jots) failed:\n" + s0_out);
+        const auto s0_vr = verify_ir(*s0_ir);
+        check(s0_vr.ok, "D-3/D-4 Stage 0 verify_ir failed");
+
+        // Pure toolchain: `jot verify` + `jot build` + live execute
+        const fs::path sp = tmp / "d3d4_app.jots", ep = tmp / ("d3d4_app" + exe_ext);
+        write_str(sp, sugar_src);
+        auto [rv, ov] = quote_run_cmd(jot_pure_bin.string(), {"verify", sp.string(), "--no-cache", "--tools-dir", ptc.tools_dir.string()});
+        check(rv == 0 && ov.contains("VERIFIED "), "D-3/D-4 pure `jot verify` failed: " + ov);
+        auto [rb, ob] = quote_run_cmd(jot_pure_bin.string(), {"build", sp.string(), "--format", native_fmt, "-o", ep.string(), "--tools-dir", ptc.tools_dir.string()});
+        check(rb == 0 && ob.contains("BUILT "), "D-3/D-4 pure `jot build` failed: " + ob);
+        auto [rr, orr] = quote_run_cmd(ep.string(), {});
+        check(rr == 42 && orr.contains("OK"), "D-3/D-4 live exe rc=" + std::to_string(rr) + " out=" + orr);
+        ++passed;
+    }
+
+    // ---- 6. D-2a: Release workflow bundles kernels/morph/ & mo_kdir auto-discovery ----
+    {
+        const std::string rel_yml = read_text(root / ".github/workflows/release.yml");
+        check(rel_yml.contains("dist/jot-linux-x86_64/kernels/morph") && rel_yml.contains("dist\\jot-windows-x86_64\\kernels\\morph"),
+              "D-2a release.yml must bundle kernels/morph/*.jots for Linux and Windows");
+        ++passed;
+    }
+
+    fs::remove_all(tmp, ec);
+    std::printf("    [v0.5.2] Pure-jot LLM Feedback: S-1..S-3, G-3, V-1, D-1, D-2a, D-3, D-4 (%u passed, 0 failed)\n", passed);
+}
+
 }  // namespace
 
 void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -10076,6 +10515,9 @@ void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(115, "v0.5.1 Production Feedback (F-1..F-5, R-1..R-4, C-1..C-2) & M-2 Pure jot probe / Profile-Driven Builds", [] {
         test_phase_7_43_v051();
+    });
+    suite(116, "v0.5.2 Pure-jot LLM Feedback (S-1..S-3, G-3 PTX Parity, V-1, D-1 BOM, D-2a Morph, D-3/D-4 Sugar)", [] {
+        test_phase_7_44_v052();
     });
 }
 

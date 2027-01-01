@@ -43,6 +43,10 @@ inline std::string_view trim_sv(std::string_view s) {
 }
 
 inline std::vector<std::string> split_lines_keep(std::string_view src) {
+    if (src.size() >= 3 && static_cast<unsigned char>(src[0]) == 0xEFu &&
+        static_cast<unsigned char>(src[1]) == 0xBBu && static_cast<unsigned char>(src[2]) == 0xBFu) {
+        src.remove_prefix(3);
+    }
     std::vector<std::string> out;
     size_t i = 0;
     while (i < src.size()) {
@@ -54,6 +58,78 @@ inline std::vector<std::string> split_lines_keep(std::string_view src) {
         i = (j < src.size()) ? (j + 1) : j;
     }
     return out;
+}
+
+inline int paren_delta_line(std::string_view s) {
+    bool in_str = false, esc = false;
+    int delta = 0;
+    for (size_t i = 0; i < s.size(); ++i) {
+        const char c = s[i];
+        if (in_str) {
+            if (esc) esc = false;
+            else if (c == '\\') esc = true;
+            else if (c == '"') in_str = false;
+            continue;
+        }
+        if (c == '"') { in_str = true; continue; }
+        if (c == '/' && i + 1 < s.size() && s[i + 1] == '/') break;
+        if (c == '(') ++delta;
+        else if (c == ')') --delta;
+    }
+    return delta;
+}
+
+inline bool has_multiline_sig(std::string_view src) {
+    size_t i = 0;
+    while (i < src.size()) {
+        size_t j = src.find('\n', i);
+        if (j == std::string_view::npos) j = src.size();
+        const std::string_view tr = trim_sv(src.substr(i, j - i));
+        if ((tr.starts_with("@axiom ") || tr.starts_with("@fn ")) && paren_delta_line(tr) > 0) {
+            return true;
+        }
+        i = (j < src.size()) ? (j + 1) : j;
+    }
+    return false;
+}
+
+inline std::string strip_line_comment(std::string_view line);
+
+inline void join_multiline_sigs(std::vector<std::string>& lines) {
+    for (size_t i = 0; i < lines.size(); ++i) {
+        const std::string_view tr = trim_sv(lines[i]);
+        if (!tr.starts_with("@axiom ") && !tr.starts_with("@fn ")) continue;
+        int pd = paren_delta_line(tr);
+        if (pd <= 0) continue;
+        std::string joined(tr);
+        size_t j = i + 1;
+        while (j < lines.size() && pd > 0) {
+            const std::string clean = strip_line_comment(lines[j]);
+            const std::string_view ct = trim_sv(clean);
+            if (!ct.empty()) {
+                const bool no_sp_before = (!joined.empty() && joined.back() == '(') ||
+                                          ct.front() == ')' || ct.front() == ',';
+                if (!no_sp_before && !joined.empty()) joined.push_back(' ');
+                joined.append(ct);
+                pd += paren_delta_line(ct);
+            }
+            lines[j].clear();
+            ++j;
+        }
+        // If return type / opening brace spilled onto the immediately following line, join it too.
+        if (pd == 0 && joined.find('{') == std::string::npos && j < lines.size()) {
+            const std::string clean = strip_line_comment(lines[j]);
+            const std::string_view ct = trim_sv(clean);
+            if (ct.starts_with("->") || ct == "{") {
+                joined.push_back(' ');
+                joined.append(ct);
+                lines[j].clear();
+                ++j;
+            }
+        }
+        lines[i] = std::move(joined);
+        i = j - 1;
+    }
 }
 
 inline std::string join_lines(const std::vector<std::string>& lines) {
@@ -654,11 +730,11 @@ inline void resolve_auto_stack_bounds(std::vector<std::string>& lines,
         i = fns.back().end_line;
     }
 
-    std::vector<uint64_t> total(fns.size(), 128);
+    std::vector<uint64_t> total(fns.size(), 256);
     for (size_t i = 0; i < fns.size(); ++i) {
-        const uint64_t spill = std::min<uint64_t>(512, 128 + fns[i].stmt_count * 16);
+        const uint64_t spill = std::min<uint64_t>(4096, 256 + fns[i].stmt_count * 16);
         const uint64_t base = fns[i].local_bytes + spill;
-        total[i] = std::max(fns[i].explicit_bound, std::clamp<uint64_t>((base + 63u) & ~uint64_t(63u), 128, 65536));
+        total[i] = std::max(fns[i].explicit_bound, std::clamp<uint64_t>((base + 63u) & ~uint64_t(63u), 256, 65536));
     }
     for (size_t iter = 0; iter < fns.size() + 1; ++iter) {
         bool changed = false;
@@ -671,14 +747,14 @@ inline void resolve_auto_stack_bounds(std::vector<std::string>& lines,
                     if (auto eit = ext_bounds->find(cal); eit != ext_bounds->end()) {
                         max_cal = std::max(max_cal, eit->second);
                     } else {
-                        max_cal = std::max<uint64_t>(max_cal, 256);
+                        max_cal = std::max<uint64_t>(max_cal, 1024);
                     }
                 } else {
-                    max_cal = std::max<uint64_t>(max_cal, 256);
+                    max_cal = std::max<uint64_t>(max_cal, 1024);
                 }
             }
-            const uint64_t spill = std::min<uint64_t>(512, 128 + fns[i].stmt_count * 16);
-            const uint64_t need = std::clamp<uint64_t>(((fns[i].local_bytes + spill + max_cal) + 63u) & ~uint64_t(63u), 128, 65536);
+            const uint64_t spill = std::min<uint64_t>(4096, 256 + fns[i].stmt_count * 16);
+            const uint64_t need = std::clamp<uint64_t>(((fns[i].local_bytes + spill + max_cal) + 63u) & ~uint64_t(63u), 256, 65536);
             if (need > total[i]) {
                 total[i] = need;
                 changed = true;
@@ -700,6 +776,8 @@ inline void resolve_auto_stack_bounds(std::vector<std::string>& lines,
 }  // namespace detail
 
 inline bool needs_desugar(std::string_view src) {
+    if (src.size() >= 3 && static_cast<unsigned char>(src[0]) == 0xEFu &&
+        static_cast<unsigned char>(src[1]) == 0xBBu && static_cast<unsigned char>(src[2]) == 0xBFu) return true;
     if (src.find("//") != std::string_view::npos) return true;
     if (src.find("@const u") != std::string_view::npos) return true;
     if (src.find("@const i") != std::string_view::npos) return true;
@@ -712,6 +790,9 @@ inline bool needs_desugar(std::string_view src) {
     if (src.find("cast.f64_to_u32_trunc(") != std::string_view::npos) return true;
     if (src.find("const.load<f32>(") != std::string_view::npos) return true;
     if (src.find("const.load<f64>(") != std::string_view::npos) return true;
+    if (src.find("wave.drop(") != std::string_view::npos) return true;
+    if (src.find("_:") != std::string_view::npos) return true;
+    if (detail::has_multiline_sig(src)) return true;
     // Check for multi-value wave.case (comma or '|' before '{') or direct-param wave.switch (non-% inside parens)
     size_t p = 0;
     while ((p = src.find("wave.case ", p)) != std::string_view::npos) {
@@ -748,6 +829,7 @@ struct SugarDecls {
 inline void collect_sugar_decls(std::string_view src, SugarDecls& out) {
     using namespace detail;
     std::vector<std::string> lines = split_lines_keep(src);
+    join_multiline_sigs(lines);
     {
         // Always collect imported @fn proof.stack_bound(N) for transitive proof.stack_bound(auto) resolution.
         std::string cur_fn;
@@ -872,6 +954,7 @@ inline std::string desugar_jots_with_decls(std::string_view src, const SugarDecl
     if (!needs_desugar(src) && inherited.empty()) return std::string(src);
 
     std::vector<std::string> lines = split_lines_keep(src);
+    join_multiline_sigs(lines);
     std::unordered_map<std::string, std::string> scalars = inherited.scalars;
     std::unordered_map<std::string, std::string> dotted = inherited.dotted;
 
@@ -1109,10 +1192,28 @@ inline std::string desugar_jots_with_decls(std::string_view src, const SugarDecl
     {
         std::vector<std::string> out;
         out.reserve(lines.size() + 16);
-        for (const std::string& line : lines) {
-            const size_t ind_len = line.find_first_not_of(" \t");
-            const std::string ind = (ind_len == std::string::npos) ? std::string() : line.substr(0, ind_len);
-            const std::string_view tr = trim_sv(line);
+        for (const std::string& raw_line : lines) {
+            const size_t ind_len = raw_line.find_first_not_of(" \t");
+            const std::string ind = (ind_len == std::string::npos) ? std::string() : raw_line.substr(0, ind_len);
+            std::string line = raw_line;
+            std::string_view tr = trim_sv(line);
+
+            // v0.5.2 (D-3): explicit side-effect discard `_:T = <rhs>` -> `%__dropN:T = <rhs>`
+            if (tr.starts_with("_:") && tr.find('=') != std::string_view::npos) {
+                line = std::format("{}%__drop{}{}", ind, tmp_id++, tr.substr(1));
+                tr = trim_sv(line);
+            }
+
+            // v0.5.2 (D-3): `wave.drop(cap.*(...))` -> `%__dropN:u64 = cap.*(...)`; `wave.drop(%x)` -> blank line
+            if (tr.starts_with("wave.drop(") && tr.ends_with(')')) {
+                const auto inner = trim_sv(tr.substr(10, tr.size() - 11));
+                if (inner.starts_with("cap.")) {
+                    out.push_back(std::format("{}%__drop{}:u64 = {}", ind, tmp_id++, inner));
+                } else {
+                    out.emplace_back();
+                }
+                continue;
+            }
 
             // Direct parameter in `wave.switch (p)` (without `%`)
             if (tr.starts_with("wave.switch (")) {

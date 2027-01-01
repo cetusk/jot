@@ -11,17 +11,18 @@
 @module jothybrid_mod
 @unit jothybrid
 @cap.grant(stdio, fs_read, fs_write, args, clock, env, random)
-@const bytes HY_V48 = utf8("--step-limit--fn--map.jotmapJOT-MAP/1\0entry  [trust] UNTRUSTED FFI BOUNDARY (@cap.grant(ffi): external native library code is outside TCB)\n,\"trust_boundary\":\"untrusted_ffi\",\"trust_boundary\":\"certified\",\"mode\":\"modular\",\"target_fn\":\"\" modular fn= (: in ),\"fn\":\"\",\"file\":\"\",\"line\":--allow-deferred")
+@const bytes HY_V48 = utf8("--step-limit--fn--map.jotmapJOT-MAP/1\0entry  [trust] UNTRUSTED FFI BOUNDARY (@cap.grant(ffi): external native library code is outside TCB)\n,\"trust_boundary\":\"untrusted_ffi\",\"trust_boundary\":\"certified\",\"mode\":\"modular\",\"target_fn\":\"\" modular fn= (: in ),\"fn\":\"\",\"file\":\"\",\"line\":--allow-deferred--only  modular/bounds: [--fn <name> | --only <name>] [--step-limit <N>] [--map <file>] [--allow-deferred] [-I <dir>]\n")
 @fn hm_lit(O:region_mut<u8,4194304>, W:region_mut<u64,8388608>, off:u64, n:u64) -> void {
   proof.stack_bound(256)
   %k0:u64 = const.u64(0)
+  %hl:u64 = const.len(HY_V48)
   %cur:u64 = load.scalar<u64>(W, 64)
   wave.while iter(%i = %k0) -> (%iE) {
     proof.terminates(max_steps = 512)
     %go:bool = cmp.lt(%i, n)
     wave.cond(%go)
     %p:u64 = iadd(off, %i)
-    %ok:bool = cmp.lt(%p, 279)
+    %ok:bool = cmp.lt(%p, %hl)
     %ps:u64 = select.scalar(%ok, %p, %k0)
     %b:u8 = const.load<u8>(HY_V48, %ps)
     %v:u64 = cast.zext<u64>(%b)
@@ -42,10 +43,40 @@
   store.scalar(W, 64, %fcur)
   wave.return_void
 }
+@fn hm_elit(W:region_mut<u64,8388608>, E:region_mut<u8,65536>, off:u64, n:u64) -> void {
+  proof.stack_bound(256)
+  %k0:u64 = const.u64(0)
+  %hl:u64 = const.len(HY_V48)
+  %cur:u64 = load.scalar<u64>(W, 65)
+  wave.while iter(%i = %k0) -> (%iE) {
+    proof.terminates(max_steps = 512)
+    %go:bool = cmp.lt(%i, n)
+    wave.cond(%go)
+    %p:u64 = iadd(off, %i)
+    %ok:bool = cmp.lt(%p, %hl)
+    %ps:u64 = select.scalar(%ok, %p, %k0)
+    %b:u8 = const.load<u8>(HY_V48, %ps)
+    %dp:u64 = iadd(%cur, %i)
+    %dok:bool = cmp.lt(%dp, 32768)
+    wave.if (%dok) {
+      %dm:u64 = bit.and(%dp, 65535)
+      store.scalar(E, %dm, %b)
+    }
+    %ni:u64 = iadd(%i, 1)
+    wave.yield(%ni)
+  }
+  %ncur:u64 = iadd(%cur, n)
+  %cl:bool = cmp.le(%ncur, 32768)
+  %kmax:u64 = const.u64(32768)
+  %fcur:u64 = select.scalar(%cl, %ncur, %kmax)
+  store.scalar(W, 65, %fcur)
+  wave.return_void
+}
 @fn hm_eq(H:region_mut<u8,4194304>, off:u64, n:u64, vo:u64, vn:u64) -> u64 {
   proof.stack_bound(256)
   %k0:u64 = const.u64(0)
   %k1:u64 = const.u64(1)
+  %hl:u64 = const.len(HY_V48)
   %same_l:bool = cmp.eq(n, vn)
   %ok0:u64 = select.scalar(%same_l, %k1, %k0)
   wave.while iter(%i = %k0, %ok = %ok0) -> (%iE, %okE) {
@@ -58,7 +89,7 @@
     %hm:u64 = bit.and(%hp, 4194303)
     %hb:u8 = load.scalar<u8>(H, %hm)
     %vp:u64 = iadd(vo, %i)
-    %vok:bool = cmp.lt(%vp, 295)
+    %vok:bool = cmp.lt(%vp, %hl)
     %vs:u64 = select.scalar(%vok, %vp, %k0)
     %vb:u8 = const.load<u8>(HY_V48, %vs)
     %eqb:bool = cmp.eq(%hb, %vb)
@@ -960,11 +991,13 @@
   wave.if (%c1) {
     store.scalar(W, 64, 0)
     call.direct(hx_olit, O, W, 14723, 468)
+    call.direct(hm_lit, O, W, 301, 112)
     call.direct(hy_out, O, W)
   }
   wave.else {
     store.scalar(W, 65, 0)
     call.direct(hx_elit, W, E, 14723, 468)
+    call.direct(hm_elit, W, E, 301, 112)
     call.direct(hy_err, W, E)
   }
   %t6:u64 = select.scalar(%c1, 0, 2)
@@ -1716,9 +1749,12 @@
         wave.else {
           %is_sl:u64 = call.direct(hm_eq, H, %t21, %t24, 0, 12)
           %is_fn:u64 = call.direct(hm_eq, H, %t21, %t24, 12, 4)
+          %is_on:u64 = call.direct(hm_eq, H, %t21, %t24, 295, 6)
           %is_mp:u64 = call.direct(hm_eq, H, %t21, %t24, 16, 5)
           %b_sl:bool = cmp.eq(%is_sl, 1)
-          %b_fn:bool = cmp.eq(%is_fn, 1)
+          %b_fn0:bool = cmp.eq(%is_fn, 1)
+          %b_on0:bool = cmp.eq(%is_on, 1)
+          %b_fn:bool = bit.or(%b_fn0, %b_on0)
           %b_mp:bool = cmp.eq(%is_mp, 1)
           %b_v48a:bool = bit.or(%b_sl, %b_fn)
           %b_v48:bool = bit.or(%b_v48a, %b_mp)

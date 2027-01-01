@@ -285,3 +285,17 @@ All surface-syntax constructs below are lowered deterministically by the untrust
   - `jot probe [--json]`: Pure-`.jots` microarchitectural probe emitting `jot.probe/1` JSON (CPUID features, cache sizes, live FMA latency/throughput & cache bandwidth, recommended GEMM tile and `@silicon[...]` target).
   - `jot build unit.jots [--cpu native | --silicon-profile <host.json>]`: Opt-in host-tuned build (records profile digest in `JOT-AOT/1` provenance and verifies with `jothybrid`). Default `jot build` remains 100% deterministic portable AVX2.
 
+## v0.5.2 Additions (LLM/GPU Usability, PTX Parity & Modular Verification)
+
+- **Surface Sugar & Ergonomics (`jotdesugar` & Stage 0)**:
+  - **Side-effect discard**: `_:T = <rhs>` (e.g. `_:u64 = cap.stdio_write(Msg, 5)`) and `wave.drop(<expr>)` desugar deterministically into unique dummy SSA bindings.
+  - **Multi-line signatures**: Multi-line `@axiom` and `@fn` parameter lists are joined while preserving exact 1-based source line numbers for diagnostics.
+  - **UTF-8 BOM tolerance**: Leading UTF-8 BOM (`EF BB BF`) is transparently skipped by Stage 0 and pure parsers, desugarers, and `jotc_ptx` lexers/TCBs.
+  - **Include paths & auto stack**: `jotdesugar` supports `-I <dir>` and `$JOT_LIB_PATH`; `proof.stack_bound(auto)` computes conservative Win64/SysV stack bounds across `@import` graphs; `jot verify <file> --only <fn>` resolves `@import "lib/..."` cleanly.
+- **Diagnostics & Modular Hybrid Verification**:
+  - `ir.dup_ssa` detects function-wide cross-branch SSA redefinitions and reports `(first defined at line <L1>)` in both Stage 0 and pure `jotverify`.
+  - Pure `jothybrid` accepts `--only <fn>` (alias of `--fn`), `--step-limit <N>`, and `--allow-deferred` (also forwarded by `jot verify`).
+- **PTX Op Parity (Stage 0 & Pure `jotc_ptx`)**:
+  - `flog.fast` lowers to 0-ULP `strict_ieee` (matching CPU `LogFast`) or `lg2.approx.f32 * ln2` under `bounded_reassoc` (strictly gated by `allow_approx` in `JOT-PTX-CERT/1`).
+  - Full PTX support for `cast.u32_to_f32`, `cast.u64_to_f32`, `cast.u64_to_f64`, `cast.i64_to_f32`, `cast.u32_to_f64`, `cast.f32_to_u32_trunc`, `cast.f32_to_u64_trunc`, `cast.f64_to_u64_trunc`, `cast.bitcast_{f32_to_u32,u32_to_f32,f64_to_u64,u64_to_f64}`, and `true` / `false` / `const.bool` literals.
+

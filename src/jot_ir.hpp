@@ -557,6 +557,10 @@ inline std::expected<std::string, std::string> parse_import_path(std::string_vie
 // -------------------------------------------------------------------------------------
 inline std::expected<UnitIR, ParseError> parse_jots(std::string_view src) {
     using namespace ir_detail;
+    if (src.size() >= 3 && static_cast<unsigned char>(src[0]) == 0xEFu &&
+        static_cast<unsigned char>(src[1]) == 0xBBu && static_cast<unsigned char>(src[2]) == 0xBFu) {
+        src.remove_prefix(3);
+    }
 #ifndef JOT_GENESIS_ONLY
     std::string desugared_buf;
     if (desugar::needs_desugar(src)) {

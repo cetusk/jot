@@ -3648,6 +3648,7 @@ JOT_TCB_NOINLINE inline void check_s6_frontend_parity(const UnitIR& ir, const Ir
             }
         }
         std::unordered_set<std::string> defined_ssa;
+        std::unordered_map<std::string, size_t> all_defined_ssa_line;
 
         const auto check_ssa_uses_in = [&](std::string_view text, const std::string& where,
                                            const std::unordered_set<std::string>* skip_set = nullptr) {
@@ -3678,9 +3679,15 @@ JOT_TCB_NOINLINE inline void check_s6_frontend_parity(const UnitIR& ir, const Ir
             }
         };
 
-        const auto def_ssa = [&](const std::string& name, const std::string& where) {
-            if (!defined_ssa.insert(name).second) {
-                add("ir.dup_ssa", where, std::format("duplicate SSA definition '{}'", name));
+        const auto def_ssa = [&](const std::string& name, const std::string& where, size_t line) {
+            defined_ssa.insert(name);
+            auto [it, ins] = all_defined_ssa_line.emplace(name, line);
+            if (!ins) {
+                if (it->second != 0) {
+                    add("ir.dup_ssa", where, std::format("duplicate SSA definition '{}' (first defined at line {})", name, it->second));
+                } else {
+                    add("ir.dup_ssa", where, std::format("duplicate SSA definition '{}'", name));
+                }
             }
         };
 
@@ -3780,7 +3787,7 @@ JOT_TCB_NOINLINE inline void check_s6_frontend_parity(const UnitIR& ir, const Ir
                         } else if (!is_template) {
                             check_ssa_uses_in(rhs, where);
                         }
-                        if (!is_template) def_ssa(lhs, where);
+                        if (!is_template) def_ssa(lhs, where, s.line);
                     }
                     self(self, s.body);
                     continue;
@@ -3831,12 +3838,12 @@ JOT_TCB_NOINLINE inline void check_s6_frontend_parity(const UnitIR& ir, const Ir
                                 }
                             }
                         }
-                        for (const auto& rd : res_defs) def_ssa(rd, where);
+                        for (const auto& rd : res_defs) def_ssa(rd, where, s.line);
                     }
                     {
                         const auto saved_ssa = defined_ssa;
                         if (!is_template) {
-                            for (const auto& hd : header_defs) def_ssa(hd, where);
+                            for (const auto& hd : header_defs) def_ssa(hd, where, s.line);
                         }
                         self(self, s.body);
                         defined_ssa = saved_ssa;
@@ -3871,12 +3878,12 @@ JOT_TCB_NOINLINE inline void check_s6_frontend_parity(const UnitIR& ir, const Ir
                                 }
                             }
                         }
-                        for (const auto& rd : res_defs) def_ssa(rd, where);
+                        for (const auto& rd : res_defs) def_ssa(rd, where, s.line);
                     }
                     {
                         const auto saved_ssa = defined_ssa;
                         if (!is_template) {
-                            for (const auto& id : iter_defs) def_ssa(id, where);
+                            for (const auto& id : iter_defs) def_ssa(id, where, s.line);
                         }
                         self(self, s.body);
                         defined_ssa = saved_ssa;
@@ -3902,7 +3909,7 @@ JOT_TCB_NOINLINE inline void check_s6_frontend_parity(const UnitIR& ir, const Ir
                         }
                     }
                     if (!is_template) {
-                        for (const auto& rd : res_defs) def_ssa(rd, where);
+                        for (const auto& rd : res_defs) def_ssa(rd, where, s.line);
                     }
                     {
                         const auto saved_ssa = defined_ssa;

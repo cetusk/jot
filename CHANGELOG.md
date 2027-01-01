@@ -6,6 +6,30 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.5.2] - 2027-01-02 — LLM & GPU Pipeline Usability, Soundness & PTX Op Parity (`S-1`..`S-3`, `G-3`, `V-1`, `D-1`, `D-2a`, `D-3`, `D-4`)
+
+`v0.5.2` delivers 9 high-impact items from real-world pure-`jot` LLM training and GPU compute feedback (`S-1`..`S-3`, `G-3`, `V-1`, `D-1`, `D-2a`, `D-3`, `D-4`) across both Stage 0 and the self-hosted pure-`.jots` toolchain — preserving unchanged zero-trust Minimal TCBs (`JOT-CERT/6`, `JOT-HYBRID/8`, `JOT-PTX-CERT/1`), zero warnings on Dual-OS, and the Stage 1 cross-OS fixed point (`SHA-256(jotc2) == SHA-256(jotc3)`).
+
+### Highlights
+
+- **Soundness & Modular Verification (`S-1`, `S-2`, `S-3`, `V-1`)**:
+  - **`S-1`**: Hardened `proof.stack_bound(auto)` across Stage 0 (`src/jot_desugar.hpp`) and pure `tools/common/desugar.jots` with conservative Win64/SysV frame/spill/alignment headroom and explicit local-buffer accounting; added `-I <dir>` and `$JOT_LIB_PATH` search paths to `tools/jotdesugar.jots`.
+  - **`S-2`**: Enforced function-wide cross-branch SSA duplicate rejection (`ir.dup_ssa`) with exact `(first defined at line <L1>)` diagnostics in both Stage 0 (`src/jot_tcb.hpp`) and pure `tools/verify/verify_ir.jots`.
+  - **`S-3`**: Fixed `jot verify <file> --only <fn>` in `tools/jot.jots` so `@import "lib/..."` resolves consistently across modular single-function verification and transparent desugaring.
+  - **`V-1`**: Added `--only <fn>` alias (matching `--fn`), `--step-limit <N>`, and `--allow-deferred` forwarding/help to pure `tools/jothybrid.jots` and `tools/jot.jots`.
+- **PTX Op Parity & UTF-8 BOM Tolerance (`G-3`, `D-1`)**:
+  - **`G-3`**: Achieved CPU/PTX parity in both Stage 0 (`src/jot_ptx_compiler.hpp` + `src/jot_ptx_tcb.hpp`) and pure `tools/ptx/` (`ptx_ir.jots`, `ptx_codegen.jots`, `ptx_tcb.jots`): `flog.fast` (0-ULP `strict_ieee` matching CPU `LogFast`, plus `lg2.approx.f32 * ln2` under `bounded_reassoc` strictly gated by `allow_approx` in `JOT-PTX-CERT/1`), scalar/bitcast casts (`cast.u32_to_f32`, `cast.u64_to_f32`, `cast.u64_to_f64`, `cast.i64_to_f32`, `cast.u32_to_f64`, `cast.f32_to_u32_trunc`, `cast.f32_to_u64_trunc`, `cast.f64_to_u64_trunc`, `cast.bitcast_{f32_to_u32,u32_to_f32,f64_to_u64,u64_to_f64}`), and `true` / `false` / `const.bool` literals.
+  - **`D-1`**: Transparent UTF-8 BOM (`EF BB BF`) skipping across Stage 0 and pure parsers, desugarers, and `jotc_ptx` lexers/TCBs.
+- **Ergonomics & Release Packaging (`D-2a`, `D-3`, `D-4`)**:
+  - **`D-2a`**: Bundled `kernels/morph/*.jots` into Linux and Windows release archives (`.github/workflows/release.yml`) and fixed Windows backslash path detection in `tools/morph/engine.jots`.
+  - **`D-3`**: Added side-effect discard surface syntax (`_:T = <rhs>` and `wave.drop(...)`) in Stage 0 and pure `jotdesugar`.
+  - **`D-4`**: Added line-number-preserving multi-line `@axiom` / `@fn` signature joining in Stage 0 and pure `jotdesugar`.
+- **Adversarial Suite 116 & Dual-OS Verification (`116 / 116 suites`)**:
+  - Added **Suite 116** (`tests/jot_tests_phase7.cpp`) verifying all 9 items across Stage 0 and pure-`.jots` tools, including 32-lane 0-ULP CPU vs. Stage 0 PTX vs. Pure `jotc_ptx` emulation parity for `flog.fast`.
+  - Verified on Windows MSVC (`/W4 /WX`, 0 warnings) and Linux WSL2 GCC 14.3 (`-Wall -Wextra -Werror`, 0 warnings): `116 / 116` suites PASS, `bootstrap_stage1` fixed point & Linux Peak RSS budgets (`512 / 1,536 KiB`) untouched, `bootstrap_pure` PASS (22 pure-`.jots` programs + 14-suite `jottest`).
+
+---
+
 ## [v0.5.1] - 2027-01-02 — Production Hardening (`F-1`..`F-5`, `R-1`..`R-4`, `C-1`..`C-2`) & `M-2` Pure `jot probe` / Profile-Driven Builds
 
 `v0.5.1` resolves all 11 items from the post-`v0.5.0` real-world feedback audit (`F-1`..`F-5`, `R-1`..`R-4`, `C-1`..`C-2`) and delivers **`M-2`** — the pure-`.jots` Ring-3 silicon auto-prober (`tools/jotprobe.jots`, `jot probe [--json]`) and opt-in profile-driven builds (`jot build --cpu native` / `--silicon-profile <host.json>`) verified by the unchanged zero-trust Minimal TCBs, `JOT-HYBRID/8`, and cross-OS Stage 1 fixed point (`SHA-256(jotc2) == SHA-256(jotc3)`).
