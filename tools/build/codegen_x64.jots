@@ -3740,12 +3740,12 @@
       wave.if (%is_fn_cb) -> (%ok_cb:bool) {
         %cbf:u64 = bit.and(%v, 2047)
         %cbn0:u64 = load.scalar<u64>(Work, 121180)
-        %k16_cb:u64 = const.u64(16)
-        wave.for %jcb = 0 to 16 step 1 unroll(1) iter(%found = %k16_cb) -> (%found_end) {
-          proof.terminates(steps = 16)
-          proof.affine_bounds(%jcb < 16)
+        %k16_cb:u64 = const.u64(64)
+        wave.for %jcb = 0 to 64 step 1 unroll(1) iter(%found = %k16_cb) -> (%found_end) {
+          proof.terminates(steps = 64)
+          proof.affine_bounds(%jcb < 64)
           %in_r:bool = cmp.lt(%jcb, %cbn0)
-          %not_f:bool = cmp.eq(%found, 16)
+          %not_f:bool = cmp.eq(%found, 64)
           %chk:bool = bit.and(%in_r, %not_f)
           wave.if (%chk) -> (%fn_next:u64) {
             %at_cb:u64 = iadd(121181, %jcb)
@@ -3759,8 +3759,8 @@
           }
           wave.yield(%fn_next)
         }
-        %need_add:bool = cmp.eq(%found_end, 16)
-        %has_room:bool = cmp.lt(%cbn0, 16)
+        %need_add:bool = cmp.eq(%found_end, 64)
+        %has_room:bool = cmp.lt(%cbn0, 64)
         %do_add:bool = bit.and(%need_add, %has_room)
         wave.if (%do_add) {
           %add_at:u64 = iadd(121181, %cbn0)
@@ -3769,7 +3769,7 @@
           store.scalar(Work, 121180, %cbn1)
         }
         %slot_cb:u64 = select.scalar(%need_add, %cbn0, %found_end)
-        %cb_good:bool = cmp.lt(%slot_cb, 16)
+        %cb_good:bool = cmp.lt(%slot_cb, 64)
         %cb_mode:u64 = iadd(4, %slot_cb)
         store.scalar(Work, 24, 1)
         store.scalar(Work, 25, %cb_mode)

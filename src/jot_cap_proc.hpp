@@ -559,13 +559,36 @@ inline const char* ChildProc::spawn(const std::string& exe, const std::vector<st
         MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), out.data(), n);
         return out;
     };
-    // v0.5.0 (P-2): support .cmd/.bat launch via COMSPEC / cmd.exe /c with CreateProcessW (UTF-8 -> UTF-16)
+    // v0.5.0 (P-2) + v0.5.1 (F-1): support .cmd/.bat launch via COMSPEC / cmd.exe /c with CreateProcessW (UTF-8 -> UTF-16)
+    // Reject cmd.exe shell metacharacters (& | < > ^ % ! " ( ) \r \n) to prevent command injection and env expansion.
+    auto has_cmd_meta = [](std::string_view s, bool allow_parens) noexcept -> bool {
+        for (char ch : s) {
+            if (ch == '&' || ch == '|' || ch == '<' || ch == '>' || ch == '^' ||
+                ch == '%' || ch == '!' || ch == '"' || ch == '\r' || ch == '\n' || ch == '\0') return true;
+            if (!allow_parens && (ch == '(' || ch == ')')) return true;
+        }
+        return false;
+    };
     std::string launch_exe = exe;
     std::string line;
     if (is_batch_name(exe)) {
-        char comspec[512]{};
-        const DWORD cn = GetEnvironmentVariableA("COMSPEC", comspec, sizeof(comspec));
-        launch_exe = (cn > 0 && cn < sizeof(comspec)) ? std::string(comspec, cn) : std::string("C:\\Windows\\System32\\cmd.exe");
+        if (has_cmd_meta(exe, true)) return "cap.proc_args";
+        for (const std::string& a : args) {
+            if (has_cmd_meta(a, false)) return "cap.proc_args";
+        }
+        wchar_t wcomspec[512]{};
+        const DWORD cn = GetEnvironmentVariableW(L"COMSPEC", wcomspec, DWORD(std::size(wcomspec)));
+        if (cn > 0 && cn < std::size(wcomspec)) {
+            const int u8n = WideCharToMultiByte(CP_UTF8, 0, wcomspec, int(cn), nullptr, 0, nullptr, nullptr);
+            if (u8n > 0) {
+                launch_exe.resize(size_t(u8n));
+                WideCharToMultiByte(CP_UTF8, 0, wcomspec, int(cn), launch_exe.data(), u8n, nullptr, nullptr);
+            } else {
+                launch_exe = "C:\\Windows\\System32\\cmd.exe";
+            }
+        } else {
+            launch_exe = "C:\\Windows\\System32\\cmd.exe";
+        }
         line = "cmd.exe /c \"";
         quote_arg(line, exe);
         for (const std::string& a : args) {

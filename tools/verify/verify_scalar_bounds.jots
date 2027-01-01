@@ -2923,6 +2923,55 @@
   }
   wave.return_void
 }
+@fn vb_ens_forall(S:region_mut<u8,4194304>, H:region_mut<u8,4194304>, W:region_mut<u64,4194304>, cur:u64, co:u64, cn:u64) -> void {
+  proof.stack_bound(256)
+  %fcol:u64 = call.direct(jc_hfind, H, W, co, cn, 58)
+  %hfcol:bool = cmp.lt(%fcol, cn)
+  wave.if (%hfcol) {
+    %fbo0:u64 = iadd(co, %fcol)
+    %fbo:u64 = iadd(%fbo0, 1)
+    %fbn0:u64 = isub(cn, %fcol)
+    %fbn1:u64 = isub(%fbn0, 2)
+    %fbn_ok:bool = cmp.gt(%fbn0, 2)
+    wave.if (%fbn_ok) {
+      %feq:u64 = call.direct(jc_hfind, H, W, %fbo, %fbn1, 61)
+      %hfeq:bool = cmp.lt(%feq, %fbn1)
+      wave.if (%hfeq) {
+        %feqp:u64 = iadd(%fbo, %feq)
+        %feq1:u64 = call.direct(vl_hb, H, %feqp, 1)
+        %is_feq2:bool = cmp.eq(%feq1, 61)
+        wave.if (%is_feq2) {
+          %frl:u64 = call.direct(vl_trim, H, W, %fbo, %feq)
+          %fl_o:u64 = load.scalar<u64>(W, 190)
+          %fl_n:u64 = load.scalar<u64>(W, 191)
+          %flv:u64 = call.direct(vl_pdec, H, W, %fl_o, %fl_n)
+          %flok:u64 = load.scalar<u64>(W, 250)
+          %fr_s:u64 = iadd(%feq, 2)
+          %fr_ok0:bool = cmp.lt(%fr_s, %fbn1)
+          %fl_okb:bool = cmp.eq(%flok, 1)
+          %fr_go:bool = bit.and(%fr_ok0, %fl_okb)
+          wave.if (%fr_go) {
+            %fro:u64 = iadd(%fbo, %fr_s)
+            %frn:u64 = isub(%fbn1, %fr_s)
+            %frr:u64 = call.direct(vl_trim, H, W, %fro, %frn)
+            %fro2:u64 = load.scalar<u64>(W, 190)
+            %frn2:u64 = load.scalar<u64>(W, 191)
+            %frv:u64 = call.direct(vl_pdec, H, W, %fro2, %frn2)
+            %frok:u64 = load.scalar<u64>(W, 250)
+            %frok_b:bool = cmp.eq(%frok, 1)
+            %fneq:bool = cmp.ne(%flv, %frv)
+            %fbad:bool = bit.and(%frok_b, %fneq)
+            wave.if (%fbad) {
+              call.direct(vl_diag1, S, W, 20414, 18, cur, 20432, 60)
+              store.scalar(W, 996, 1)
+            }
+          }
+        }
+      }
+    }
+  }
+  wave.return_void
+}
 @fn vb_ensures(S:region_mut<u8,4194304>, H:region_mut<u8,4194304>, W:region_mut<u64,4194304>) -> void {
   proof.stack_bound(4096)
   %hk0:u64 = const.u64(0)
@@ -2966,11 +3015,8 @@
           %r2:u64 = call.direct(vl_hfind_t, H, W, %co, %cn, 23710, 2)
           %c2:bool = cmp.ne(%r2, 1073741824)
           wave.if (%c2) {
-            %c3:bool = cmp.eq(%cpure, 1)
-            wave.if (%c3) {
-              call.direct(vl_diag1, S, W, 20414, 18, %cur, 20432, 60)
-              store.scalar(W, 996, 1)
-            }
+            call.direct(vl_diag1, S, W, 20414, 18, %cur, 20432, 60)
+            store.scalar(W, 996, 1)
           }
           %t1:u64 = load.scalar<u64>(W, 996)
           %c4:bool = cmp.eq(%t1, 0)
@@ -3013,8 +3059,11 @@
           %c13:bool = bit.and(%c12, %cform)
           wave.if (%c13) {
             call.direct(vb_ens_ident, S, H, W, %cur, %co, %cn, %efi)
+            call.direct(vb_ens_result, S, H, W, %cur, %co, %cn)
+            wave.if (%cfa) {
+              call.direct(vb_ens_forall, S, H, W, %cur, %co, %cn)
+            }
             wave.if (%cpure) {
-              call.direct(vb_ens_result, S, H, W, %cur, %co, %cn)
               %nfns:u64 = load.scalar<u64>(W, 208)
               %c1f:bool = cmp.eq(%nfns, 1)
               %c14:bool = bit.and(%cfa, %c1f)
@@ -3028,7 +3077,9 @@
                 %r8:u64 = call.direct(vl_hpre_t, H, W, %co, %cn, 23719, 7)
                 %r9:u64 = call.direct(vl_hpre_t, H, W, %co, %cn, 23675, 12)
                 %r10:u64 = call.direct(vl_heq_t, H, W, %co, %cn, 23687, 16)
+                %r_res:u64 = call.direct(vl_hpre_t, H, W, %co, %cn, 23687, 9)
                 %r11:u64 = call.direct(vl_hfind_t, H, W, %co, %cn, 20746, 7)
+                %r11p:u64 = call.direct(vl_hpre_t, H, W, %co, %cn, 20746, 7)
                 %r12:u64 = call.direct(vl_hfind_t, H, W, %co, %cn, 15808, 9)
                 %r13:u64 = call.direct(vl_hfind_t, H, W, %co, %cn, 15818, 9)
                 %r14:u64 = call.direct(vl_hpre_t, H, W, %co, %cn, 20761, 16)
@@ -3041,11 +3092,17 @@
                 %r21:u64 = call.direct(vl_hfind_t, H, W, %co, %cn, 20817, 11)
                 %r22:u64 = call.direct(vl_hfind_t, H, W, %co, %cn, 23726, 4)
                 %r23:u64 = call.direct(vl_hfind_t, H, W, %co, %cn, 23730, 8)
-                %c16:bool = cmp.eq(%r7, 1)
-                %c17:bool = cmp.eq(%r8, 1)
+                %no_eq:bool = bit.xor(%ceq, 1)
+                %c16a:bool = cmp.eq(%r7, 1)
+                %c16:bool = bit.and(%c16a, %no_eq)
+                %c17a:bool = cmp.eq(%r8, 1)
+                %c17:bool = bit.and(%c17a, %no_eq)
                 %c18:bool = cmp.eq(%r9, 1)
                 %c19:bool = cmp.eq(%r10, 1)
-                %c20:bool = cmp.ne(%r11, 1073741824)
+                %is_res:bool = cmp.eq(%r_res, 1)
+                %c20a:bool = cmp.ne(%r11, 1073741824)
+                %c20b:bool = cmp.eq(%r11p, 0)
+                %c20:bool = bit.and(%c20a, %c20b)
                 %c21:bool = cmp.ne(%r12, 1073741824)
                 %c22:bool = cmp.ne(%r13, 1073741824)
                 %c23:bool = cmp.eq(%r14, 1)
@@ -3053,11 +3110,16 @@
                 %c25:bool = cmp.eq(%r16, 1)
                 %c26:bool = cmp.eq(%r17, 1)
                 %c27:bool = cmp.eq(%r18, 1)
-                %c28:bool = cmp.ne(%r19, 1073741824)
-                %c29:bool = cmp.ne(%r20, 1073741824)
-                %c30:bool = cmp.ne(%r21, 1073741824)
-                %c31:bool = cmp.ne(%r22, 1073741824)
-                %c32:bool = cmp.ne(%r23, 1073741824)
+                %c28a:bool = cmp.ne(%r19, 1073741824)
+                %c28:bool = bit.and(%c28a, %is_res)
+                %c29a:bool = cmp.ne(%r20, 1073741824)
+                %c29:bool = bit.and(%c29a, %is_res)
+                %c30a:bool = cmp.ne(%r21, 1073741824)
+                %c30:bool = bit.and(%c30a, %is_res)
+                %c31a:bool = cmp.ne(%r22, 1073741824)
+                %c31:bool = bit.and(%c31a, %is_res)
+                %c32a:bool = cmp.ne(%r23, 1073741824)
+                %c32:bool = bit.and(%c32a, %is_res)
                 %c33:bool = bit.or(%cfa, %c16)
                 %c34:bool = bit.or(%c17, %c18)
                 %c35:bool = bit.or(%c19, %c20)

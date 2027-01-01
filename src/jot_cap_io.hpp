@@ -1265,11 +1265,29 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                     v = it->second;
                 } else if (std::find(P.env_allowlist.begin(), P.env_allowlist.end(), name) != P.env_allowlist.end()) {
 #ifdef _WIN32
-                    char* buf = nullptr;
-                    size_t len = 0;
-                    if (_dupenv_s(&buf, &len, name.c_str()) == 0 && buf != nullptr) {
-                        v = std::string(buf);
-                        std::free(buf);
+                    const int wn = MultiByteToWideChar(CP_UTF8, 0, name.data(), int(name.size()), nullptr, 0);
+                    if (wn > 0) {
+                        std::wstring wname(size_t(wn), L'\0');
+                        MultiByteToWideChar(CP_UTF8, 0, name.data(), int(name.size()), wname.data(), wn);
+                        const DWORD need_w = GetEnvironmentVariableW(wname.c_str(), nullptr, 0);
+                        if (need_w > 0) {
+                            std::wstring wval(size_t(need_w), L'\0');
+                            const DWORD got_w = GetEnvironmentVariableW(wname.c_str(), wval.data(), need_w);
+                            if (got_w < need_w) {
+                                if (got_w == 0) {
+                                    v = std::string{};
+                                } else {
+                                    const int u8n = WideCharToMultiByte(CP_UTF8, 0, wval.data(), int(got_w), nullptr, 0, nullptr, nullptr);
+                                    if (u8n > 0) {
+                                        std::string u8v(size_t(u8n), '\0');
+                                        WideCharToMultiByte(CP_UTF8, 0, wval.data(), int(got_w), u8v.data(), u8n, nullptr, nullptr);
+                                        v = std::move(u8v);
+                                    }
+                                }
+                            }
+                        } else if (GetLastError() != ERROR_ENVVAR_NOT_FOUND) {
+                            v = std::string{};
+                        }
                     }
 #else
                     if (const char* e = std::getenv(name.c_str())) v = std::string(e);
@@ -2021,26 +2039,58 @@ inline uint64_t exec_call(CapContext& c, uint64_t handle, uint64_t frame, uint64
     return 0;
 }
 
-// v0.5.0 (P-3): 16 C ABI trampolines for arbitrary user @fn callbacks under @cap.grant(ffi)
+// v0.5.0 (P-3) + v0.5.1 (F-5 / C-2): 64 C ABI trampolines (up to 12 args + reentrant local.buf stack window) for arbitrary user @fn callbacks
 struct FfiUserCbTable {
     static inline uint64_t targets[kFfiUserCbMax]{};
 #ifdef _WIN32
-    using JotFn = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t);
+    using JotFn = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t,
+                               uint64_t, uint64_t, uint64_t, uint64_t,
+                               uint64_t, uint64_t, uint64_t, uint64_t);
 #else
-    using JotFn = uint64_t(__attribute__((ms_abi)) *)(uint64_t, uint64_t, uint64_t, uint64_t);
+    using JotFn = uint64_t(__attribute__((ms_abi)) *)(uint64_t, uint64_t, uint64_t, uint64_t,
+                                                      uint64_t, uint64_t, uint64_t, uint64_t,
+                                                      uint64_t, uint64_t, uint64_t, uint64_t);
 #endif
     template <size_t K>
-    static uint64_t tramp(uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3) noexcept {
+    static uint64_t tramp(uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3,
+                          uint64_t x4, uint64_t x5, uint64_t x6, uint64_t x7,
+                          uint64_t x8, uint64_t x9, uint64_t x10, uint64_t x11) noexcept {
         const uint64_t addr = targets[K];
         if (!addr) return 0;
-        return reinterpret_cast<JotFn>(uintptr_t(addr))(x0, x1, x2, x3);
+        volatile uint64_t frame_anchor = 0;
+        const uint64_t cb_hi = reinterpret_cast<uintptr_t>(&frame_anchor);
+        Active& act = active();
+        uint64_t prev_hi = 0, prev_lo = 0;
+        uint32_t prev_bytes = 0;
+        const bool prev_ffi = act.in_ffi;
+        if (act.cap != nullptr) {
+            prev_hi = act.cap->stack_hi;
+            prev_lo = act.cap->stack_lo;
+            prev_bytes = act.cap->stack_bytes;
+            act.cap->stack_hi = cb_hi;
+            act.cap->stack_bytes = std::max<uint32_t>(prev_bytes, 65536u);
+            act.cap->stack_lo = cb_hi;
+            act.in_ffi = false;
+        }
+        const uint64_t rv = reinterpret_cast<JotFn>(uintptr_t(addr))(x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11);
+        if (act.cap != nullptr) {
+            act.cap->stack_hi = prev_hi;
+            act.cap->stack_lo = prev_lo;
+            act.cap->stack_bytes = prev_bytes;
+            act.in_ffi = prev_ffi;
+        }
+        return rv;
+    }
+    template <size_t... I>
+    static uintptr_t entry_impl(size_t k, std::index_sequence<I...>) noexcept {
+        using FnPtr = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t,
+                                   uint64_t, uint64_t, uint64_t, uint64_t,
+                                   uint64_t, uint64_t, uint64_t, uint64_t);
+        static constexpr FnPtr kTramps[kFfiUserCbMax] = {&tramp<I>...};
+        return k < kFfiUserCbMax ? reinterpret_cast<uintptr_t>(kTramps[k]) : 0;
     }
     static uintptr_t entry(size_t k) noexcept {
-        static constexpr uint64_t (*kTramps[16])(uint64_t, uint64_t, uint64_t, uint64_t) = {
-            &tramp<0>,  &tramp<1>,  &tramp<2>,  &tramp<3>,  &tramp<4>,  &tramp<5>,  &tramp<6>,  &tramp<7>,
-            &tramp<8>,  &tramp<9>,  &tramp<10>, &tramp<11>, &tramp<12>, &tramp<13>, &tramp<14>, &tramp<15>,
-        };
-        return k < 16 ? reinterpret_cast<uintptr_t>(kTramps[k]) : 0;
+        return entry_impl(k, std::make_index_sequence<kFfiUserCbMax>{});
     }
 };
 
@@ -2473,14 +2523,42 @@ inline uint64_t dispatch_hi(CapContext& c, uint32_t op_id, const std::array<uint
                 CapResources& R = res();
                 std::string open_path = path;
                 if (!P.fs_sandbox_root.empty()) {
-                    const std::filesystem::path rel(path);
+                    std::u8string u8(path.size(), u8'\0');
+                    std::memcpy(u8.data(), path.data(), path.size());
+                    const std::filesystem::path rel(u8);
                     if (rel.is_absolute()) return fail(c, "cap.sandbox_denied");
                     for (const auto& comp : rel) {
                         if (comp == "..") return fail(c, "cap.sandbox_denied");
                     }
                     const std::filesystem::path cand = P.fs_sandbox_root / rel;
                     std::error_code ec;
-                    if (std::filesystem::exists(cand, ec)) open_path = cand.string();
+                    if (std::filesystem::exists(cand, ec)) {
+                        const std::u8string cu8 = cand.u8string();
+                        open_path.assign(reinterpret_cast<const char*>(cu8.data()), cu8.size());
+                    }
+                }
+                void* h = nullptr;
+#ifdef _WIN32
+                const int wn = MultiByteToWideChar(CP_UTF8, 0, open_path.data(), int(open_path.size()), nullptr, 0);
+                if (wn > 0) {
+                    std::wstring wpath(size_t(wn), L'\0');
+                    MultiByteToWideChar(CP_UTF8, 0, open_path.data(), int(open_path.size()), wpath.data(), wn);
+                    h = static_cast<void*>(LoadLibraryW(wpath.c_str()));
+                }
+#else
+                h = ::dlopen(open_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+#endif
+                if (h == nullptr) return fail(c, "cap.ffi_denied");
+                // v0.5.1 (C-2): deduplicate already-open library handle to prevent slot exhaustion on repeated cap.ffi_open
+                for (size_t i = 0; i < kFfiLibSlots; ++i) {
+                    if (R.ffi_libs[i].h == h) {
+#ifdef _WIN32
+                        FreeLibrary(static_cast<HMODULE>(h));
+#else
+                        ::dlclose(h);
+#endif
+                        return cap_handle(R.ffi_libs[i].gen, uint64_t(i + 1));
+                    }
                 }
                 size_t free_i = kFfiLibSlots;
                 for (size_t i = 0; i < kFfiLibSlots; ++i) {
@@ -2489,14 +2567,14 @@ inline uint64_t dispatch_hi(CapContext& c, uint32_t op_id, const std::array<uint
                         break;
                     }
                 }
-                if (free_i == kFfiLibSlots) return fail(c, "cap.handles_exhausted");
-                void* h = nullptr;
+                if (free_i == kFfiLibSlots) {
 #ifdef _WIN32
-                h = static_cast<void*>(LoadLibraryA(open_path.c_str()));
+                    FreeLibrary(static_cast<HMODULE>(h));
 #else
-                h = ::dlopen(open_path.c_str(), RTLD_NOW | RTLD_LOCAL);
+                    ::dlclose(h);
 #endif
-                if (h == nullptr) return fail(c, "cap.ffi_denied");
+                    return fail(c, "cap.handles_exhausted");
+                }
                 R.ffi_libs[free_i].h = h;
                 return cap_handle(R.ffi_libs[free_i].gen, uint64_t(free_i + 1));
             }

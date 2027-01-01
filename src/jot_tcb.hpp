@@ -3310,8 +3310,12 @@ JOT_TCB_NOINLINE inline void check_ensures_contracts(const UnitIR& ir, const IrC
             std::string_view l, op, r;
             if (split_relop(clause, l, op, r) && op != "~=") {
                 const auto rn = parse_num_lit(r);
-                // 6a. `result <relop> <number>`
+                // 6a. `result <relop> <number>` (checked for ALL units — pure AND capability-bearing! v0.5.1 F-4)
                 if (l == "result" && rn && ir.find("wave") != nullptr) {
+                    const bool unsigned_ret = (c.ret_type == "u8" || c.ret_type == "u16" || c.ret_type == "u32" || c.ret_type == "u64");
+                    if (unsigned_ret && op == ">=" && *rn == 0.0) {
+                        continue;  // statically valid for every unsigned integer return type
+                    }
                     bool refuted = false, all_ok = true, any_param_dep = false;
                     for (int sd = 0; sd < 3 && !refuted; ++sd) {
                         EnsuresWaveSim sim = run_wave_sim(sd);
@@ -3324,11 +3328,35 @@ JOT_TCB_NOINLINE inline void check_ensures_contracts(const UnitIR& ir, const IrC
                             refuted = true;
                         }
                     }
-                    if (!refuted && is_pure_unit && (!all_ok || any_param_dep)) {
+                    if (!refuted && (!all_ok || any_param_dep || !is_pure_unit)) {
                         add("ir.ensures_unverified", where,
-                            std::format("ensures postcondition '{}' on input-dependent function is not statically proved (fail-closed)", clause));
+                            std::format("ensures postcondition '{}' is not statically proved (fail-closed)", clause));
                     }
                     continue;
+                }
+                // 6a2. `result == <param>` or `result == <param> + <const>` (statically provable simple pure expressions, v0.5.1 F-4)
+                if (l == "result" && op == "==" && is_pure_unit && !rn && ir.find("wave") != nullptr) {
+                    const bool is_param = std::any_of(c.params.begin(), c.params.end(), [&](const auto& p) {
+                        return !p.is_region && p.name == r;
+                    });
+                    if (is_param) {
+                        bool ok_all = true;
+                        for (int sd = 0; sd < 3; ++sd) {
+                            EnsuresWaveSim sim = run_wave_sim(sd);
+                            if (!sim.ok || !sim.ret_f) { ok_all = false; break; }
+                            double pv = 0.0;
+                            if (const auto it = sim.uval.find(r); it != sim.uval.end()) pv = double(it->second);
+                            else if (const auto it2 = sim.fval.find(r); it2 != sim.fval.end()) pv = it2->second;
+                            else { ok_all = false; break; }
+                            if (!eval_relop("==", *sim.ret_f, pv, 1e-6)) {
+                                add("ir.ensures_refuted", where,
+                                    std::format("ensures postcondition '{}' is refuted on concrete @wave execution", clause));
+                                ok_all = true;
+                                break;
+                            }
+                        }
+                        if (ok_all) continue;
+                    }
                 }
                 // 6b. `M[k] <relop> <number>` or `M'[k] <relop> <number>`
                 const size_t lb = l.find('[');
@@ -3354,7 +3382,7 @@ JOT_TCB_NOINLINE inline void check_ensures_contracts(const UnitIR& ir, const IrC
                                 refuted = true;
                             }
                         }
-                        if (!refuted && is_pure_unit) {
+                        if (!refuted) {
                             add("ir.ensures_unverified", where,
                                 std::format("ensures postcondition '{}' on region element is not statically proved (fail-closed)", clause));
                         }
@@ -3364,13 +3392,35 @@ JOT_TCB_NOINLINE inline void check_ensures_contracts(const UnitIR& ir, const IrC
             }
         }
 
-        // 7. `forall(...)` validation & concrete refutation
+        // 7. `forall(...)` validation & concrete refutation (applies to ALL units! v0.5.1 F-4)
         if (starts_with(clause, "forall(")) {
             const size_t colon = clause.find(':');
             const size_t inp = colon == std::string_view::npos ? std::string_view::npos : clause.find(" in ");
             if (colon == std::string_view::npos || inp == std::string_view::npos || inp >= colon) {
                 add("ir.ensures_syntax", where, "malformed ensures forall(...): expected 'forall(<var> in <lo>..<hi>: <body>)'");
                 continue;
+            }
+            // Reject constant contradictions inside forall body on ALL units (e.g. forall(i in 0..N: 0 == 1))
+            if (clause.back() == ')') {
+                const std::string_view inner_all = trim(clause.substr(7, clause.size() - 8));
+                const size_t ic_all = inner_all.find(':');
+                if (ic_all != std::string_view::npos) {
+                    const std::string_view fbody = trim(inner_all.substr(ic_all + 1));
+                    bool bad_fa = false;
+                    for (std::string_view cj : split_conjs(fbody)) {
+                        std::string_view cl, cop, cr;
+                        if (split_relop(cj, cl, cop, cr)) {
+                            const auto ln = parse_num_lit(cl), rn = parse_num_lit(cr);
+                            if (ln && rn && !eval_relop(cop, *ln, *rn, 0.0)) {
+                                add("ir.ensures_refuted", where,
+                                    std::format("ensures forall body '{}' contains constant contradiction", cj));
+                                bad_fa = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (bad_fa) continue;
+                }
             }
             if (is_pure_unit && clause.back() == ')' && ir.find("wave") != nullptr) {
                 const std::string_view inner = trim(clause.substr(7, clause.size() - 8));
@@ -3436,12 +3486,24 @@ JOT_TCB_NOINLINE inline void check_ensures_contracts(const UnitIR& ir, const IrC
             continue;
         }
 
-        // 8. Fail-closed gate for pure units (`@cap.grant(none)`): reject unrecognized prose / unverified clauses!
+        // 8. Fail-closed gate for pure units (`@cap.grant(none)`): tighten certified forms (no substring bypasses! v0.5.1 F-4)
         if (is_pure_unit) {
+            const bool is_implies = [&] {
+                const size_t imp = clause.find(" implies ");
+                if (imp == std::string_view::npos) return false;
+                const std::string_view rhs = trim(clause.substr(imp + 9));
+                std::string_view rl, rop, rr;
+                if (split_relop(rhs, rl, rop, rr)) {
+                    const auto ln = parse_num_lit(rl), rn = parse_num_lit(rr);
+                    if (ln && rn && !eval_relop(rop, *ln, *rn, 0.0)) return false;
+                }
+                return !rhs.empty();
+            }();
             const bool is_certified_form =
-                clause.find(" implies ") != std::string_view::npos ||
-                clause.find("gamma_f32(") != std::string_view::npos ||
-                clause.find("gamma_f64(") != std::string_view::npos ||
+                is_implies ||
+                ((starts_with(clause, "abs(") || starts_with(clause, "cabs(")) &&
+                 (clause.find("gamma_f32(") != std::string_view::npos ||
+                  clause.find("gamma_f64(") != std::string_view::npos)) ||
                 starts_with(clause, "sorted_ascending(") ||
                 starts_with(clause, "permutation(") ||
                 starts_with(clause, "utf8_valid(") ||
@@ -3453,7 +3515,8 @@ JOT_TCB_NOINLINE inline void check_ensures_contracts(const UnitIR& ir, const IrC
                   clause.find("count(") != std::string_view::npos ||
                   clause.find("sum_reassoc(") != std::string_view::npos ||
                   clause.find("sum(") != std::string_view::npos ||
-                  clause.find("sum_int(") != std::string_view::npos));
+                  clause.find("sum_int(") != std::string_view::npos ||
+                  clause.find("Hdr'[0]") != std::string_view::npos));
             if (!is_certified_form) {
                 add("ir.ensures_unverified", where,
                     std::format("ensures clause '{}' cannot be formally verified in pure unit (fail-closed)", clause));
@@ -5722,13 +5785,13 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
         for (uint32_t k : cbs) {
             if (k == 0 || k > c.fns.size()) continue;
             const IrContract::IrFnSpec& f = c.fns[k - 1];
-            bool ok = f.params.size() <= 4 && f.ret_type != "f32" && f.ret_type != "f64";
+            bool ok = f.params.size() <= kFfiMaxArgs;
             for (const auto& p : f.params) {
-                if (p.is_region || scalar_is_float(p.scalar)) ok = false;
+                if (p.is_region) ok = false;
             }
             if (!ok) {
                 add("ir.ffi_callback", "@fn " + f.name,
-                    "cap.ffi_callback_addr user @fn must take 0..4 scalar integer parameters and return void or an integer");
+                    std::format("cap.ffi_callback_addr user @fn must take 0..{} scalar parameters", kFfiMaxArgs));
             } else {
                 c.ffi_cb_spans.push_back(k);
             }

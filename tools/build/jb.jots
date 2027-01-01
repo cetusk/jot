@@ -871,7 +871,13 @@
   }
   %t17:bool = cmp.eq(%m, 0)
   call.direct(need_5, Work, %t17)
-  %c_1:bool = bit.or(%policy, %open_)
+  %fmt_u:u64 = load.scalar<u64>(Work, 33)
+  %is_pe_u:bool = cmp.eq(%fmt_u, 0)
+  %u8_caps:u64 = bit.and(%caps, 22)
+  %has_u8c:bool = cmp.ne(%u8_caps, 0)
+  %win_u8:bool = bit.and(%is_pe_u, %has_u8c)
+  %c_1a:bool = bit.or(%policy, %open_)
+  %c_1:bool = bit.or(%c_1a, %win_u8)
   wave.if (%c_1) {
     %v:u64 = bit.or(%t3, 1)
     store.scalar(Work, 120799, %v)
@@ -969,9 +975,9 @@
     call.direct(put_8, Work, Out, %cb_meta)
     wave.if (%has_cb) {
       %cb_entry:u64 = load.scalar<u64>(Work, 4096)
-      wave.for %jcb = 0 to 16 step 1 unroll(1) {
-        proof.terminates(steps = 16)
-        proof.affine_bounds(%jcb < 16)
+      wave.for %jcb = 0 to 64 step 1 unroll(1) {
+        proof.terminates(steps = 64)
+        proof.affine_bounds(%jcb < 64)
         %cblive:bool = cmp.lt(%jcb, %ncb)
         wave.if (%cblive) {
           %cbat:u64 = iadd(121181, %jcb)
@@ -1109,7 +1115,7 @@
     %t3:u64 = load.scalar<u64>(Work, 33)
     %t4:u64 = iadd(14, %t3)
     call.direct(emit_blob, Work, Out, %t4)
-    store.scalar(Work, 200059, 144576)
+    store.scalar(Work, 200059, 275720)
   }
   call.direct(jb_ext2_hi, Work, Out)
   %v:u64 = load.scalar<u64>(Work, 6)

@@ -2600,12 +2600,12 @@ private:
                 }
                 if (fi >= 0) {
                     const FnSig& w = P.fns[size_t(fi)];
-                    bool ok = w.params.size() <= 4 && (w.void_ret || !is_float(w.ret_ty));
+                    bool ok = w.params.size() <= kFfiMaxArgs;
                     for (const auto& p : w.params) {
-                        if (p.region || is_float(p.ty)) ok = false;
+                        if (p.region) ok = false;
                     }
                     if (!ok) {
-                        fail(std::format("{}: user @fn '{}' must take 0..4 scalar integer args and return integer/void (cap.ffi_callback)", op, cbn));
+                        fail(std::format("{}: user @fn '{}' must take 0..{} scalar args (cap.ffi_callback)", op, cbn, kFfiMaxArgs));
                     }
                     const auto at = std::find(P.ffi_cb_fns.begin(), P.ffi_cb_fns.end(), uint32_t(fi + 1));
                     if (at == P.ffi_cb_fns.end()) fail("internal: ffi callback table");

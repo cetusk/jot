@@ -12088,7 +12088,7 @@ public:
     }
     // configuration (set before the run; copied with the host)
     uint64_t trip_after = UINT64_MAX;  // cap.watchdog_poll() reads true from this 0-based poll index on
-    uint64_t max_ops = 1024, max_bytes = uint64_t(1) << 20;
+    uint64_t max_ops = 1024, max_bytes = uint64_t(16) << 20;
     // Phase 4.4.5: cap.parallel_for run for real (attach_parallel_model: the worker's IR over the deterministic partitions).
     // nullopt (no model, or beyond its work budget): the deterministic mix of id, count and extra. `fault` (a worker IR
     // error or a write outside its own partition) makes the IR side of the run fail (IrInterp::cap_op).

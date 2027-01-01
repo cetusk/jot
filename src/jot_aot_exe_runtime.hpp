@@ -405,13 +405,13 @@ static_assert(sizeof(HiProc) == 64 && sizeof(HiExec) == 64);
 // Windows: the functions of kernel32.dll an image finds with GetProcAddress when it first needs one of them
 enum HiFn : uint32_t {
     kHiVirtualProtect, kHiFlushInstructionCache, kHiVirtualQuery, kHiCreatePipe, kHiSetHandleInformation, kHiSetNamedPipeHandleState,
-    kHiInitializeAttributes, kHiUpdateAttribute, kHiCreateProcessA, kHiCreateJobObjectA, kHiSetInformationJobObject,
+    kHiInitializeAttributes, kHiUpdateAttribute, kHiCreateProcessW, kHiMultiByteToWideChar, kHiCreateJobObjectA, kHiSetInformationJobObject,
     kHiAssignProcessToJobObject, kHiResumeThread,
     kHiTerminateProcess, kHiGetExitCodeProcess, kHiWaitForSingleObject, kHiPeekNamedPipe, kHiFnCount
 };
 inline constexpr std::array<std::string_view, kHiFnCount> kHiFnNames = {
     "VirtualProtect", "FlushInstructionCache", "VirtualQuery", "CreatePipe", "SetHandleInformation", "SetNamedPipeHandleState",
-    "InitializeProcThreadAttributeList", "UpdateProcThreadAttribute", "CreateProcessA", "CreateJobObjectA", "SetInformationJobObject",
+    "InitializeProcThreadAttributeList", "UpdateProcThreadAttribute", "CreateProcessW", "MultiByteToWideChar", "CreateJobObjectA", "SetInformationJobObject",
     "AssignProcessToJobObject", "ResumeThread", "TerminateProcess", "GetExitCodeProcess", "WaitForSingleObject", "PeekNamedPipe"};
 struct HiState {
     HiProc procs[kProcSlots];
@@ -446,6 +446,9 @@ struct HiState {
     uint8_t exe[kProcPathMax + 9];
     uint8_t pack[2][kProcPackMax + 8];    //   the private copies `ptrs` points into
     uint8_t cmd[69632];                   //   Windows: the command line, every argument quoted
+    uint16_t wexe[kProcPathMax + 8];      //   v0.5.1 (F-2): UTF-16LE exe path for CreateProcessW
+    uint16_t wcmd[kProcCmdMax + 16];      //   v0.5.1 (F-2): UTF-16LE command line for CreateProcessW
+    uint16_t wenv[kProcPackMax + 8];      //   v0.5.1 (F-2): UTF-16LE Unicode environment block
 };
 static_assert(std::is_standard_layout_v<HiState> && sizeof(HiState) % 8 == 0 && offsetof(HiState, ctx) % 64 == 0 &&
               2 * kProcPathMax + 2 * kProcPackMax + 3 * (kProcArgsMax + 1) + 8 < sizeof(HiState::cmd));
@@ -1747,12 +1750,41 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, [[maybe_unused]] 
         need_file = true;
         a.call(check_file);
     };
+    const Asm::Label win_k32_fn = a.label(), win_u8_to_w = a.label(), win_w_to_u8 = a.label();
+    (void)win_k32_fn; (void)win_u8_to_w; (void)win_w_to_u8;
+    const bool win_utf8 = win && ext && !cfg.legacy_stage1_v04;
     // rbp = open(path_buf); fails out on error
     const auto open_path = [&](bool write, uint32_t mode = 0644) {
         if (win && sandbox) {
             // SYNCHRONIZE | GENERIC_*; FILE_OVERWRITE_IF | FILE_OPEN; FILE_SYNCHRONOUS_IO_NONALERT | FILE_NON_DIRECTORY_FILE
             nt_file(write ? 0x40100000u : 0x80100000u, write ? 1 : 3, write ? 5 : 1, 0x60);
             a.test(rax, rax);
+            a.jcc(CC::E, fail);
+        } else if (win_utf8) {
+            const Asm::Label s_cfw = a.label(), do_cfw = a.label();
+            a.lea(rcx, st(offsetof(CapRuntimeState, path_buf)));
+            a.lea(rdx, xs(offsetof(ExtState, dents)));
+            a.imm(r8, 8192);
+            a.call(win_u8_to_w);
+            a.test32(rax, rax);
+            a.jcc(CC::E, fail);
+            a.lea(rcx, s_cfw);
+            a.call(win_k32_fn);
+            a.test(rax, rax);
+            a.jcc(CC::E, fail);
+            a.jmp(do_cfw);
+            a.bind(s_cfw);
+            a.bytes(std::string_view("CreateFileW\0", 12));
+            a.bind(do_cfw);
+            a.lea(rcx, xs(offsetof(ExtState, dents)));
+            a.imm(rdx, write ? 0x40000000u : 0x80000000u);  // GENERIC_WRITE | GENERIC_READ
+            a.imm(r8, write ? 1 : 3);                       // FILE_SHARE_READ | (READ | WRITE)
+            a.imm(r9, 0);
+            a.store_imm(M{rsp, 32}, write ? 2 : 3);         // CREATE_ALWAYS | OPEN_EXISTING
+            a.store_imm(M{rsp, 40}, 0x80);                  // FILE_ATTRIBUTE_NORMAL
+            a.store_imm(M{rsp, 48}, 0);
+            a.call_reg(rax);
+            a.alu(Alu::Cmp, rax, -1);                       // INVALID_HANDLE_VALUE
             a.jcc(CC::E, fail);
         } else if (win) {
             a.lea(rcx, st(offsetof(CapRuntimeState, path_buf)));
@@ -2241,7 +2273,48 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, [[maybe_unused]] 
                 a.jmp(entry);
                 a.bind(allowed);
             }
-            if (win) {
+            if (win_utf8) {
+                const Asm::Label s_gev = a.label(), do_gev = a.label(), nonzero = a.label(), env_done = a.label();
+                a.clear_teb_last_error();
+                a.lea(rcx, st(offsetof(CapRuntimeState, path_buf)));
+                a.lea(rdx, ex(offsetof(ExtState, dents)));
+                a.imm(r8, 4096);
+                a.call(win_u8_to_w);
+                a.test32(rax, rax);
+                a.jcc(CC::E, fail);
+                a.lea(rcx, s_gev);
+                a.call(win_k32_fn);
+                a.test(rax, rax);
+                a.jcc(CC::E, fail);
+                a.jmp(do_gev);
+                a.bind(s_gev);
+                a.bytes(std::string_view("GetEnvironmentVariableW\0", 24));
+                a.bind(do_gev);
+                a.lea(rcx, ex(offsetof(ExtState, dents)));
+                a.lea(rdx, ex(offsetof(ExtState, dents) + 8192));
+                a.imm(r8, 12288);
+                a.call_reg(rax);
+                a.mov32(rbp, rax);
+                a.test(rbp, rbp);
+                a.jcc(CC::NE, nonzero);
+                a.load_teb_last_error(rax);
+                a.alu(Alu::Cmp, rax, 203);  // ERROR_ENVVAR_NOT_FOUND
+                a.jcc(CC::E, fail);
+                a.jmp(env_done);
+                a.bind(nonzero);
+                a.alu(Alu::Cmp, rbp, 12288);
+                a.jcc(CC::AE, fail_as(kErrIoError));
+                a.lea(rcx, ex(offsetof(ExtState, dents) + 8192));
+                a.mov(rdx, rbp);
+                a.lea(r8, ex(offsetof(ExtState, names)));
+                a.imm(r9, kExtNamesBytes);
+                a.call(win_w_to_u8);
+                a.mov32(rbp, rax);
+                a.test(rbp, rbp);
+                a.jcc(CC::E, fail_as(kErrIoError));
+                a.bind(env_done);
+                a.lea(rsi, ex(offsetof(ExtState, names)));
+            } else if (win) {
                 a.clear_teb_last_error();
                 a.lea(rcx, st(offsetof(CapRuntimeState, path_buf)));
                 a.lea(rdx, ex(offsetof(ExtState, names)));
@@ -2654,6 +2727,28 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, [[maybe_unused]] 
                     a.store32(ex(offsetof(ExtState, stat) + 32), rax);
                     a.shr(rax, 32);
                     a.store32(ex(offsetof(ExtState, stat) + 28), rax);
+                } else if (win_utf8) {
+                    const Asm::Label s_gfa = a.label(), do_gfa = a.label();
+                    a.lea(rcx, st(offsetof(CapRuntimeState, path_buf)));
+                    a.lea(rdx, ex(offsetof(ExtState, dents)));
+                    a.imm(r8, 8192);
+                    a.call(win_u8_to_w);
+                    a.test32(rax, rax);
+                    a.jcc(CC::E, fail);
+                    a.lea(rcx, s_gfa);
+                    a.call(win_k32_fn);
+                    a.test(rax, rax);
+                    a.jcc(CC::E, fail);
+                    a.jmp(do_gfa);
+                    a.bind(s_gfa);
+                    a.bytes(std::string_view("GetFileAttributesExW\0", 21));
+                    a.bind(do_gfa);
+                    a.lea(rcx, ex(offsetof(ExtState, dents)));
+                    a.imm(rdx, 0);  // GetFileExInfoStandard
+                    a.lea(r8, ex(offsetof(ExtState, stat)));
+                    a.call_reg(rax);
+                    a.test32(rax, rax);
+                    a.jcc(CC::E, fail);
                 } else {
                     a.lea(rcx, st(offsetof(CapRuntimeState, path_buf)));
                     a.imm(rdx, 0);  // GetFileExInfoStandard
@@ -2748,6 +2843,27 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, [[maybe_unused]] 
                 a.jcc(CC::E, fail);
                 a.mov(rbp, rax);
                 close_handle(false);
+            } else if (win_utf8) {
+                const Asm::Label s_cdw = a.label(), do_cdw = a.label();
+                a.lea(rcx, st(offsetof(CapRuntimeState, path_buf)));
+                a.lea(rdx, ex(offsetof(ExtState, dents)));
+                a.imm(r8, 8192);
+                a.call(win_u8_to_w);
+                a.test32(rax, rax);
+                a.jcc(CC::E, fail);
+                a.lea(rcx, s_cdw);
+                a.call(win_k32_fn);
+                a.test(rax, rax);
+                a.jcc(CC::E, fail);
+                a.jmp(do_cdw);
+                a.bind(s_cdw);
+                a.bytes(std::string_view("CreateDirectoryW\0", 17));
+                a.bind(do_cdw);
+                a.lea(rcx, ex(offsetof(ExtState, dents)));
+                a.imm(rdx, 0);
+                a.call_reg(rax);
+                a.test32(rax, rax);
+                a.jcc(CC::E, fail);
             } else if (win) {
                 a.lea(rcx, st(offsetof(CapRuntimeState, path_buf)));
                 a.imm(rdx, 0);
@@ -2786,6 +2902,36 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, [[maybe_unused]] 
                 close_handle(false);
                 a.test32(r15, r15);
                 a.jcc(CC::S, fail);
+            } else if (win_utf8) {
+                const Asm::Label s_dfw = a.label(), s_rdw = a.label(), do_rm = a.label();
+                a.lea(rcx, st(offsetof(CapRuntimeState, path_buf)));
+                a.lea(rdx, ex(offsetof(ExtState, dents)));
+                a.imm(r8, 8192);
+                a.call(win_u8_to_w);
+                a.test32(rax, rax);
+                a.jcc(CC::E, fail);
+                a.jmp(do_rm);
+                a.bind(s_dfw);
+                a.bytes(std::string_view("DeleteFileW\0", 12));
+                a.bind(s_rdw);
+                a.bytes(std::string_view("RemoveDirectoryW\0", 17));
+                a.bind(do_rm);
+                a.lea(rcx, s_dfw);
+                a.call(win_k32_fn);
+                a.test(rax, rax);
+                a.jcc(CC::E, fail);
+                a.lea(rcx, ex(offsetof(ExtState, dents)));
+                a.call_reg(rax);
+                a.test32(rax, rax);
+                a.jcc(CC::NE, ok);
+                a.lea(rcx, s_rdw);
+                a.call(win_k32_fn);
+                a.test(rax, rax);
+                a.jcc(CC::E, fail);
+                a.lea(rcx, ex(offsetof(ExtState, dents)));
+                a.call_reg(rax);
+                a.test32(rax, rax);
+                a.jcc(CC::E, fail);
             } else if (win) {
                 a.lea(rcx, st(offsetof(CapRuntimeState, path_buf)));
                 a.call_iat(kDeleteFileA);
@@ -2916,6 +3062,59 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, [[maybe_unused]] 
                 a.jmp(collected);
                 a.bind(overflow);
                 close_handle(false);
+                a.jmp(fail);
+            } else if (win_utf8) {
+                const Asm::Label s_ffw = a.label(), s_fnw = a.label(), do_ff = a.label();
+                a.imm(rax, 0x2A5C);  // "\\*"
+                a.store32(st(offsetof(CapRuntimeState, path_buf), r13, 1), rax);
+                a.lea(rcx, st(offsetof(CapRuntimeState, path_buf)));
+                a.lea(rdx, ex(offsetof(ExtState, dents) + 16384));
+                a.imm(r8, 8192);
+                a.call(win_u8_to_w);
+                a.test32(rax, rax);
+                a.jcc(CC::E, fail);
+                a.jmp(do_ff);
+                a.bind(s_ffw);
+                a.bytes(std::string_view("FindFirstFileW\0", 15));
+                a.bind(s_fnw);
+                a.bytes(std::string_view("FindNextFileW\0", 14));
+                a.bind(do_ff);
+                a.lea(rcx, s_ffw);
+                a.call(win_k32_fn);
+                a.test(rax, rax);
+                a.jcc(CC::E, fail);
+                a.lea(rcx, ex(offsetof(ExtState, dents) + 16384));
+                a.lea(rdx, ex(offsetof(ExtState, dents)));  // WIN32_FIND_DATAW (592 B)
+                a.call_reg(rax);
+                a.alu(Alu::Cmp, rax, -1);
+                a.jcc(CC::E, fail);
+                a.mov(rbp, rax);
+                const Asm::Label floop = a.here(), next = a.label();
+                a.lea(rcx, ex(offsetof(ExtState, dents) + 44));  // cFileName (UTF-16LE NUL-terminated)
+                a.imm(rdx, uint64_t(int64_t(-1)));
+                a.lea(r8, ex(offsetof(ExtState, find)));
+                a.imm(r9, sizeof(ExtState::find));
+                a.call(win_w_to_u8);
+                a.test32(rax, rax);
+                a.jcc(CC::E, overflow);
+                a.lea(r11, ex(offsetof(ExtState, find)));
+                take_name(next);
+                a.bind(next);
+                a.lea(rcx, s_fnw);
+                a.call(win_k32_fn);
+                a.test(rax, rax);
+                a.jcc(CC::E, overflow);
+                a.mov(rcx, rbp);
+                a.lea(rdx, ex(offsetof(ExtState, dents)));
+                a.call_reg(rax);
+                a.test32(rax, rax);
+                a.jcc(CC::NE, floop);
+                a.mov(rcx, rbp);
+                a.call_iat(kFindClose);
+                a.jmp(collected);
+                a.bind(overflow);
+                a.mov(rcx, rbp);
+                a.call_iat(kFindClose);
                 a.jmp(fail);
             } else if (win) {
                 a.imm(rax, 0x2A5C);  // "\\*"
@@ -4746,6 +4945,31 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, [[maybe_unused]] 
                 nt_error();
                 a.jmp(fail);
                 a.bind(renamed);
+            } else if (win_utf8) {
+                take();
+                keep_name(st(offsetof(CapRuntimeState, path_buf)));
+                a.mov(r12, r14);
+                a.mov(r13, r15);
+                take();
+                a.lea(rcx, ex(offsetof(ExtState, names)));
+                a.lea(rdx, ex(offsetof(ExtState, dents)));
+                a.imm(r8, 8192);
+                a.call(win_u8_to_w);
+                a.test32(rax, rax);
+                a.jcc(CC::E, fail);
+                a.lea(rcx, st(offsetof(CapRuntimeState, path_buf)));
+                a.lea(rdx, ex(offsetof(ExtState, dents) + 16384));
+                a.imm(r8, 8192);
+                a.call(win_u8_to_w);
+                a.test32(rax, rax);
+                a.jcc(CC::E, fail);
+                need_fn(kSysMoveFileExA, fail);
+                a.lea(rcx, ex(offsetof(ExtState, dents)));
+                a.lea(rdx, ex(offsetof(ExtState, dents) + 16384));
+                a.imm(r8, 9);  // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+                call_sys(kSysMoveFileExA);
+                a.test32(rax, rax);
+                a.jcc(CC::E, fail);
             } else if (win) {
                 take();
                 keep_name(st(offsetof(CapRuntimeState, path_buf)));
@@ -6086,7 +6310,8 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, [[maybe_unused]] 
             a.bytes(std::string_view("advapi32.dll\0", 13));
             a.bind(names);
             for (const std::string_view s : kSysNames) {
-                a.bytes(s);
+                if (win_utf8 && s == "MoveFileExA") a.bytes("MoveFileExW");
+                else a.bytes(s);
                 a.bytes(std::string_view("\0", 1));
             }
         }
@@ -6635,14 +6860,40 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, [[maybe_unused]] 
             a.jcc(CC::E, bad);
             a.store(nt(offsetof(NtState, fn) + 8 * k), rax);
         }
-        a.lea(rcx, Sym::Ro, policy_root_at(cfg));
-        a.imm(rdx, 0x100001);                    // SYNCHRONIZE | FILE_LIST_DIRECTORY
-        a.imm(r8, 3);                            // not FILE_SHARE_DELETE
-        a.imm(r9, 0);
-        a.store_imm(M{rsp, 32}, 3);              // OPEN_EXISTING
-        a.store_imm(M{rsp, 40}, 0x02000000);     // FILE_FLAG_BACKUP_SEMANTICS: a directory
-        a.store_imm(M{rsp, 48}, 0);
-        a.call_iat(kCreateFileA);
+        if (win_utf8) {
+            const Asm::Label s_cfw = a.label(), do_cfw = a.label();
+            a.lea(rcx, Sym::Ro, policy_root_at(cfg));
+            a.lea(rdx, nt(offsetof(NtState, path)));
+            a.imm(r8, kMaxPathBytes);
+            a.call(win_u8_to_w);
+            a.test32(rax, rax);
+            a.jcc(CC::E, bad);
+            a.lea(rcx, s_cfw);
+            a.call(win_k32_fn);
+            a.test(rax, rax);
+            a.jcc(CC::E, bad);
+            a.jmp(do_cfw);
+            a.bind(s_cfw);
+            a.bytes(std::string_view("CreateFileW\0", 12));
+            a.bind(do_cfw);
+            a.lea(rcx, nt(offsetof(NtState, path)));
+            a.imm(rdx, 0x100001);                    // SYNCHRONIZE | FILE_LIST_DIRECTORY
+            a.imm(r8, 3);                            // not FILE_SHARE_DELETE
+            a.imm(r9, 0);
+            a.store_imm(M{rsp, 32}, 3);              // OPEN_EXISTING
+            a.store_imm(M{rsp, 40}, 0x02000000);     // FILE_FLAG_BACKUP_SEMANTICS: a directory
+            a.store_imm(M{rsp, 48}, 0);
+            a.call_reg(rax);
+        } else {
+            a.lea(rcx, Sym::Ro, policy_root_at(cfg));
+            a.imm(rdx, 0x100001);                    // SYNCHRONIZE | FILE_LIST_DIRECTORY
+            a.imm(r8, 3);                            // not FILE_SHARE_DELETE
+            a.imm(r9, 0);
+            a.store_imm(M{rsp, 32}, 3);              // OPEN_EXISTING
+            a.store_imm(M{rsp, 40}, 0x02000000);     // FILE_FLAG_BACKUP_SEMANTICS: a directory
+            a.store_imm(M{rsp, 48}, 0);
+            a.call_iat(kCreateFileA);
+        }
         a.alu(Alu::Cmp, rax, -1);
         a.jcc(CC::E, bad);
         a.store(nt(offsetof(NtState, root)), rax);
@@ -6759,9 +7010,83 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, [[maybe_unused]] 
         a.bytes(std::string_view("\0", 1));
         for (uint32_t k = 0; k < kNtCount; ++k) {
             a.bind(names[k]);
-            a.bytes(kNtNames[k]);
+            if (win_utf8 && k == kRtlMultiByteToUnicodeN) a.bytes("RtlUTF8ToUnicodeN");
+            else if (win_utf8 && k == kRtlUnicodeToMultiByteN) a.bytes("RtlUnicodeToUTF8N");
+            else a.bytes(kNtNames[k]);
             a.bytes(std::string_view("\0", 1));
         }
+    }
+    if (win_utf8) {
+        // v0.5.1 (F-2): shared Windows UTF-8 <-> UTF-16LE + kernel32 resolver helpers (preserve rbx, rbp, rsi, rdi, r12..r15)
+        const Asm::Label s_k32 = a.label(), s_mb = a.label(), s_wc = a.label(), k_out = a.label(),
+                         u2w_fail = a.label(), w2u_fail = a.label();
+        a.bind(s_k32); a.bytes(std::string_view("kernel32.dll\0", 13));
+        a.bind(s_mb);  a.bytes(std::string_view("MultiByteToWideChar\0", 20));
+        a.bind(s_wc);  a.bytes(std::string_view("WideCharToMultiByte\0", 20));
+
+        // win_k32_fn(rcx = proc_name) -> rax = proc_addr (or 0)
+        a.bind(win_k32_fn);
+        a.alu(Alu::Sub, rsp, 56);
+        a.store(M{rsp, 40}, rcx);
+        a.lea(rcx, s_k32);
+        a.call_iat(kLoadLibraryA);
+        a.test(rax, rax);
+        a.jcc(CC::E, k_out);
+        a.mov(rcx, rax);
+        a.load(rdx, M{rsp, 40});
+        a.call_iat(kGetProcAddress);
+        a.bind(k_out);
+        a.alu(Alu::Add, rsp, 56);
+        a.ret();
+
+        // win_u8_to_w(rcx = src_u8_z, rdx = dst_wbuf, r8 = dst_wchars) -> eax = wchars written (0 on failure)
+        a.bind(win_u8_to_w);
+        a.alu(Alu::Sub, rsp, 88);
+        a.store(M{rsp, 56}, rcx);
+        a.store(M{rsp, 64}, rdx);
+        a.store(M{rsp, 72}, r8);
+        a.lea(rcx, s_mb);
+        a.call(win_k32_fn);
+        a.test(rax, rax);
+        a.jcc(CC::E, u2w_fail);
+        a.imm(rcx, 65001);
+        a.imm(rdx, 0);
+        a.load(r8, M{rsp, 56});
+        a.imm(r9, uint64_t(int64_t(-1)));
+        a.load(r10, M{rsp, 64});
+        a.store(M{rsp, 32}, r10);
+        a.load(r10, M{rsp, 72});
+        a.store(M{rsp, 40}, r10);
+        a.call_reg(rax);
+        a.bind(u2w_fail);
+        a.alu(Alu::Add, rsp, 88);
+        a.ret();
+
+        // win_w_to_u8(rcx = src_w, rdx = src_wlen_or_neg1, r8 = dst_u8, r9 = dst_bytes) -> eax = bytes written (0 on failure)
+        a.bind(win_w_to_u8);
+        a.alu(Alu::Sub, rsp, 104);
+        a.store(M{rsp, 64}, rcx);
+        a.store(M{rsp, 72}, rdx);
+        a.store(M{rsp, 80}, r8);
+        a.store(M{rsp, 88}, r9);
+        a.lea(rcx, s_wc);
+        a.call(win_k32_fn);
+        a.test(rax, rax);
+        a.jcc(CC::E, w2u_fail);
+        a.imm(rcx, 65001);
+        a.imm(rdx, 0);
+        a.load(r8, M{rsp, 64});
+        a.load(r9, M{rsp, 72});
+        a.load(r10, M{rsp, 80});
+        a.store(M{rsp, 32}, r10);
+        a.load(r10, M{rsp, 88});
+        a.store(M{rsp, 40}, r10);
+        a.store_imm(M{rsp, 48}, 0);
+        a.store_imm(M{rsp, 56}, 0);
+        a.call_reg(rax);
+        a.bind(w2u_fail);
+        a.alu(Alu::Add, rsp, 104);
+        a.ret();
     }
 #endif  // JOT_GENESIS_ONLY: --sandbox
 }
@@ -6798,11 +7123,67 @@ inline void emit_args_linux(Asm& a) {  // r12 = the initial stack pointer: [argc
     a.store(st(offsetof(CapRuntimeState, argc_user)), r14);
 }
 
-inline void emit_args_windows(Asm& a, Asm::Label no_memory) {
+inline void emit_args_windows(Asm& a, const ExeConfig& cfg, Asm::Label no_memory) {
     const Asm::Label done = a.label();
     a.imm(r14, 0);
-    a.call_iat(kGetCommandLineA);
-    a.mov(rsi, rax);
+    const bool wide_args = cfg.ext_ops != 0 && !cfg.legacy_stage1_v04;
+    if (wide_args) {
+        // v0.5.1 (F-2): GetCommandLineW() -> WideCharToMultiByte(CP_UTF8) into temporary VirtualAlloc buffer (fallback GetCommandLineA)
+        const Asm::Label use_ansi = a.label(), have_cmd = a.label(), s_k32 = a.label(), s_gclw = a.label(), s_wc = a.label();
+        a.imm(r13, 0);  // temporary UTF-8 buffer to VirtualFree at done
+        a.lea(rcx, s_k32);
+        a.call_iat(kLoadLibraryA);
+        a.test(rax, rax);
+        a.jcc(CC::E, use_ansi);
+        a.mov(r15, rax);  // hKernel32
+        a.mov(rcx, r15);
+        a.lea(rdx, s_gclw);
+        a.call_iat(kGetProcAddress);
+        a.test(rax, rax);
+        a.jcc(CC::E, use_ansi);
+        a.mov(r12, rax);  // pGetCommandLineW
+        a.mov(rcx, r15);
+        a.lea(rdx, s_wc);
+        a.call_iat(kGetProcAddress);
+        a.test(rax, rax);
+        a.jcc(CC::E, use_ansi);
+        a.mov(r15, rax);  // pWideCharToMultiByte
+        a.call_reg(r12);
+        a.test(rax, rax);
+        a.jcc(CC::E, use_ansi);
+        a.mov(r12, rax);  // wchar_t* wcmd
+        a.imm(rcx, 0);
+        a.imm(rdx, kTokenStoreBytes);
+        a.imm(r8, 0x3000);  // MEM_COMMIT | MEM_RESERVE
+        a.imm(r9, 4);       // PAGE_READWRITE
+        a.call_iat(kVirtualAlloc);
+        a.test(rax, rax);
+        a.jcc(CC::E, use_ansi);
+        a.mov(r13, rax);
+        a.imm(rcx, 65001);
+        a.imm(rdx, 0);
+        a.mov(r8, r12);
+        a.imm(r9, uint64_t(int64_t(-1)));
+        a.store(M{rsp, 32}, r13);
+        a.store_imm(M{rsp, 40}, int32_t(kTokenStoreBytes));
+        a.store_imm(M{rsp, 48}, 0);
+        a.store_imm(M{rsp, 56}, 0);
+        a.call_reg(r15);
+        a.test32(rax, rax);
+        a.jcc(CC::E, use_ansi);
+        a.mov(rsi, r13);
+        a.jmp(have_cmd);
+        a.bind(s_k32);  a.bytes(std::string_view("kernel32.dll\0", 13));
+        a.bind(s_gclw); a.bytes(std::string_view("GetCommandLineW\0", 16));
+        a.bind(s_wc);   a.bytes(std::string_view("WideCharToMultiByte\0", 20));
+        a.bind(use_ansi);
+        a.call_iat(kGetCommandLineA);
+        a.mov(rsi, rax);
+        a.bind(have_cmd);
+    } else {
+        a.call_iat(kGetCommandLineA);
+        a.mov(rsi, rax);
+    }
     a.test(rsi, rsi);
     a.jcc(CC::E, done);
     a.lea(rdi, M{rbx, int32_t(t_layout.tokens_at)});    // next free token byte
@@ -6883,6 +7264,16 @@ inline void emit_args_windows(Asm& a, Asm::Label no_memory) {
     a.inc(r14);
     a.jmp(token);
     a.bind(done);
+    if (wide_args) {
+        const Asm::Label no_free = a.label();
+        a.test(r13, r13);
+        a.jcc(CC::E, no_free);
+        a.mov(rcx, r13);
+        a.imm(rdx, 0);
+        a.imm(r8, 0x8000);  // MEM_RELEASE
+        a.call_iat(kVirtualFree);
+        a.bind(no_free);
+    }
     a.store(st(offsetof(CapRuntimeState, argc_user)), r14);
 }
 
@@ -6908,7 +7299,7 @@ inline void emit_start(Asm& a, Os os, const ExeConfig& cfg, Asm::Label body, Asm
     a.alu(Alu::And, rsp, -64);        // 64-byte aligned frame; [rsp, rsp + 32) is every callee's shadow space
     a.alu(Alu::Sub, rsp, 64);
     a.lea(rbx, Sym::Data, kCtxAt);
-    if (win) emit_args_windows(a, no_memory);
+    if (win) emit_args_windows(a, cfg, no_memory);
     else emit_args_linux(a);
     if (!win && cfg.ext_ops != 0) {  // Phase 4.4A cap.env_get: envp = &argv[argc + 1]
         a.load(rax, M{r12, 0});
@@ -7278,6 +7669,13 @@ inline void emit_dispatch_hi(Asm& a, Os os, const ExeConfig& cfg, Asm::Label bas
             cmp_j(rax, int32_t(kProcArgsMax), CC::A, invalid);
             a.imm(rax, 0);
             a.store16(M{rdi, 0}, rax);  // Windows: the empty string that ends an environment block (two of them: an empty block)
+            if (win) {
+                a.lea(rax, hs(kPack + sizeof(H::pack[0])));
+                a.mov(rcx, rdi);
+                a.alu(Alu::Sub, rcx, rax);
+                a.alu(Alu::Add, rcx, 2);
+                a.store(hs(offsetof(H, arg4)), rcx);  // exact UTF-8 env block bytes including \0\0 (arg4 dead after split)
+            }
             a.lea(rdx, hs(kEnvp));
             a.bind(entry);  // every entry is NAME=value with a name
             a.load(rsi, M{rdx, 0});
@@ -7330,6 +7728,34 @@ inline void emit_dispatch_hi(Asm& a, Os os, const ExeConfig& cfg, Asm::Label bas
                 cmp_j(rax, '"', CC::NE, scan);
                 a.jmp(invalid);
                 a.bind(clean);
+                // v0.5.1 (F-1): when launching a .bat/.cmd via cmd.exe, reject shell metacharacters (& | < > ^ % ! " ( ) \r \n)
+                {
+                    const Asm::Label meta_ok = a.label(), exe_m = a.label(), exe_m_done = a.label(),
+                                     arg_m_loop = a.label(), arg_m_ch = a.label(), arg_m_next = a.label();
+                    zero_j(r15, meta_ok);
+                    a.lea(rsi, hs(offsetof(H, exe)));
+                    a.bind(exe_m);
+                    a.load8(rax, M{rsi, 0});
+                    zero_j(rax, exe_m_done);
+                    for (uint8_t badc : {'&', '|', '<', '>', '^', '%', '!', '"', '\r', '\n'}) cmp_j(rax, badc, CC::E, invalid);
+                    a.inc(rsi);
+                    a.jmp(exe_m);
+                    a.bind(exe_m_done);
+                    a.lea(r12, hs(kArgv + 8));  // args[1..]
+                    a.bind(arg_m_loop);
+                    a.load(rsi, M{r12, 0});
+                    zero_j(rsi, meta_ok);
+                    a.bind(arg_m_ch);
+                    a.load8(rax, M{rsi, 0});
+                    zero_j(rax, arg_m_next);
+                    for (uint8_t badc : {'&', '|', '<', '>', '^', '%', '!', '"', '(', ')', '\r', '\n'}) cmp_j(rax, badc, CC::E, invalid);
+                    a.inc(rsi);
+                    a.jmp(arg_m_ch);
+                    a.bind(arg_m_next);
+                    a.alu(Alu::Add, r12, 8);
+                    a.jmp(arg_m_loop);
+                    a.bind(meta_ok);
+                }
                 a.lea(rdi, hs(offsetof(H, cmd)));
                 zero_j(r15, no_pref);
                 // Prepend "cmd.exe /c \"" (12 bytes) before quoted args, closing '"' after args
@@ -7445,27 +7871,65 @@ inline void emit_dispatch_hi(Asm& a, Os os, const ExeConfig& cfg, Asm::Label bas
                 a.store_imm(M{rsp, 48}, 0);
                 fn(kHiUpdateAttribute);
                 false_j(undo);
-                a.lea(rax, hs(kPack + sizeof(H::pack[0])));
-                a.load(rcx, hs(offsetof(H, arg5)));
-                a.test(rcx, rcx);
-                a.cmov(CC::E, rax, rcx);  // no environment block: NULL
-                a.store(M{rsp, 48}, rax);
-                a.lea(rcx, hs(offsetof(H, exe)));
+                // v0.5.1 (F-2): UTF-8 -> UTF-16LE conversion for CreateProcessW (exe, cmd, optional env block)
+                {
+                    const Asm::Label no_wexe = a.label(), no_wenv = a.label(), wenv_done = a.label();
+                    a.load(rax, hs(offsetof(H, tmp) + 24));
+                    set_j(rax, no_wexe);
+                    a.imm(rcx, 65001);
+                    a.imm(rdx, 0);
+                    a.lea(r8, hs(offsetof(H, exe)));
+                    a.imm(r9, uint64_t(int64_t(-1)));
+                    a.lea(rax, hs(offsetof(H, wexe)));
+                    a.store(M{rsp, 32}, rax);
+                    a.store_imm(M{rsp, 40}, int32_t(kProcPathMax + 8));
+                    fn(kHiMultiByteToWideChar);
+                    false_j(undo);
+                    a.bind(no_wexe);
+                    a.imm(rcx, 65001);
+                    a.imm(rdx, 0);
+                    a.lea(r8, hs(offsetof(H, cmd)));
+                    a.imm(r9, uint64_t(int64_t(-1)));
+                    a.lea(rax, hs(offsetof(H, wcmd)));
+                    a.store(M{rsp, 32}, rax);
+                    a.store_imm(M{rsp, 40}, int32_t(kProcCmdMax + 16));
+                    fn(kHiMultiByteToWideChar);
+                    false_j(undo);
+                    a.load(rax, hs(offsetof(H, arg5)));
+                    zero_j(rax, no_wenv);
+                    a.imm(rcx, 65001);
+                    a.imm(rdx, 0);
+                    a.lea(r8, hs(kPack + sizeof(H::pack[0])));
+                    a.load(r9, hs(offsetof(H, arg4)));
+                    a.lea(rax, hs(offsetof(H, wenv)));
+                    a.store(M{rsp, 32}, rax);
+                    a.store_imm(M{rsp, 40}, int32_t(kProcPackMax + 8));
+                    fn(kHiMultiByteToWideChar);
+                    false_j(undo);
+                    a.lea(rax, hs(offsetof(H, wenv)));
+                    a.store(M{rsp, 48}, rax);
+                    a.store_imm(M{rsp, 40}, 0x80404);  // EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED
+                    a.jmp(wenv_done);
+                    a.bind(no_wenv);
+                    a.store_imm(M{rsp, 48}, 0);
+                    a.store_imm(M{rsp, 40}, 0x80004);  // EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED
+                    a.bind(wenv_done);
+                }
+                a.lea(rcx, hs(offsetof(H, wexe)));
                 a.load(rax, hs(offsetof(H, tmp) + 24));
                 a.imm(rdx, 0);
                 a.test(rax, rax);
-                a.cmov(CC::NE, rcx, rdx);  // .bat/.cmd: lpApplicationName = NULL so CreateProcess runs cmd.exe /c
-                a.lea(rdx, hs(offsetof(H, cmd)));
+                a.cmov(CC::NE, rcx, rdx);  // .bat/.cmd: lpApplicationName = NULL so CreateProcessW runs cmd.exe /c
+                a.lea(rdx, hs(offsetof(H, wcmd)));
                 a.imm(r8, 0);
                 a.imm(r9, 0);
                 a.store_imm(M{rsp, 32}, 1);        // the handles of the list are inherited
-                a.store_imm(M{rsp, 40}, 0x80004);  // EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED
                 a.store_imm(M{rsp, 56}, 0);
                 a.lea(rax, hs(offsetof(H, startup)));
                 a.store(M{rsp, 64}, rax);
                 a.lea(rax, hs(offsetof(H, procinfo)));
                 a.store(M{rsp, 72}, rax);
-                fn(kHiCreateProcessA);
+                fn(kHiCreateProcessW);
                 false_j(undo);
                 {  // it runs only once it is in the job
                     const Asm::Label held = a.label();
@@ -12111,6 +12575,14 @@ inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
                 a.jmp(tramp_common);
             }
             a.bind(tramp_common);
+            // v0.5.1 (F-5): SysV C ABI -> jot @fn (0..12 args + reentrant local.buf stack window)
+            a.alu(Alu::Sub, rsp, 120);
+            a.store(M{rsp, 32}, r8);   // arg5
+            a.store(M{rsp, 40}, r9);   // arg6
+            for (int i = 0; i < 6; ++i) {
+                a.load(r11, M{rsp, 128 + 8 * i});
+                a.store(M{rsp, 48 + 8 * i}, r11);
+            }
             a.mov(r9, rcx);
             a.mov(r8, rdx);
             a.mov(rdx, rsi);
@@ -12118,12 +12590,25 @@ inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
             a.lea(r10, Sym::Data, kCtxAt);
             a.load(r11, M{r10, int32_t(L.v048_at + offsetof(S, cb_targets)), rax, 8});
             zero_j(r11, tramp_null);
-            a.alu(Alu::Sub, rsp, 40);
+            a.load(rax, M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_hi))});
+            a.store(M{rsp, 96}, rax);
+            a.load(rax, M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_min))});
+            a.store(M{rsp, 104}, rax);
+            a.mov(rax, rsp);
+            a.store(M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_hi))}, rax);
+            a.alu(Alu::Sub, rax, 65536);
+            a.store(M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_min))}, rax);
             a.call_reg(r11);
-            a.alu(Alu::Add, rsp, 40);
+            a.lea(r10, Sym::Data, kCtxAt);
+            a.load(r11, M{rsp, 96});
+            a.store(M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_hi))}, r11);
+            a.load(r11, M{rsp, 104});
+            a.store(M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_min))}, r11);
+            a.alu(Alu::Add, rsp, 120);
             a.ret();
             a.bind(tramp_null);
             a.imm(rax, 0);
+            a.alu(Alu::Add, rsp, 120);
             a.ret();
         }
         // ===================================================================== Linux cap.self_exe_path (111)
@@ -12183,26 +12668,101 @@ inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
                 a.imm(rax, 0);
                 a.store8(fs(offsetof(S, path), rcx, 1), rax);
             }
-            // Find free V048Lib slot
-            const Asm::Label slot_ok = a.label(), slot_loop = a.label();
-            a.imm(rcx, 0);
-            a.lea(rsi, fs(offsetof(S, libs)));
-            a.bind(slot_loop);
-            a.load(rax, at(rsi, offsetof(Lib, live)));
-            zero_j(rax, slot_ok);
-            a.alu(Alu::Add, rsi, int32_t(sizeof(Lib)));
-            a.inc(rcx);
-            cmp_j(rcx, int32_t(kV048LibSlots), CC::B, slot_loop);
-            a.jmp(fail_as(kErrQuotaExceeded));
-
-            a.bind(slot_ok);
-            a.mov(r14, rsi);  // &V048Lib
-            a.mov(r15, rcx);  // slot idx 0..15
+            // v0.5.1 (F-2 / C-2): UTF-8 -> UTF-16LE LoadLibraryW (fallback LoadLibraryA) + handle deduplication
+            const Asm::Label use_la = a.label(), got_hmod = a.label(), s_k32 = a.label(), s_mb = a.label(), s_llw = a.label(),
+                             s_fl = a.label(), scan_loop = a.label(), scan_free = a.label(), scan_next = a.label(),
+                             scan_done = a.label(), dedup_hit = a.label(), skip_dup_fl = a.label();
+            a.lea(rcx, s_k32);
+            a.call_iat(kLoadLibraryA);
+            zero_j(rax, use_la);
+            a.mov(r14, rax);  // hKernel32
+            a.mov(rcx, r14);
+            a.lea(rdx, s_mb);
+            a.call_iat(kGetProcAddress);
+            zero_j(rax, use_la);
+            a.mov(r15, rax);  // pMultiByteToWideChar
+            a.mov(rcx, r14);
+            a.lea(rdx, s_llw);
+            a.call_iat(kGetProcAddress);
+            zero_j(rax, use_la);
+            a.mov(r12, rax);  // pLoadLibraryW
+            a.imm(rcx, 65001);
+            a.imm(rdx, 0);
+            a.lea(r8, fs(offsetof(S, path)));
+            a.imm(r9, uint64_t(int64_t(-1)));
+            a.lea(rax, fs(offsetof(S, wpath)));
+            a.store(M{rsp, 32}, rax);
+            a.store_imm(M{rsp, 40}, 4096);
+            a.call_reg(r15);
+            false_j(use_la);
+            a.lea(rcx, fs(offsetof(S, wpath)));
+            a.call_reg(r12);
+            a.jmp(got_hmod);
+            a.bind(s_k32); a.bytes(std::string_view("kernel32.dll\0", 13));
+            a.bind(s_mb);  a.bytes(std::string_view("MultiByteToWideChar\0", 20));
+            a.bind(s_llw); a.bytes(std::string_view("LoadLibraryW\0", 13));
+            a.bind(s_fl);  a.bytes(std::string_view("FreeLibrary\0", 12));
+            a.bind(use_la);
             a.lea(rcx, fs(offsetof(S, path)));
             a.call_iat(kLoadLibraryA);
+            a.bind(got_hmod);
             zero_j(rax, ffi_denied);
+            a.mov(r13, rax);  // loaded HMODULE
+
+            // Scan V048Lib for existing handle with same HMODULE (dedup) and remember first free slot
+            a.imm(r14, 0);  // first_free &V048Lib
+            a.imm(r15, 0);  // first_free idx
+            a.imm(rcx, 0);
+            a.lea(rsi, fs(offsetof(S, libs)));
+            a.bind(scan_loop);
+            a.load(rax, at(rsi, offsetof(Lib, live)));
+            zero_j(rax, scan_free);
+            a.alu(Alu::Cmp, r13, at(rsi, offsetof(Lib, hmod)));
+            a.jcc(CC::E, dedup_hit);
+            a.jmp(scan_next);
+            a.bind(scan_free);
+            a.test(r14, r14);
+            a.jcc(CC::NE, scan_next);
+            a.mov(r14, rsi);
+            a.mov(r15, rcx);
+            a.bind(scan_next);
+            a.alu(Alu::Add, rsi, int32_t(sizeof(Lib)));
+            a.inc(rcx);
+            cmp_j(rcx, int32_t(kV048LibSlots), CC::B, scan_loop);
+            a.jmp(scan_done);
+
+            a.bind(dedup_hit);
+            // Release extra module reference via FreeLibrary and return existing handle
+            a.mov(r14, rsi);
+            a.mov(r15, rcx);
+            a.load(rax, fs(offsetof(S, free_lib_fn)));
+            a.test(rax, rax);
+            a.jcc(CC::NE, skip_dup_fl);
+            a.lea(rcx, s_k32);
+            a.call_iat(kLoadLibraryA);
+            zero_j(rax, skip_dup_fl);
+            a.mov(rcx, rax);
+            a.lea(rdx, s_fl);
+            a.call_iat(kGetProcAddress);
+            a.store(fs(offsetof(S, free_lib_fn)), rax);
+            a.bind(skip_dup_fl);
+            a.load(rax, fs(offsetof(S, free_lib_fn)));
+            const Asm::Label dup_ret = a.label();
+            zero_j(rax, dup_ret);
+            a.mov(rcx, r13);
+            a.call_reg(rax);
+            a.bind(dup_ret);
+            a.load(rax, at(r14, offsetof(Lib, closes)));
+            a.inc(rax);
+            a.shl(rax, kCapHandleGenShift);
+            a.inc(r15);
+            a.alu(Alu::Or, rax, r15);
+            a.jmp(leave);
+
+            a.bind(scan_done);
+            zero_j(r14, fail_as(kErrQuotaExceeded));
             a.store_imm(at(r14, offsetof(Lib, live)), 1);
-            a.store(at(r14, offsetof(Lib, hmod)), rax);
+            a.store(at(r14, offsetof(Lib, hmod)), r13);
             a.load(rax, at(r14, offsetof(Lib, closes)));
             a.inc(rax);
             a.shl(rax, kCapHandleGenShift);
@@ -12592,15 +13152,34 @@ inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
                 a.jmp(tramp_common);
             }
             a.bind(tramp_common);
+            // v0.5.1 (F-5): Win64 C ABI -> jot @fn (0..12 args + reentrant local.buf stack window)
+            a.alu(Alu::Sub, rsp, 120);
+            for (int i = 0; i < 8; ++i) {
+                a.load(r10, M{rsp, 160 + 8 * i});
+                a.store(M{rsp, 32 + 8 * i}, r10);
+            }
             a.lea(r10, Sym::Data, kCtxAt);
             a.load(r11, M{r10, int32_t(L.v048_at + offsetof(S, cb_targets)), rax, 8});
             zero_j(r11, tramp_null);
-            a.alu(Alu::Sub, rsp, 40);
+            a.load(rax, M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_hi))});
+            a.store(M{rsp, 96}, rax);
+            a.load(rax, M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_min))});
+            a.store(M{rsp, 104}, rax);
+            a.mov(rax, rsp);
+            a.store(M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_hi))}, rax);
+            a.alu(Alu::Sub, rax, 65536);
+            a.store(M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_min))}, rax);
             a.call_reg(r11);
-            a.alu(Alu::Add, rsp, 40);
+            a.lea(r10, Sym::Data, kCtxAt);
+            a.load(r11, M{rsp, 96});
+            a.store(M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_hi))}, r11);
+            a.load(r11, M{rsp, 104});
+            a.store(M{r10, int32_t(kStateAt + offsetof(CapRuntimeState, stack_min))}, r11);
+            a.alu(Alu::Add, rsp, 120);
             a.ret();
             a.bind(tramp_null);
             a.imm(rax, 0);
+            a.alu(Alu::Add, rsp, 120);
             a.ret();
         }
 
