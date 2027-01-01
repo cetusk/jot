@@ -9572,6 +9572,15 @@
   %t4:u64 = load.scalar<u64>(Work, 30)
   %t5:u64 = const.u64(2097152)
   %t6:bool = cmp.lt(%t3, %t5)
+  %t6_bad:bool = bit.xor(%t6, 1)
+  %e0_c:u64 = load.scalar<u64>(Work, 0)
+  %e0_z:bool = cmp.eq(%e0_c, 0)
+  %rec_c:bool = bit.and(%t6_bad, %e0_z)
+  wave.if (%rec_c) {
+    store.scalar(Work, 121177, 1)
+    store.scalar(Work, 121178, %t3)
+    store.scalar(Work, 121179, %t5)
+  }
   call.direct(need_7, Work, %t6)
   %t7:u64 = load.scalar<u64>(Work, 0)
   %c:bool = cmp.eq(%t7, 0)

@@ -721,6 +721,8 @@
   call.direct(wipe, Work, %k121169)
   %k121180:u64 = const.u64(121180)
   call.direct(wipe, Work, %k121180)
+  %k121177:u64 = const.u64(121177)
+  call.direct(wipe, Work, %k121177)
   wave.for %i_dup = 0 to 512 step 1 unroll(1) {
     proof.terminates(steps = 512)
     proof.affine_bounds(%i_dup < 512)

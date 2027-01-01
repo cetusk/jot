@@ -254,4 +254,34 @@ All surface-syntax constructs below are lowered deterministically by the untrust
   - `%u:u32 = cast.f64_to_u32_trunc(%x)` lowers to exact saturating IEEE-754 unsigned 32-bit truncation (`[0, 4294967295]`, NaN -> `0`) across all 6 target architectures.
 - **Debug source-line trace & proof-carrying LICM**:
   - `jot run unit.jots --trace-lines [--json]` prints `.jotmap`-attributed function/source-line provenance spans alongside execution telemetry.
-  - `jot opt` (`JOT-SUPEROPT/1`) performs proof-carrying Loop-Invariant Code Motion (LICM) + constant folding + CSE + DCE under strict L0 `@axiom` digest pinning.
+  - `jot opt` (`JOT-SUPEROPT/1`) performs proof-carrying Loop-Invariant Code Motion (LICM) + constant folding + CSE + DCE under strict L0 `@axiom` digest pinning (line-capacity fail-closed above 16,384 lines).
+
+## v0.5.0 & v0.5.1 Additions (Soundness, SIMD, Scale, UTF-8, FFI & Silicon Probe)
+
+- **Static & Hybrid Soundness (`jotverify`, `jothybrid`)**:
+  - `region.slice_mut` requires a mutable parent region (`region_mut` / `local_mut`); `const.load` dynamic indices require a dominating bounds fact.
+  - `region.slice` / `region.slice_mut` results can be passed directly into `cap.*` operations (`cap.stdio_write`, `cap.fs_fd_write`, `cap.arena_*`) with full `jothybrid` parity.
+  - Pure `@cap.grant(none)` `pe-exe` and `elf-exe` binaries with helper `@fn`s verify cleanly under `jothybrid` (no false `tcb.branch_target`).
+  - `jotverify` strictly rejects unknown `proof.*` clauses (`ir.unknown_op`), FP ops on integer types (`ir.type_mismatch`), return-type mismatches (`ir.type_mismatch`), and same-function SSA redefinitions across closed scopes (`ir.dup_ssa`).
+  - `cap.win_present` statically checks framebuffer extent `>= width * height`; `ensures` postconditions fail closed in pure units and are also checked in capability-bearing units.
+  - Bare-metal HAL capabilities (`cap.hal_ring3_exec`, `cap.hal_blk_rw`, `cap.hal_fb_blit`, `cap.hal_net_tx`, `cap.hal_net_rx`, `cap.hal_input_poll`) are fully recognized by `jotverify` (including `lib/net_baremetal.jots`).
+- **SIMD, Casts & Dispatch (Full Parity in Stage 0 + Pure `jotbuild` + `jothybrid`)**:
+  - `flog.fast(%x)` (scalar `f32` and `v<8,f32>`), `vec.shuffle(%v, imm8)` (`v<8,f32>`, `v<4,f64>`, `v<8,u32>`, `v<8,i32>`), `cast.v8f32_lo_to_v4f64`, `cast.v8f32_hi_to_v4f64`, `cast.v4f64_to_v8f32`, and vector shifts `bit.shl` / `bit.shr` / `bit.sar` on `v<8,u32>` / `v<8,i32>`.
+  - `cast.f32_to_f16`, `cast.f16_to_f32` (exact IEEE-754 RNE), `cast.i32_to_f64`, `cast.u64_to_f32`, `cast.u64_to_f64`, `cast.f32_to_u64_trunc`, `cast.bitcast_*(literal)`, and literal-first `cmp.*(lit, x)`.
+  - `call.table(%idx, [fn0, fn1, ...], args...)` bounded static jump-table dispatch in Stage 0, pure `jotbuild`, and `jothybrid`.
+- **Scale, DCE & Diagnostics**:
+  - `jotbuild` verified code ceiling: **2 MiB** (`2,097,152` bytes), with reachability dead-code & dead-`@const`-table elimination.
+  - `jothybrid` limits: **262,144** certified instructions, **2,048** region slots (`@const` + `local.buf` + params), and explicit `[counter actual/limit]` diagnostics when capacity is reached.
+  - `jotbuild --diag` reports exact reason + `actual > limit` for `ERROR 5` / `ERROR 7` / `ERROR 8` (e.g. `code_bytes`, `ffi_callbacks 65 > 64`, `local_vars`, `ir_nodes`, `functions`, `stack`, `call_depth`, `wcet`).
+  - `jotdesugar`: **16 MiB** source buffer, up to **4,096** `@const` / `@enum` / `@layout` entries (fail-closed on overflow), and clean `--tree -o <out_dir>` import-tree expansion without leaving `*.ds.tmp.jots` files in the source tree. Duplicate relative `@import` paths are normalized and deduplicated by canonical path + SHA-256 content hash.
+- **Capabilities, Windows UTF-8, FFI & Standard Library**:
+  - **Windows UTF-8 paths**: All file, directory, and process capabilities (`fs_*`, `mmap_open_ro`, `ffi_open`, `proc_spawn`, `self_exe_path`, `args_copy`) convert UTF-8 cleanly via `MultiByteToWideChar` / `*W` Win32 APIs.
+  - **Safe `proc_spawn`**: Rejects `.cmd` / `.bat` metacharacters (`& | < > ^ % ! \r \n`) with fail-closed `kCapDenied`.
+  - **FFI upgrades**: Up to **64** C ABI callbacks per unit, **12**-argument callbacks (stack args `arg4..arg11` preserved cleanly on Win64 & SysV), and `cap.ffi_open` handle deduplication by canonical library path.
+  - **`cap.self_exe_path(Out, cap)`** (`@cap.grant(fs_read)`): Writes the running executable's UTF-8 path into `Out`.
+  - **`lib/strconv.jots`**: 0-ULP IEEE-754 `strconv_parse_f64` (exact BigInt tie-to-even + `< 1e-323` subnormal handling).
+- **Hardware Probe & Profile-Driven Build (`M-2`)**:
+  - `cap.cpu_probe(Out, cap)` (`@cap.grant(none)` or any unit — read-only CPUID/topology query returning vendor, ISA mask, cores, and L1D/L2/L3 cache geometry).
+  - `jot probe [--json]`: Pure-`.jots` microarchitectural probe emitting `jot.probe/1` JSON (CPUID features, cache sizes, live FMA latency/throughput & cache bandwidth, recommended GEMM tile and `@silicon[...]` target).
+  - `jot build unit.jots [--cpu native | --silicon-profile <host.json>]`: Opt-in host-tuned build (records profile digest in `JOT-AOT/1` provenance and verifies with `jothybrid`). Default `jot build` remains 100% deterministic portable AVX2.
+

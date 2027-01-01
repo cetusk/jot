@@ -69,6 +69,15 @@
   proof.stack_bound(192)
   %slot:u64 = load.scalar<u64>(Work, 18)
   %t:bool = cmp.lt(%slot, 2048)
+  %t_b:bool = bit.xor(%t, 1)
+  %e_bv:u64 = load.scalar<u64>(Work, 0)
+  %ez_bv:bool = cmp.eq(%e_bv, 0)
+  %rc_bv:bool = bit.and(%t_b, %ez_bv)
+  wave.if (%rc_bv) {
+    store.scalar(Work, 121177, 3)
+    store.scalar(Work, 121178, %slot)
+    store.scalar(Work, 121179, 2048)
+  }
   call.direct(need_7, Work, %t)
   %v:u64 = iadd(%slot, 1)
   store.scalar(Work, 18, %v)
@@ -594,6 +603,15 @@
   proof.stack_bound(448)
   %n:u64 = load.scalar<u64>(Work, 144)
   %t1:bool = cmp.lt(%n, 3500)
+  %t1_b:bool = bit.xor(%t1, 1)
+  %e_ir:u64 = load.scalar<u64>(Work, 0)
+  %ez_ir:bool = cmp.eq(%e_ir, 0)
+  %rc_ir:bool = bit.and(%t1_b, %ez_ir)
+  wave.if (%rc_ir) {
+    store.scalar(Work, 121177, 4)
+    store.scalar(Work, 121178, %n)
+    store.scalar(Work, 121179, 3500)
+  }
   call.direct(need_7, Work, %t1)
   %k2040:u64 = const.u64(3500)
   %id:u64 = select.scalar(%t1, %n, %k2040)
@@ -3806,6 +3824,16 @@
         }
         %slot_cb:u64 = select.scalar(%need_add, %cbn0, %found_end)
         %cb_good:bool = cmp.lt(%slot_cb, 64)
+        %cb_bad:bool = bit.xor(%cb_good, 1)
+        %e_cb:u64 = load.scalar<u64>(Work, 0)
+        %ez_cb:bool = cmp.eq(%e_cb, 0)
+        %rc_cb:bool = bit.and(%cb_bad, %ez_cb)
+        wave.if (%rc_cb) {
+          store.scalar(Work, 121177, 2)
+          %cb_act:u64 = iadd(%slot_cb, 1)
+          store.scalar(Work, 121178, %cb_act)
+          store.scalar(Work, 121179, 64)
+        }
         %cb_mode:u64 = iadd(4, %slot_cb)
         store.scalar(Work, 24, 1)
         store.scalar(Work, 25, %cb_mode)
@@ -8562,6 +8590,15 @@
   }
   %i:u64 = load.scalar<u64>(Work, 31)
   %t59:bool = cmp.lt(%i, 8191)
+  %t59_b:bool = bit.xor(%t59, 1)
+  %e_fn:u64 = load.scalar<u64>(Work, 0)
+  %ez_fn:bool = cmp.eq(%e_fn, 0)
+  %rc_fn:bool = bit.and(%t59_b, %ez_fn)
+  wave.if (%rc_fn) {
+    store.scalar(Work, 121177, 5)
+    store.scalar(Work, 121178, %i)
+    store.scalar(Work, 121179, 8191)
+  }
   call.direct(need_7, Work, %t59)
   %v:u64 = iadd(%i, 1)
   store.scalar(Work, 31, %v)

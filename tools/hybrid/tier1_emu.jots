@@ -1926,6 +1926,20 @@
   }
   wave.return_void
 }
+@fn ic_cap_bad(W:region_mut<u64,8388608>, kind:u64, act:u64, lim:u64) -> void {
+  proof.stack_bound(320)
+  %nl:u64 = const.len(HX_TEXT)
+  %cur:u64 = load.scalar<u64>(W, 621)
+  %c0:bool = cmp.eq(%cur, 0)
+  wave.if (%c0) {
+    %k1:u64 = iadd(kind, 1)
+    store.scalar(W, 7016384, %k1)
+    store.scalar(W, 7016385, act)
+    store.scalar(W, 7016386, lim)
+    store.scalar(W, 621, 2)
+  }
+  wave.return_void
+}
 @fn ty_scalar(H:region_mut<u8,4194304>, W:region_mut<u64,8388608>, off:u64, n:u64) -> u64 {
   proof.stack_bound(1216)
   %r1:u64 = call.direct(hx_kw, H, W, off, n, 8164, 42)
@@ -2284,7 +2298,7 @@
   %t2:u64 = iadd(%t1, n)
   %c3:bool = cmp.ge(%t2, 524288)
   wave.if (%c3) {
-    call.direct(ic_bad, W, 0, 2)
+    call.direct(ic_cap_bad, W, 0, %t2, 524288)
   }
   wave.else {
     store.scalar(W, 619, %t2)
@@ -2296,7 +2310,7 @@
   %t1:u64 = load.scalar<u64>(W, 618)
   %c2:bool = cmp.ge(%t1, 262136)
   wave.if (%c2) {
-    call.direct(ic_bad, W, 0, 2)
+    call.direct(ic_cap_bad, W, 1, %t1, 262136)
   }
   wave.else {
     %t5:u64 = call.direct(hf_3, 524288, %t1, 8)
@@ -2323,7 +2337,7 @@
   %t1:u64 = load.scalar<u64>(W, 623)
   %c2:bool = cmp.ge(%t1, 2400)
   wave.if (%c2) {
-    call.direct(ic_bad, W, 0, 2)
+    call.direct(ic_cap_bad, W, 2, %t1, 2400)
   }
   wave.else {
     %t5:u64 = call.direct(hf_3, 39100, %t1, 8)
@@ -3066,7 +3080,7 @@
   %t1:u64 = load.scalar<u64>(W, 620)
   %c2:bool = cmp.ge(%t1, 2048)
   wave.if (%c2) {
-    call.direct(ic_bad, W, 0, 2)
+    call.direct(ic_cap_bad, W, 3, %t1, 2048)
   }
   wave.else {
     %t5:u64 = call.direct(hf_3, 7000000, %t1, 8)
@@ -3538,7 +3552,7 @@
   %t3:u64 = call.direct(hf_3, 4173824, %t1, 4)
   %c4:bool = cmp.gt(fi, 2047)
   wave.if (%c4) {
-    call.direct(ic_bad, W, 0, 2)
+    call.direct(ic_cap_bad, W, 4, fi, 2048)
   }
   %i6:u64 = bit.and(%t3, 8388607)
   %t7:u64 = load.scalar<u64>(W, %i6)
@@ -3912,7 +3926,7 @@
   %t1:u64 = load.scalar<u64>(W, 624)
   %c2:bool = cmp.ge(%t1, 60)
   wave.if (%c2) {
-    call.direct(ic_bad, W, 0, 2)
+    call.direct(ic_cap_bad, W, 5, %t1, 60)
   }
   wave.else {
     call.direct(hf_196, W, %t1)
@@ -3944,7 +3958,7 @@
   %t1:u64 = load.scalar<u64>(W, 625)
   %c2:bool = cmp.ge(%t1, 480)
   wave.if (%c2) {
-    call.direct(ic_bad, W, 0, 2)
+    call.direct(ic_cap_bad, W, 6, %t1, 480)
   }
   wave.else {
     %t5:u64 = call.direct(hf_3, 61000, 2, %t1)
@@ -5095,6 +5109,7 @@
   proof.stack_bound(5376)
   %hk0:u64 = const.u64(0)
   store.scalar(W, 621, 0)
+  store.scalar(W, 7016384, 0)
   store.scalar(W, 622, 0)
   store.scalar(W, 618, 0)
   store.scalar(W, 619, 1)
@@ -10289,6 +10304,22 @@
     call.direct(hx_mlit, W, E, 11656, 30)
     %t6:u64 = call.direct(hf_481, W)
     call.direct(hx_mword, W, E, 11412, %t6)
+    %c_cap2:bool = cmp.eq(%t6, 2)
+    %ck_raw:u64 = load.scalar<u64>(W, 7016384)
+    %ck_nz:bool = cmp.ne(%ck_raw, 0)
+    %c_showc:bool = bit.and(%c_cap2, %ck_nz)
+    wave.if (%c_showc) {
+      %ck_id:u64 = isub(%ck_raw, 1)
+      %ck_act:u64 = load.scalar<u64>(W, 7016385)
+      %ck_lim:u64 = load.scalar<u64>(W, 7016386)
+      call.direct(hx_mlit, W, E, 16761, 2)
+      call.direct(hx_mword, W, E, 16763, %ck_id)
+      call.direct(hx_mlit, W, E, 16820, 1)
+      call.direct(hx_mdec, W, E, %ck_act)
+      call.direct(hx_mlit, W, E, 16821, 1)
+      call.direct(hx_mdec, W, E, %ck_lim)
+      call.direct(hx_mlit, W, E, 16822, 1)
+    }
     %t9:u64 = call.direct(hf_455, W)
     call.direct(hx_mlit, W, E, 11686, 7)
     %t12:u64 = call.direct(hf_3, 65536, %t9, 16)
@@ -10351,6 +10382,7 @@
     }
     wave.else {
       store.scalar(W, 621, 0)
+  store.scalar(W, 7016384, 0)
       store.scalar(W, 618, 0)
     }
   }
