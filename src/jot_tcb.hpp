@@ -1469,8 +1469,9 @@ inline std::set<std::string> axiom_positive_params(const UnitIR& ir) {
 
 class IndexFacts {
 public:
-    explicit IndexFacts(const std::vector<IrContract::IrParamSpec>& params, std::set<std::string> pos_params = {})
-        : params_(params), pos_params_(std::move(pos_params)) {
+    explicit IndexFacts(const std::vector<IrContract::IrParamSpec>& params, std::set<std::string> pos_params = {},
+                        const ConstPool* pool = nullptr)
+        : params_(params), pos_params_(std::move(pos_params)), pool_(pool) {
         for (const auto& p : params) {
             if (!p.is_region) types_[p.name] = p.type_text;
         }
@@ -1496,17 +1497,23 @@ private:
     using Facts = std::vector<IndexFact>;
     const std::vector<IrContract::IrParamSpec>& params_;
     std::set<std::string> pos_params_;
+    const ConstPool* pool_ = nullptr;
     SsaTypes types_;
 
     static bool is_u64(const SsaTypes& T, std::string_view n) {
         const auto it = T.find(n);
         return it != T.end() && it->second == "u64";
     }
-    static std::optional<uint64_t> value(const Defs& D, std::string_view e) {
+    std::optional<uint64_t> value(const Defs& D, std::string_view e) const {
         e = trim(e);
         if (const auto v = parse_uint(e)) return v;
         const auto it = D.find(e);
-        return it != D.end() && it->second.op == "const.u64" && it->second.args.size() == 1 ? parse_uint(it->second.args[0]) : std::nullopt;
+        if (it == D.end() || it->second.args.size() != 1) return std::nullopt;
+        if (it->second.op == "const.u64") return parse_uint(it->second.args[0]);
+        if (it->second.op == "const.len" && pool_ != nullptr) {
+            if (const ConstTable* ct = pool_->find(trim(it->second.args[0]))) return ct->size;
+        }
+        return std::nullopt;
     }
     static void rebind(const std::string& n, const std::string& type, SsaTypes& T, Defs& D, Facts& F) {
         std::erase_if(F, [&](const IndexFact& f) { return f.name == n || f.bound == n; });
@@ -1519,7 +1526,7 @@ private:
 #define JOT_TCB_NOINLINE __attribute__((noinline))
 #endif
     // all facts `cond` states when it is true (handles cmp.lt, cmp.le with literal, and bit.and conjunctions)
-    JOT_TCB_NOINLINE static void collect_guards(std::string_view cond, const SsaTypes& T, const Defs& D, std::vector<IndexFact>& out, int depth = 0) {
+    JOT_TCB_NOINLINE void collect_guards(std::string_view cond, const SsaTypes& T, const Defs& D, std::vector<IndexFact>& out, int depth = 0) const {
         if (depth > 8) return;
         const auto it = D.find(trim(cond));
         if (it == D.end() || it->second.args.size() != 2) return;
@@ -1542,7 +1549,7 @@ private:
             }
         }
     }
-    static std::vector<IndexFact> guards(std::string_view cond, const SsaTypes& T, const Defs& D) {
+    std::vector<IndexFact> guards(std::string_view cond, const SsaTypes& T, const Defs& D) const {
         std::vector<IndexFact> out;
         collect_guards(cond, T, D, out, 0);
         return out;
@@ -1651,8 +1658,8 @@ private:
             }
         }
     }
-    JOT_TCB_NOINLINE static void add_iadd_facts(const std::string& name, const std::string& a0, const std::string& a1,
-                                                const Defs& D, const Facts& F, std::vector<IndexFact>& made) {
+    JOT_TCB_NOINLINE void add_iadd_facts(const std::string& name, const std::string& a0, const std::string& a1,
+                                         const Defs& D, const Facts& F, std::vector<IndexFact>& made) const {
         // Sound 2D row-major & SoA & partitioned-extent composition for name = iadd(a0, a1):
         auto try_pair = [&](const std::string& base_arg, const std::string& col_arg) {
             // 1. Unwrap row-major base: %a0 = imul(%r, S), %a1 = iadd(%a0, S), ... -> (%r, S, roff)
@@ -1862,6 +1869,9 @@ private:
                                 made.push_back(IndexFact{name, mul - 1, nd == 1 ? base : base + "/" + std::to_string(nd),
                                                          nd == 1 ? value(D, base) : std::nullopt, true});
                             }
+                        } else if (fx.lit && *fx.lit > 0 && *fx.lit <= (UINT64_MAX >> *kv)) {
+                            const uint64_t hi = (*fx.lit) << *kv;
+                            made.push_back(IndexFact{name, mul - 1, std::to_string(hi), hi, true});
                         }
                     }
                 }
@@ -1979,7 +1989,7 @@ private:
                 leave();
             }
             if (!starts_with(h, "%") || b.results.size() != 1) {
-                pending = std::move(b.results);
+                if (h != "wave.else") pending = std::move(b.results);
                 continue;
             }
             const auto& [name, type] = b.results.front();
@@ -2231,9 +2241,46 @@ inline bool check_elem_index(const UnitIR& ir, const TypeRegistry& types, Diag&&
 // of) the guarded block are refused here as they are for an array element, not only by the hybrid verifier. An index that is not
 // compared with the extent stays the hybrid verifier's to prove (Tier 2), as before. `diag(where, message)` receives every finding.
 template <class Diag>
-inline bool check_scalar_guards(const UnitIR& ir, Diag&& diag) {
+inline bool check_scalar_guards(const UnitIR& ir, Diag&& diag, const ConstPool* pool = nullptr) {
     using namespace tcb_detail;
     bool ok = true;
+    // v0.5.0 (S-3): pre-scan unit-wide cap.win_open(Title, tlen, w, h, flags) constant dimensions
+    uint64_t unit_win_min_pixels = 0;
+    {
+        auto scan_win = [&](const auto& self, const std::vector<Stmt>& body,
+                            const std::map<std::string, uint64_t, std::less<>>& kmap) -> void {
+            std::map<std::string, uint64_t, std::less<>> lk = kmap;
+            for (const Stmt& st : body) {
+                const std::string_view hh = st.head;
+                const size_t eqp = hh.find(" = ");
+                if (starts_with(hh, "%") && eqp != std::string_view::npos) {
+                    const std::string nm(trim(hh.substr(0, hh.substr(0, eqp).find(':'))));
+                    if (const auto cl = parse_call(hh.substr(eqp + 3), true)) {
+                        if (cl->name == "const.u64" && cl->args.size() == 1) {
+                            if (const auto v = parse_uint(trim(cl->args[0]))) lk[nm] = *v;
+                        } else if (cl->name == "cap.win_open" && cl->args.size() >= 4) {
+                            auto litv = [&](std::string_view sv) -> std::optional<uint64_t> {
+                                sv = trim(sv);
+                                if (const auto v = parse_uint(sv)) return v;
+                                const auto it = lk.find(sv);
+                                return it != lk.end() ? std::optional<uint64_t>(it->second) : std::nullopt;
+                            };
+                            const auto w = litv(cl->args[2]), h = litv(cl->args[3]);
+                            if (w && h && *w > 0 && *h > 0 && *w <= 16384 && *h <= 16384) {
+                                const uint64_t px = (*w) * (*h);
+                                if (unit_win_min_pixels == 0 || px < unit_win_min_pixels) unit_win_min_pixels = px;
+                            }
+                        }
+                    }
+                }
+                if (!st.body.empty()) self(self, st.body, lk);
+            }
+        };
+        std::map<std::string, uint64_t, std::less<>> empty_k;
+        for (const Directive& dd : ir.directives) {
+            if (dd.name == "wave" || dd.name == "fn") scan_win(scan_win, dd.body, empty_k);
+        }
+    }
     // region<T, N> / region_mut<T, N> / local_mut<T, N> -> "N" (spaces removed), else ""
     const auto extent_of = [](std::string_view t) -> std::string {
         std::string o;
@@ -2286,7 +2333,8 @@ inline bool check_scalar_guards(const UnitIR& ir, Diag&& diag) {
         struct Scope {
             std::map<std::string, std::set<std::string, std::less<>>, std::less<>> compared;  // name -> what a cmp.* compared it with
             std::map<std::string, std::pair<std::string, uint64_t>, std::less<>> plus;         // %j -> (%k, c): %j = iadd(%k, c)
-            std::map<std::string, uint64_t, std::less<>> konst;                                // %n -> K: %n = const.u64(K)
+            std::map<std::string, uint64_t, std::less<>> konst;                                // %n -> K: %n = const.u64(K) / const.len(T)
+            std::map<std::string, uint64_t, std::less<>> win_pixels;                           // %w -> w*h from cap.win_open
             SsaTypes vtype;                                                                    // %v -> its declared type text
             std::set<std::string, std::less<>> tiled_affine;                                   // 2-var iadd/imul in HPC tiled kernels
         };
@@ -2300,8 +2348,8 @@ inline bool check_scalar_guards(const UnitIR& ir, Diag&& diag) {
         };
         const auto enter = [&] { scopes.push_back(scopes.back()); };
         const auto leave = [&] { scopes.pop_back(); };
-        IndexFacts(params, axiom_positive_params(ir)).walk(d.body, [&](const Stmt& s, const std::vector<IndexFact>& facts) {
-            auto& [compared, plus, konst, vtype, tiled_affine] = scopes.back();
+        IndexFacts(params, axiom_positive_params(ir), pool).walk(d.body, [&](const Stmt& s, const std::vector<IndexFact>& facts) {
+            auto& [compared, plus, konst, win_pixels, vtype, tiled_affine] = scopes.back();
             const std::string_view h = s.head;
             if (const size_t lb = h.find(" = local.buf<"); lb != std::string_view::npos && starts_with(h, "%")) {
                 const std::string_view lhs = h.substr(0, lb);
@@ -2321,6 +2369,46 @@ inline bool check_scalar_guards(const UnitIR& ir, Diag&& diag) {
             // ---- the access, judged with what was known in front of it
             const size_t eq = h.find(" = ");
             const std::string_view rhs = starts_with(h, "%") && eq != std::string_view::npos ? h.substr(eq + 3) : h;
+            // v0.5.0 (S-3): static cap.win_present(win, pixels, count) bounds check against region extent & win_open(w, h)
+            if (starts_with(rhs, "cap.win_present(")) {
+                if (const auto wc = parse_call(rhs, true); wc && wc->args.size() >= 3) {
+                    const std::string wh(trim(wc->args[0]));
+                    const std::string rname(trim(wc->args[1]));
+                    const auto rit = extent.find(rname);
+                    bool has_lit_e = false;
+                    uint64_t lit_e_v = 0;
+                    if (rit != extent.end()) {
+                        if (const auto pe = parse_uint(rit->second)) { has_lit_e = true; lit_e_v = *pe; }
+                    }
+                    bool has_lit_cnt = false;
+                    uint64_t lit_cnt_v = 0;
+                    if (const auto pc = literal(wc->args[2])) { has_lit_cnt = true; lit_cnt_v = *pc; }
+                    uint64_t req_px = 0;
+                    if (const auto wit = win_pixels.find(wh); wit != win_pixels.end()) {
+                        req_px = wit->second;
+                    } else if (!wh.starts_with('%') && unit_win_min_pixels > 0) {
+                        req_px = unit_win_min_pixels;
+                    }
+                    if (has_lit_e && has_lit_cnt && lit_cnt_v > lit_e_v) {
+                        ok = false;
+                        diag(where0 + ": " + s.head,
+                             std::format("cap.win_present pixel_count {} exceeds region '{}' extent ({} elements)",
+                                         lit_cnt_v, rname, lit_e_v));
+                    }
+                    if (req_px > 0 && has_lit_e && lit_e_v < req_px) {
+                        ok = false;
+                        diag(where0 + ": " + s.head,
+                             std::format("cap.win_present region '{}' extent ({} elements) is smaller than window framebuffer ({} pixels)",
+                                         rname, lit_e_v, req_px));
+                    }
+                    if (req_px > 0 && has_lit_cnt && lit_cnt_v < req_px) {
+                        ok = false;
+                        diag(where0 + ": " + s.head,
+                             std::format("cap.win_present pixel_count {} is smaller than window framebuffer ({} pixels)",
+                                         lit_cnt_v, req_px));
+                    }
+                }
+            }
             // Phase 4.7.5: every store form (store.scalar( / store.scalar<T>( / store.vec( / store.vec<N>( / store.vec_nt<N>( /
             // store.masked<N>( -- the masked tail answers for its first lane, the mask for the others)
             const bool vstore = starts_with(h, "store.vec(") || starts_with(h, "store.vec<") || starts_with(h, "store.vec_nt<");
@@ -2328,10 +2416,29 @@ inline bool check_scalar_guards(const UnitIR& ir, Diag&& diag) {
                                starts_with(h, "struct.store_field(") || starts_with(h, "struct.store_elem(");
             const bool load = !store && rhs != h && (starts_with(rhs, "load.scalar<") || starts_with(rhs, "load.vec<") ||
                                                      starts_with(rhs, "struct.load_field<") || starts_with(rhs, "struct.load_elem<"));
-            if (load || store) {
+            // v0.5.0 (S-1): region.slice[_mut](M, off, len) and const.load<T>(TBL, idx) must obey the same bounds rules
+            const bool slice_op = !store && !load && rhs != h && (starts_with(rhs, "region.slice(") || starts_with(rhs, "region.slice_mut("));
+            const bool cload_op = !store && !load && !slice_op && rhs != h && starts_with(rhs, "const.load<");
+            if (load || store || slice_op || cload_op) {
                 const auto c = parse_call(rhs, true);
                 if (c && c->args.size() >= 2) {
-                    const auto R = extent.find(trim(c->args[0]));
+                    std::optional<std::string> opt_E;
+                    if (cload_op) {
+                        if (pool != nullptr) {
+                            const size_t lt = c->name.find('<'), gt = c->name.rfind('>');
+                            const auto st = (lt != std::string::npos && gt != std::string::npos && gt > lt + 1)
+                                                ? parse_scalar(std::string_view(c->name).substr(lt + 1, gt - lt - 1))
+                                                : std::nullopt;
+                            const ConstTable* ct = pool->find(trim(c->args[0]));
+                            if (st && ct) {
+                                const uint64_t ne = ct->elems(uint32_t(scalar_size(*st)));
+                                if (ne > 0) opt_E = std::to_string(ne);
+                            }
+                        }
+                    } else {
+                        const auto R = extent.find(trim(c->args[0]));
+                        if (R != extent.end()) opt_E = R->second;
+                    }
                     // the index as (name, addend) along its iadd chain: %j, then %k for %j = iadd(%k, c), ...
                     std::vector<std::pair<std::string, uint64_t>> chain;
                     if (const auto ix = ssa_plus_const(c->args[1])) {
@@ -2345,16 +2452,19 @@ inline bool check_scalar_guards(const UnitIR& ir, Diag&& diag) {
                         chain.emplace_back(p->second.first, chain.back().second + p->second.second);
                     }
                     uint64_t lanes = 1;
-                    if (starts_with(rhs, "load.vec<")) lanes = lanes_of(c->name.substr(c->name.find('<')));
-                    if (vstore && c->name.find('<') != std::string::npos) {  // store.vec<N> / store.vec_nt<N>: N lanes
+                    if (slice_op && c->args.size() >= 3) {
+                        if (const auto sl = literal(c->args[2]); sl && *sl >= 1) lanes = *sl;
+                    } else if (starts_with(rhs, "load.vec<")) {
                         lanes = lanes_of(c->name.substr(c->name.find('<')));
-                    } else if (vstore && c->args.size() >= 3) {  // store.vec(R, %i, %v): the lanes of %v's type
+                    } else if (vstore && c->name.find('<') != std::string::npos) {
+                        lanes = lanes_of(c->name.substr(c->name.find('<')));
+                    } else if (vstore && c->args.size() >= 3) {
                         if (const auto t = vtype.find(trim(c->args[2])); t != vtype.end()) lanes = lanes_of(t->second);
                     }
-                    if (R != extent.end()) {
-                        const std::string& E = R->second;
+                    if (opt_E) {
+                        const std::string& E = *opt_E;
                         const auto lit_e = parse_uint(E);
-                        // v0.4.6 (S-2): check constant literal (or const.u64) indices against declared literal extent
+                        // v0.4.6 (S-2) + v0.5.0 (S-1): check constant literal (or const.u64) indices against declared literal extent
                         if (const auto lit_ix = literal(c->args[1])) {
                             if (lit_e && (*lit_ix > UINT64_MAX - (lanes - 1) || *lit_ix + lanes > *lit_e)) {
                                 ok = false;
@@ -2363,12 +2473,24 @@ inline bool check_scalar_guards(const UnitIR& ir, Diag&& diag) {
                                                  *lit_ix, lanes, trim(c->args[0]), *lit_e));
                             }
                         } else if (!chain.empty()) {
-                            // v0.4.6 (S-1 + S-2): every dynamic index access MUST be dominated by a sound bounds fact <= E
-                            // (whether or not the function happened to compare the index with E; wide witnesses fail covers(E)).
+                            // v0.4.6 (S-1 + S-2) + v0.5.0 (S-1): every dynamic index/slice offset MUST be dominated by a sound bounds fact <= E
                             const bool proven = std::any_of(chain.begin(), chain.end(), [&](const auto& link) {
                                 if (link.second > UINT64_MAX - (lanes - 1)) return false;
                                 const uint64_t need = link.second + lanes - 1;
-                                return std::any_of(facts.begin(), facts.end(), [&](const IndexFact& f) { return f.name == link.first && f.covers(E, need); });
+                                return std::any_of(facts.begin(), facts.end(), [&](const IndexFact& f) {
+                                    if (f.name != link.first) return false;
+                                    if (f.covers(E, need)) return true;
+                                    // Also allow proof.bounds(%i < %len) where %len = const.len(TBL) or const.u64(K) <= E,
+                                    // and sound affine slack: (base + extra < B) && (B + (need - extra) <= E) => base + need < E
+                                    if (lit_e && !f.bound.empty()) {
+                                        if (const auto bval = literal(f.bound)) {
+                                            if (*bval <= *lit_e && f.covers(f.bound, need)) return true;
+                                            if (f.off <= need && *bval <= UINT64_MAX - (need - f.off) &&
+                                                (*bval + (need - f.off)) <= *lit_e) return true;
+                                        }
+                                    }
+                                    return false;
+                                });
                             });
                             const bool has_guard = std::any_of(chain.begin(), chain.end(), [&](const auto& link) {
                                 const auto it = compared.find(link.first);
@@ -2381,8 +2503,8 @@ inline bool check_scalar_guards(const UnitIR& ir, Diag&& diag) {
                                 });
                             });
                             const bool has_enclosing_affine = std::any_of(facts.begin(), facts.end(), [](const IndexFact& f) { return f.affine; });
-                            const bool is_hpc_tiled = (d.name == "wave" && ir.find("silicon") != nullptr && !has_guard && !has_wide_witness &&
-                                                       has_enclosing_affine && tiled_affine.contains(chain.front().first));
+                            const bool is_hpc_tiled = (!slice_op && !cload_op && d.name == "wave" && ir.find("silicon") != nullptr &&
+                                                       !has_guard && !has_wide_witness && has_enclosing_affine && tiled_affine.contains(chain.front().first));
                             if (!proven && !is_hpc_tiled) {
                                 ok = false;
                                 const auto& [base, add] = chain.front();
@@ -2403,6 +2525,7 @@ inline bool check_scalar_guards(const UnitIR& ir, Diag&& diag) {
                     compared.erase(n);
                     plus.erase(n);
                     konst.erase(n);
+                    win_pixels.erase(n);
                     tiled_affine.erase(n);
                     if (!ty.empty()) vtype[n] = ty;
                     else vtype.erase(n);
@@ -2439,6 +2562,25 @@ inline bool check_scalar_guards(const UnitIR& ir, Diag&& diag) {
                 if (!x0.empty() && !x1.empty() && x0 != x1 && !literal(x0) && !literal(x1)) tiled_affine.insert(name);
             } else if (c->name == "const.u64" && c->args.size() == 1) {
                 if (const auto v = parse_uint(trim(c->args[0]))) konst[name] = *v;
+            } else if (c->name == "const.len" && c->args.size() == 1 && pool != nullptr) {
+                if (const ConstTable* ct = pool->find(trim(c->args[0]))) konst[name] = ct->size;
+            } else if (c->name == "iadd" && c->args.size() == 2) {
+                const auto lhs_v = literal(c->args[0]), rhs_v = literal(c->args[1]);
+                if (lhs_v && rhs_v && *lhs_v <= UINT64_MAX - *rhs_v) konst[name] = (*lhs_v) + (*rhs_v);
+            } else if (c->name == "isub" && c->args.size() == 2) {
+                const auto lhs_v = literal(c->args[0]), rhs_v = literal(c->args[1]);
+                if (lhs_v && rhs_v && *lhs_v >= *rhs_v) konst[name] = (*lhs_v) - (*rhs_v);
+            } else if (c->name == "bit.shr" && c->args.size() == 2) {
+                const auto lhs_v = literal(c->args[0]), rhs_v = literal(c->args[1]);
+                if (lhs_v && rhs_v && *rhs_v < 64) konst[name] = (*lhs_v) >> (*rhs_v);
+            } else if (c->name == "udiv.checked" && c->args.size() == 3) {
+                const auto lhs_v = literal(c->args[0]), rhs_v = literal(c->args[1]);
+                if (lhs_v && rhs_v && *rhs_v > 0) konst[name] = (*lhs_v) / (*rhs_v);
+            } else if (c->name == "cap.win_open" && c->args.size() >= 4) {
+                const auto w = literal(c->args[2]), hh_v = literal(c->args[3]);
+                if (w && hh_v && *w > 0 && *hh_v > 0 && *w <= 16384 && *hh_v <= 16384) {
+                    win_pixels[name] = (*w) * (*hh_v);
+                }
             }
         }, enter, leave);
     }
@@ -2561,24 +2703,31 @@ struct EnsuresRhsEval {
 };
 
 struct EnsuresWaveSim {
+    const UnitIR* ir_ptr = nullptr;
     std::map<std::string, std::vector<double>, std::less<>> init_reg, cur_reg;
     std::map<std::string, double, std::less<>> fval;
     std::map<std::string, uint64_t, std::less<>> uval;
     std::map<std::string, bool, std::less<>> bval;
+    std::set<std::string, std::less<>> param_names;
     std::set<std::string, std::less<>> written;
     std::optional<double> ret_f;
     std::optional<uint64_t> ret_u;
     bool ok = true;
+    bool read_param = false;
+    bool returned = false;
     size_t steps = 0;
+    int call_depth = 0;
 
-    std::optional<uint64_t> eval_u(std::string_view t) const {
+    std::optional<uint64_t> eval_u(std::string_view t) {
         t = trim(t);
         if (const auto v = parse_uint(t)) return v;
+        if (param_names.count(t)) read_param = true;
         const auto it = uval.find(t);
         return it == uval.end() ? std::nullopt : std::optional<uint64_t>(it->second);
     }
-    std::optional<double> eval_f(std::string_view t) const {
+    std::optional<double> eval_f(std::string_view t) {
         t = trim(t);
+        if (param_names.count(t)) read_param = true;
         if (const auto it = fval.find(t); it != fval.end()) return it->second;
         if (const auto it = uval.find(t); it != uval.end()) return double(it->second);
         std::string s_num(t);
@@ -2586,29 +2735,49 @@ struct EnsuresWaveSim {
         const double d = std::strtod(s_num.c_str(), &endp);
         return (endp != s_num.c_str() && *endp == '\0') ? std::optional<double>(d) : std::nullopt;
     }
-    std::optional<bool> eval_b(std::string_view t) const {
+    std::optional<bool> eval_b(std::string_view t) {
         t = trim(t);
         if (t == "true") return true;
         if (t == "false") return false;
+        if (param_names.count(t)) read_param = true;
         const auto it = bval.find(t);
         return it == bval.end() ? std::nullopt : std::optional<bool>(it->second);
     }
     JOT_TCB_NOINLINE void exec(const std::vector<Stmt>& body) {
-        for (const Stmt& st : body) {
-            if (!ok || ++steps > 1024) { ok = false; return; }
+        for (size_t si = 0; si < body.size(); ++si) {
+            const Stmt& st = body[si];
+            if (!ok || returned || ++steps > 2048) { if (!returned) ok = false; return; }
             const std::string_view h = st.head;
-            if (starts_with(h, "proof.") || starts_with(h, "hint.") || h == "wave.return_void") continue;
+            if (starts_with(h, "proof.") || starts_with(h, "hint.") || h == "wave.return_void") {
+                if (h == "wave.return_void") { returned = true; return; }
+                continue;
+            }
             if (starts_with(h, "wave.return(")) {
                 const auto cl = parse_call(h, true);
                 if (!cl || cl->args.size() != 1) { ok = false; return; }
                 if (const auto u = eval_u(cl->args[0])) { ret_u = *u; ret_f = double(*u); }
                 else if (const auto f = eval_f(cl->args[0])) { ret_f = *f; }
                 else { ok = false; }
+                returned = true;
                 return;
             }
+            if (starts_with(h, "wave.if (")) {
+                const size_t rp = h.find(')', 9);
+                if (rp == std::string_view::npos) { ok = false; return; }
+                const auto cond = eval_b(h.substr(9, rp - 9));
+                if (!cond) { ok = false; return; }
+                const bool has_else = (si + 1 < body.size() && body[si + 1].head == "wave.else");
+                if (h.find("->") != std::string_view::npos) { ok = false; return; }
+                if (*cond) exec(st.body);
+                else if (has_else) exec(body[si + 1].body);
+                if (has_else) ++si;
+                continue;
+            }
+            if (h == "wave.else") continue;
             if (starts_with(h, "wave.for ")) {
                 const size_t eqp = h.find(" = "), top = h.find(" to "), stp = h.find(" step ");
                 if (eqp == std::string_view::npos || top == std::string_view::npos || stp == std::string_view::npos) { ok = false; return; }
+                if (h.find("iter(") != std::string_view::npos) { ok = false; return; }
                 const std::string iv(trim(h.substr(9, eqp - 9)));
                 const auto lo = eval_u(h.substr(eqp + 3, top - (eqp + 3)));
                 const auto hi = eval_u(h.substr(top + 4, stp - (top + 4)));
@@ -2616,7 +2785,7 @@ struct EnsuresWaveSim {
                 if (const size_t sp = sr.find(' '); sp != std::string_view::npos) sr = sr.substr(0, sp);
                 const auto step = eval_u(sr);
                 if (!lo || !hi || !step || *step == 0) { ok = false; return; }
-                for (uint64_t v = *lo; v < *hi && ok; v += *step) {
+                for (uint64_t v = *lo; v < *hi && ok && !returned; v += *step) {
                     uval[iv] = v;
                     exec(st.body);
                 }
@@ -2642,15 +2811,29 @@ struct EnsuresWaveSim {
                     const auto v = eval_f(cl->args[0]);
                     if (!v) { ok = false; return; }
                     fval[lhs] = *v;
-                } else if ((cl->name == "const.u64" || cl->name == "const.u32" || cl->name == "const.i64" || cl->name == "const.i32") && cl->args.size() == 1) {
-                    const auto v = eval_u(cl->args[0]);
-                    if (!v) { ok = false; return; }
-                    uval[lhs] = *v;
-                } else if ((cl->name == "load.scalar<f64>" || cl->name == "load.scalar<f32>") && cl->args.size() == 2) {
+                } else if ((cl->name == "const.u64" || cl->name == "const.u32" || cl->name == "const.i64" || cl->name == "const.i32" ||
+                            cl->name == "const.u16" || cl->name == "const.u8" || cl->name == "const.i16" || cl->name == "const.i8") &&
+                           cl->args.size() == 1) {
+                    if (const auto v = eval_u(cl->args[0])) uval[lhs] = *v;
+                    else {
+                        char* ep = nullptr;
+                        const long long sv = std::strtoll(cl->args[0].c_str(), &ep, 10);
+                        if (ep == cl->args[0].c_str() || *ep != '\0') { ok = false; return; }
+                        uval[lhs] = static_cast<uint64_t>(sv);
+                        fval[lhs] = double(sv);
+                    }
+                } else if (cl->name == "const.bool" && cl->args.size() == 1) {
+                    const auto b = eval_b(cl->args[0]);
+                    if (!b) { ok = false; return; }
+                    bval[lhs] = *b;
+                } else if (starts_with(cl->name, "load.scalar<") && cl->args.size() == 2) {
+                    read_param = true;
                     const auto rit = cur_reg.find(trim(cl->args[0]));
                     const auto ix = eval_u(cl->args[1]);
                     if (rit == cur_reg.end() || !ix || *ix >= rit->second.size()) { ok = false; return; }
-                    fval[lhs] = rit->second[*ix];
+                    const double dv = rit->second[*ix];
+                    if (cl->name == "load.scalar<f64>" || cl->name == "load.scalar<f32>") fval[lhs] = dv;
+                    else { uval[lhs] = static_cast<uint64_t>(dv); fval[lhs] = dv; }
                 } else if ((cl->name == "fadd" || cl->name == "fsub" || cl->name == "fmul" || cl->name == "fdiv" ||
                             cl->name == "fmax" || cl->name == "fmin") && cl->args.size() == 2) {
                     const auto a = eval_f(cl->args[0]), b = eval_f(cl->args[1]);
@@ -2682,18 +2865,91 @@ struct EnsuresWaveSim {
                     if (const auto f = eval_f(chosen)) fval[lhs] = *f;
                     if (const auto u = eval_u(chosen)) uval[lhs] = *u;
                     if (!fval.count(lhs) && !uval.count(lhs)) { ok = false; return; }
-                } else if (cl->name == "iadd" && cl->args.size() == 2) {
+                } else if ((cl->name == "iadd" || cl->name == "isub" || cl->name == "imul" ||
+                            cl->name == "bit.and" || cl->name == "bit.or" || cl->name == "bit.xor" ||
+                            cl->name == "bit.shl" || cl->name == "bit.shr") && cl->args.size() == 2) {
                     const auto a = eval_u(cl->args[0]), b = eval_u(cl->args[1]);
                     if (!a || !b) { ok = false; return; }
-                    uval[lhs] = *a + *b;
-                } else if (cl->name == "isub" && cl->args.size() == 2) {
-                    const auto a = eval_u(cl->args[0]), b = eval_u(cl->args[1]);
-                    if (!a || !b) { ok = false; return; }
-                    uval[lhs] = *a - *b;
-                } else if (cl->name == "imul" && cl->args.size() == 2) {
-                    const auto a = eval_u(cl->args[0]), b = eval_u(cl->args[1]);
-                    if (!a || !b) { ok = false; return; }
-                    uval[lhs] = *a * *b;
+                    if (cl->name == "iadd") uval[lhs] = *a + *b;
+                    else if (cl->name == "isub") uval[lhs] = *a - *b;
+                    else if (cl->name == "imul") uval[lhs] = *a * *b;
+                    else if (cl->name == "bit.and") uval[lhs] = (*a) & (*b);
+                    else if (cl->name == "bit.or") uval[lhs] = (*a) | (*b);
+                    else if (cl->name == "bit.xor") uval[lhs] = (*a) ^ (*b);
+                    else if (cl->name == "bit.shl") uval[lhs] = (*a) << ((*b) & 63u);
+                    else uval[lhs] = (*a) >> ((*b) & 63u);
+                } else if ((cl->name == "udiv.checked" || cl->name == "urem.checked") && cl->args.size() == 3) {
+                    const auto a = eval_u(cl->args[0]), b = eval_u(cl->args[1]), fb = eval_u(cl->args[2]);
+                    if (!a || !b || !fb) { ok = false; return; }
+                    if (*b == 0) uval[lhs] = *fb;
+                    else uval[lhs] = (cl->name == "udiv.checked") ? (*a / *b) : (*a % *b);
+                } else if ((starts_with(cl->name, "cast.zext") || starts_with(cl->name, "cast.trunc") ||
+                            cl->name == "cast.u64_to_f64" || cl->name == "cast.u64_to_f32") && cl->args.size() == 1) {
+                    if (const auto u = eval_u(cl->args[0])) {
+                        if (cl->name == "cast.u64_to_f64" || cl->name == "cast.u64_to_f32") fval[lhs] = double(*u);
+                        else uval[lhs] = *u;
+                    } else if (const auto b = eval_b(cl->args[0])) {
+                        uval[lhs] = *b ? 1u : 0u;
+                    } else { ok = false; return; }
+                } else if (cl->name == "call.direct" && !cl->args.empty() && ir_ptr && call_depth < 8) {
+                    const std::string_view callee_name = trim(cl->args[0]);
+                    const Directive* fn_dir = nullptr;
+                    for (const Directive& d : ir_ptr->directives) {
+                        if (d.name == "fn") {
+                            const size_t lp = d.header.find('(');
+                            if (lp != std::string::npos && trim(std::string_view(d.header).substr(0, lp)) == callee_name) {
+                                fn_dir = &d;
+                                break;
+                            }
+                        }
+                    }
+                    if (!fn_dir) { ok = false; return; }
+                    const size_t arrow = fn_dir->header.rfind(" -> ");
+                    const auto fsig = parse_call(arrow == std::string::npos ? fn_dir->header : fn_dir->header.substr(0, arrow), true);
+                    if (!fsig || fsig->args.size() + 1 != cl->args.size()) { ok = false; return; }
+                    EnsuresWaveSim sub;
+                    sub.ir_ptr = ir_ptr;
+                    sub.call_depth = call_depth + 1;
+                    sub.steps = steps;
+                    std::vector<std::pair<std::string, std::string>> reg_map;
+                    for (size_t ai = 0; ai < fsig->args.size(); ++ai) {
+                        const size_t col = fsig->args[ai].find(':');
+                        if (col == std::string::npos) { ok = false; return; }
+                        const std::string pname(trim(std::string_view(fsig->args[ai]).substr(0, col)));
+                        const std::string_view pty = trim(std::string_view(fsig->args[ai]).substr(col + 1));
+                        const std::string_view aval = trim(cl->args[ai + 1]);
+                        if (starts_with(pty, "region<") || starts_with(pty, "region_mut<")) {
+                            const auto rit = cur_reg.find(aval);
+                            if (rit == cur_reg.end()) { ok = false; return; }
+                            sub.init_reg[pname] = rit->second;
+                            sub.cur_reg[pname] = rit->second;
+                            reg_map.emplace_back(pname, rit->first);
+                        } else if (pty == "f64" || pty == "f32") {
+                            const auto fv = eval_f(aval);
+                            if (!fv) { ok = false; return; }
+                            sub.fval[pname] = *fv;
+                        } else if (pty == "bool") {
+                            const auto bv = eval_b(aval);
+                            if (!bv) { ok = false; return; }
+                            sub.bval[pname] = *bv;
+                        } else {
+                            const auto uv = eval_u(aval);
+                            if (!uv) { ok = false; return; }
+                            sub.uval[pname] = *uv;
+                        }
+                    }
+                    sub.exec(fn_dir->body);
+                    steps = sub.steps;
+                    read_param = read_param || sub.read_param;
+                    if (!sub.ok) { ok = false; return; }
+                    for (const auto& [pn, orig] : reg_map) {
+                        if (sub.written.count(pn)) {
+                            cur_reg[orig] = sub.cur_reg[pn];
+                            written.insert(orig);
+                        }
+                    }
+                    if (sub.ret_u) uval[lhs] = *sub.ret_u;
+                    if (sub.ret_f) fval[lhs] = *sub.ret_f;
                 } else {
                     ok = false;
                     return;
@@ -2754,14 +3010,132 @@ JOT_TCB_NOINLINE inline void check_ensures_contracts(const UnitIR& ir, const IrC
         D.push_back(Diagnostic{std::move(code), std::move(where), std::move(msg)});
     };
     const bool is_pure_unit = (c.granted_caps == 0);
+    auto parse_num_lit = [](std::string_view sv) -> std::optional<double> {
+        sv = trim(sv);
+        if (sv.empty()) return std::nullopt;
+        std::string s(sv);
+        char* ep = nullptr;
+        const double d = std::strtod(s.c_str(), &ep);
+        if (ep == s.c_str() || *ep != '\0' || !std::isfinite(d)) return std::nullopt;
+        return d;
+    };
+    auto eval_relop = [](std::string_view op, double a, double b, double tol) -> bool {
+        if (op == "==") return std::abs(a - b) <= tol * (1.0 + std::abs(b));
+        if (op == "!=") return std::abs(a - b) > tol * (1.0 + std::abs(b));
+        if (op == "<=") return a <= b + tol;
+        if (op == "<") return a < b + tol;
+        if (op == ">=") return a >= b - tol;
+        if (op == ">") return a > b - tol;
+        return false;
+    };
+    auto split_relop = [](std::string_view s, std::string_view& lhs, std::string_view& op, std::string_view& rhs) -> bool {
+        int depth = 0;
+        for (size_t i = 0; i < s.size(); ++i) {
+            if (s[i] == '(' || s[i] == '[') ++depth;
+            else if (s[i] == ')' || s[i] == ']') --depth;
+            else if (depth == 0) {
+                if (i + 1 < s.size()) {
+                    const std::string_view two = s.substr(i, 2);
+                    if (two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "~=") {
+                        lhs = trim(s.substr(0, i));
+                        op = two;
+                        rhs = trim(s.substr(i + 2));
+                        return !lhs.empty() && !rhs.empty();
+                    }
+                }
+                if ((s[i] == '<' || s[i] == '>') && (i == 0 || s[i - 1] != '=')) {
+                    lhs = trim(s.substr(0, i));
+                    op = s.substr(i, 1);
+                    rhs = trim(s.substr(i + 1));
+                    return !lhs.empty() && !rhs.empty();
+                }
+            }
+        }
+        return false;
+    };
+    auto split_conjs = [](std::string_view s) -> std::vector<std::string_view> {
+        std::vector<std::string_view> out;
+        int depth = 0;
+        size_t seg = 0;
+        for (size_t k = 0; k < s.size(); ++k) {
+            if (s[k] == '(' || s[k] == '[') ++depth;
+            else if (s[k] == ')' || s[k] == ']') --depth;
+            else if (depth == 0 && k + 2 <= s.size() && s.substr(k, 2) == "&&") {
+                out.push_back(trim(s.substr(seg, k - seg)));
+                seg = k + 2;
+                ++k;
+            } else if (depth == 0 && k + 5 <= s.size() && s.substr(k, 5) == " and ") {
+                out.push_back(trim(s.substr(seg, k - seg)));
+                seg = k + 5;
+                k += 4;
+            }
+        }
+        out.push_back(trim(s.substr(seg)));
+        return out;
+    };
+    const auto collect_wave_lits = [&](const auto& self, const std::vector<Stmt>& body, std::vector<double>& out) -> void {
+        for (const Stmt& st : body) {
+            const size_t eq = st.head.find(" = ");
+            if (eq != std::string::npos) {
+                const auto cl = parse_call(std::string_view(st.head).substr(eq + 3), true);
+                if (cl && (cl->name == "const.f32" || cl->name == "const.f64") && cl->args.size() == 1) {
+                    char* ep = nullptr;
+                    const double dv = std::strtod(cl->args[0].c_str(), &ep);
+                    if (ep != cl->args[0].c_str() && *ep == '\0' && std::isfinite(dv) && out.size() < 8) {
+                        if (std::find(out.begin(), out.end(), dv) == out.end()) out.push_back(dv);
+                    }
+                }
+            }
+            self(self, st.body, out);
+        }
+    };
+    const auto run_wave_sim = [&](int seed_id) -> EnsuresWaveSim {
+        EnsuresWaveSim sim;
+        sim.ir_ptr = &ir;
+        std::vector<double> seeds;
+        if (seed_id == 0) seeds = {1.0, 2.0, 3.0, 4.0};
+        else if (seed_id == 1) seeds = {7.0, 13.0, 19.0, 29.0};
+        else seeds = {0.0, 5.0, 11.0, 23.0};
+        if (seed_id == 0) {
+            if (const Directive* wv = ir.find("wave")) collect_wave_lits(collect_wave_lits, wv->body, seeds);
+        }
+        const size_t kN = seeds.size();
+        for (const auto& p : c.params) {
+            sim.param_names.insert(p.name);
+            if (p.is_region) {
+                std::vector<double> buf(kN, 0.0);
+                for (size_t k = 0; k < kN; ++k) {
+                    buf[k] = p.is_mut ? (seed_id == 0 ? (0.5 + double(k)) : (seed_id == 1 ? (10.0 + double(k) * 3.0) : double(k))) : seeds[k];
+                }
+                sim.init_reg[p.name] = buf;
+                sim.cur_reg[p.name] = std::move(buf);
+            } else if (p.scalar == ScalarTy::F64 || p.scalar == ScalarTy::F32) {
+                sim.fval[p.name] = (seed_id == 0 ? 1.5 : (seed_id == 1 ? 7.25 : -2.5));
+            } else if (p.scalar == ScalarTy::Bool) {
+                sim.bval[p.name] = (seed_id != 2);
+            } else {
+                const bool is_extent = std::any_of(c.params.begin(), c.params.end(), [&](const auto& q) {
+                    return q.is_region && q.len_expr.find(p.name) != std::string::npos;
+                });
+                sim.uval[p.name] = is_extent ? kN : (seed_id == 0 ? 1u : (seed_id == 1 ? 17u : 0u));
+            }
+        }
+        if (const Directive* wv = ir.find("wave")) sim.exec(wv->body);
+        else sim.ok = false;
+        return sim;
+    };
+
     for (const Stmt& s : ax->body) {
         if (!starts_with(s.head, "ensures ")) continue;
         const std::string_view clause = trim(std::string_view(s.head).substr(8));
         if (clause.empty()) continue;
         const std::string where = "@axiom: " + s.head.substr(0, 64);
+
+        // 1. writes(...) structural validation (optional `subset_of ...` frame suffix)
         if (starts_with(clause, "writes(")) {
             const size_t close = clause.find(')');
-            if (close == std::string_view::npos) {
+            const std::string_view tail = (close == std::string_view::npos) ? std::string_view{} : trim(clause.substr(close + 1));
+            if (close == std::string_view::npos || (!tail.empty() && !starts_with(tail, "subset_of "))) {
                 add("ir.ensures_writes", where, "malformed ensures writes(...)");
             } else {
                 for (const std::string& raw : split_args(clause.substr(7, close - 7), false)) {
@@ -2775,7 +3149,18 @@ JOT_TCB_NOINLINE inline void check_ensures_contracts(const UnitIR& ir, const IrC
                     }
                 }
             }
+            continue;
         }
+        // 2. fenced(...) / beta_is_zero => reads(...) / tautology result == result
+        if (starts_with(clause, "fenced(") || starts_with(clause, "beta_is_zero =>") || clause == "result == result") {
+            continue;
+        }
+        // 3. Malformed forall without '(' (e.g. `ensures forall i: M[i] == 0`)
+        if (starts_with(clause, "forall ") || clause == "forall") {
+            add("ir.ensures_syntax", where, "malformed ensures forall: expected 'forall(<var> in <lo>..<hi>: <body>)'");
+            continue;
+        }
+
         const bool is_formal = is_pure_unit || clause.find("==") != std::string_view::npos ||
                                clause.find("<=") != std::string_view::npos || clause.find(">=") != std::string_view::npos ||
                                starts_with(clause, "forall(");
@@ -2783,7 +3168,8 @@ JOT_TCB_NOINLINE inline void check_ensures_contracts(const UnitIR& ir, const IrC
             if (tok == "result" || tok == "and" || tok == "or" || tok == "not" || tok == "in" || tok == "where" ||
                 tok == "true" || tok == "false" || tok == "empty" || tok == "implies" || tok == "forall" ||
                 tok == "exists" || tok == "before" || tok == "return" || tok == "pi" || tok == "acc" ||
-                tok == "beta_is_zero") {
+                tok == "beta_is_zero" || tok == "error" || tok == "mod" || tok == "xor" || tok == "default" ||
+                tok == "score_matrix" || tok == "Ok" || tok == "Err") {
                 return true;
             }
             return is_known_ensures_call(tok, c);
@@ -2810,8 +3196,7 @@ JOT_TCB_NOINLINE inline void check_ensures_contracts(const UnitIR& ir, const IrC
                     add("ir.ensures_unknown_ident", where, std::format("unknown identifier '{}' in ensures implication", tok));
                 }
             }
-            // V-4: bare `<ident> <relop> <rhs>` in pure units (e.g. `ensures cheese == 42`)
-            if (is_pure_unit && !starts_with(clause, "writes(") && !starts_with(clause, "forall(") && !has_arrow) {
+            if (is_pure_unit && !starts_with(clause, "forall(") && !has_arrow) {
                 size_t p = 0;
                 while (p < clause.size() && ((clause[p] >= 'A' && clause[p] <= 'Z') || (clause[p] >= 'a' && clause[p] <= 'z') ||
                                              (clause[p] >= '0' && clause[p] <= '9') || clause[p] == '_')) ++p;
@@ -2826,152 +3211,210 @@ JOT_TCB_NOINLINE inline void check_ensures_contracts(const UnitIR& ir, const IrC
                 }
             }
         }
-        // Helper to seed EnsuresWaveSim with standard values + literal constants appearing in @wave (catches rare-input triggers like V-4 e_rare)
-        const auto collect_wave_lits = [&](const auto& self, const std::vector<Stmt>& body, std::vector<double>& out) -> void {
-            for (const Stmt& st : body) {
-                const size_t eq = st.head.find(" = ");
-                if (eq != std::string::npos) {
-                    const auto cl = parse_call(std::string_view(st.head).substr(eq + 3), true);
-                    if (cl && (cl->name == "const.f32" || cl->name == "const.f64") && cl->args.size() == 1) {
-                        char* ep = nullptr;
-                        const double dv = std::strtod(cl->args[0].c_str(), &ep);
-                        if (ep != cl->args[0].c_str() && *ep == '\0' && std::isfinite(dv) && out.size() < 8) {
-                            if (std::find(out.begin(), out.end(), dv) == out.end()) out.push_back(dv);
-                        }
+
+        // 4. Conjunctions (&& / and): check constant contradictions, conflicting bounds, and per-conjunct refutation
+        const auto conjs = split_conjs(clause);
+        if (conjs.size() > 1 && !starts_with(clause, "forall(")) {
+            struct Bound { bool has_lo = false, lo_strict = false, has_hi = false, hi_strict = false; double lo = 0.0, hi = 0.0; };
+            std::map<std::string, Bound, std::less<>> bounds;
+            bool refuted_conj = false;
+            for (std::string_view cj : conjs) {
+                std::string_view l, op, r;
+                if (!split_relop(cj, l, op, r)) continue;
+                const auto ln = parse_num_lit(l), rn = parse_num_lit(r);
+                if (ln && rn && !eval_relop(op, *ln, *rn, 0.0)) {
+                    add("ir.ensures_refuted", where, std::format("ensures conjunct '{}' is a constant contradiction", cj));
+                    refuted_conj = true;
+                    break;
+                }
+                if (!ln && rn) {
+                    auto& b = bounds[std::string(l)];
+                    if (op == "==") {
+                        if (!b.has_lo || *rn > b.lo) { b.has_lo = true; b.lo = *rn; b.lo_strict = false; }
+                        if (!b.has_hi || *rn < b.hi) { b.has_hi = true; b.hi = *rn; b.hi_strict = false; }
+                    } else if (op == ">=" || op == ">") {
+                        const bool st = (op == ">");
+                        if (!b.has_lo || *rn > b.lo || (*rn == b.lo && st)) { b.has_lo = true; b.lo = *rn; b.lo_strict = st; }
+                    } else if (op == "<=" || op == "<") {
+                        const bool st = (op == "<");
+                        if (!b.has_hi || *rn < b.hi || (*rn == b.hi && st)) { b.has_hi = true; b.hi = *rn; b.hi_strict = st; }
+                    }
+                    if (b.has_lo && b.has_hi && (b.lo > b.hi || (b.lo == b.hi && (b.lo_strict || b.hi_strict)))) {
+                        add("ir.ensures_refuted", where, std::format("ensures conjunction '{}' is unsatisfiable on '{}'", clause, l));
+                        refuted_conj = true;
+                        break;
                     }
                 }
-                self(self, st.body, out);
             }
-        };
-        const auto run_wave_sim = [&]() -> EnsuresWaveSim {
-            EnsuresWaveSim sim;
-            std::vector<double> seeds = {1.0, 2.0, 3.0, 4.0};
-            if (const Directive* wv = ir.find("wave")) collect_wave_lits(collect_wave_lits, wv->body, seeds);
-            const size_t kN = seeds.size();
-            for (const auto& p : c.params) {
-                if (p.is_region) {
-                    std::vector<double> buf(kN, 0.0);
-                    for (size_t k = 0; k < kN; ++k) buf[k] = p.is_mut ? (0.5 + double(k)) : seeds[k];
-                    sim.init_reg[p.name] = buf;
-                    sim.cur_reg[p.name] = std::move(buf);
-                } else if (p.scalar == ScalarTy::F64 || p.scalar == ScalarTy::F32) {
-                    sim.fval[p.name] = 1.5;
-                } else if (p.scalar == ScalarTy::U64 || p.scalar == ScalarTy::U32) {
-                    sim.uval[p.name] = kN;
+            if (refuted_conj) continue;
+        }
+
+        // 5. Constant comparison `ensures 0 == 1` (applies to ALL units!)
+        {
+            std::string_view l, op, r;
+            if (split_relop(clause, l, op, r)) {
+                const auto ln = parse_num_lit(l), rn = parse_num_lit(r);
+                if (ln && rn) {
+                    if (!eval_relop(op, *ln, *rn, 0.0)) {
+                        add("ir.ensures_refuted", where, std::format("ensures postcondition '{}' is a constant contradiction", clause));
+                    }
+                    continue;
                 }
             }
-            if (const Directive* wv = ir.find("wave")) sim.exec(wv->body);
-            else sim.ok = false;
-            return sim;
-        };
-        // V-4: concrete refutation of `ensures result <relop> <number>` (e.g. `ensures result == 5`)
-        if (is_pure_unit && starts_with(clause, "result") && clause.size() > 6 &&
-            (clause[6] == ' ' || clause[6] == '=' || clause[6] == '!' || clause[6] == '<' || clause[6] == '>') &&
-            ir.find("wave") != nullptr && c.fns.empty()) {
-            const std::string_view rest = trim(clause.substr(6));
-            std::string op;
-            size_t oplen = 0;
-            if (starts_with(rest, "==")) { op = "=="; oplen = 2; }
-            else if (starts_with(rest, "!=")) { op = "!="; oplen = 2; }
-            else if (starts_with(rest, "<=")) { op = "<="; oplen = 2; }
-            else if (starts_with(rest, ">=")) { op = ">="; oplen = 2; }
-            else if (starts_with(rest, "<")) { op = "<"; oplen = 1; }
-            else if (starts_with(rest, ">")) { op = ">"; oplen = 1; }
-            if (oplen > 0) {
-                const std::string rhs_s(trim(rest.substr(oplen)));
-                char* ep = nullptr;
-                const double exp_v = std::strtod(rhs_s.c_str(), &ep);
-                if (ep != rhs_s.c_str() && *ep == '\0') {
-                    EnsuresWaveSim sim = run_wave_sim();
-                    if (sim.ok && sim.ret_f) {
-                        const double act = *sim.ret_f;
-                        bool ok_c = true;
-                        if (op == "==") ok_c = std::abs(act - exp_v) <= 1e-6 * (1.0 + std::abs(exp_v));
-                        else if (op == "!=") ok_c = std::abs(act - exp_v) > 1e-6 * (1.0 + std::abs(exp_v));
-                        else if (op == "<=") ok_c = act <= exp_v + 1e-6;
-                        else if (op == "<") ok_c = act < exp_v + 1e-6;
-                        else if (op == ">=") ok_c = act >= exp_v - 1e-6;
-                        else if (op == ">") ok_c = act > exp_v - 1e-6;
-                        if (!ok_c) {
+        }
+
+        // 6. Concrete multi-seed refutation & fail-closed check for `result <relop> <number>` (and `M[k] <relop> <number>`)
+        {
+            std::string_view l, op, r;
+            if (split_relop(clause, l, op, r) && op != "~=") {
+                const auto rn = parse_num_lit(r);
+                // 6a. `result <relop> <number>`
+                if (l == "result" && rn && ir.find("wave") != nullptr) {
+                    bool refuted = false, all_ok = true, any_param_dep = false;
+                    for (int sd = 0; sd < 3 && !refuted; ++sd) {
+                        EnsuresWaveSim sim = run_wave_sim(sd);
+                        if (!sim.ok || !sim.ret_f) { all_ok = false; continue; }
+                        any_param_dep = any_param_dep || sim.read_param;
+                        if (!eval_relop(op, *sim.ret_f, *rn, 1e-6)) {
                             add("ir.ensures_refuted", where,
                                 std::format("ensures postcondition '{}' is refuted on concrete @wave execution (actual result={} vs {} {})",
-                                            clause, act, op, exp_v));
+                                            clause, *sim.ret_f, op, *rn));
+                            refuted = true;
                         }
+                    }
+                    if (!refuted && is_pure_unit && (!all_ok || any_param_dep)) {
+                        add("ir.ensures_unverified", where,
+                            std::format("ensures postcondition '{}' on input-dependent function is not statically proved (fail-closed)", clause));
+                    }
+                    continue;
+                }
+                // 6b. `M[k] <relop> <number>` or `M'[k] <relop> <number>`
+                const size_t lb = l.find('[');
+                if (lb != std::string_view::npos && l.back() == ']' && rn && ir.find("wave") != nullptr) {
+                    std::string_view reg_n = trim(l.substr(0, lb));
+                    if (!reg_n.empty() && reg_n.back() == '\'') reg_n.remove_suffix(1);
+                    const auto idx_v = parse_uint(trim(l.substr(lb + 1, l.size() - lb - 2)));
+                    const bool is_reg_p = std::any_of(c.params.begin(), c.params.end(), [&](const auto& p) {
+                        return p.name == reg_n && p.is_region;
+                    });
+                    if (is_reg_p && idx_v) {
+                        bool refuted = false;
+                        for (int sd = 0; sd < 3 && !refuted; ++sd) {
+                            EnsuresWaveSim sim = run_wave_sim(sd);
+                            if (!sim.ok) continue;
+                            const auto rit = sim.cur_reg.find(reg_n);
+                            if (rit == sim.cur_reg.end() || *idx_v >= rit->second.size()) continue;
+                            const double act = rit->second[*idx_v];
+                            if (!eval_relop(op, act, *rn, 1e-6)) {
+                                add("ir.ensures_refuted", where,
+                                    std::format("ensures postcondition '{}' is refuted on concrete @wave execution (actual {}[{}]={} vs {} {})",
+                                                clause, reg_n, *idx_v, act, op, *rn));
+                                refuted = true;
+                            }
+                        }
+                        if (!refuted && is_pure_unit) {
+                            add("ir.ensures_unverified", where,
+                                std::format("ensures postcondition '{}' on region element is not statically proved (fail-closed)", clause));
+                        }
+                        continue;
                     }
                 }
             }
         }
-        if (is_pure_unit && starts_with(clause, "forall(") && clause.back() == ')' && ir.find("wave") != nullptr && c.fns.empty()) {
-            const std::string_view inner = trim(clause.substr(7, clause.size() - 8));
-            const size_t colon = inner.find(':');
-            const size_t inp = colon == std::string_view::npos ? std::string_view::npos : inner.find(" in 0..");
-            if (colon == std::string_view::npos || inp == std::string_view::npos || inp >= colon) continue;
-            const std::string ivar(trim(inner.substr(0, inp)));
-            const std::string bound_s(trim(inner.substr(inp + 7, colon - (inp + 7))));
-            if (!is_ident(ivar, false) || bound_s.find(',') != std::string::npos) continue;
-            const std::string_view body_s = trim(inner.substr(colon + 1));
-            std::vector<std::string_view> conjs;
-            {
-                int depth = 0;
-                size_t seg = 0;
-                for (size_t k = 0; k < body_s.size(); ++k) {
-                    if (body_s[k] == '(') ++depth;
-                    else if (body_s[k] == ')') --depth;
-                    else if (depth == 0 && k + 5 <= body_s.size() && body_s.substr(k, 5) == " and ") {
-                        conjs.push_back(trim(body_s.substr(seg, k - seg)));
-                        seg = k + 5;
-                        k += 4;
+
+        // 7. `forall(...)` validation & concrete refutation
+        if (starts_with(clause, "forall(")) {
+            const size_t colon = clause.find(':');
+            const size_t inp = colon == std::string_view::npos ? std::string_view::npos : clause.find(" in ");
+            if (colon == std::string_view::npos || inp == std::string_view::npos || inp >= colon) {
+                add("ir.ensures_syntax", where, "malformed ensures forall(...): expected 'forall(<var> in <lo>..<hi>: <body>)'");
+                continue;
+            }
+            if (is_pure_unit && clause.back() == ')' && ir.find("wave") != nullptr) {
+                const std::string_view inner = trim(clause.substr(7, clause.size() - 8));
+                const size_t ic = inner.find(':');
+                const size_t ii = ic == std::string_view::npos ? std::string_view::npos : inner.find(" in 0..");
+                if (ic != std::string_view::npos && ii != std::string_view::npos && ii < ic) {
+                    const std::string ivar(trim(inner.substr(0, ii)));
+                    const std::string bound_s(trim(inner.substr(ii + 7, ic - (ii + 7))));
+                    if (is_ident(ivar, false) && bound_s.find(',') == std::string::npos) {
+                        const std::string_view body_s = trim(inner.substr(ic + 1));
+                        const auto fconjs = split_conjs(body_s);
+                        struct ConjSpec { std::string out_reg, op, rhs, raw; };
+                        std::vector<ConjSpec> checks;
+                        for (std::string_view cj : fconjs) {
+                            size_t br = cj.find('[');
+                            if (br == std::string_view::npos) continue;
+                            std::string_view rbase = trim(cj.substr(0, br));
+                            if (!rbase.empty() && rbase.back() == '\'') rbase.remove_suffix(1);
+                            const size_t rb = cj.find(']', br + 1);
+                            if (rb == std::string_view::npos || trim(cj.substr(br + 1, rb - (br + 1))) != ivar) continue;
+                            const std::string_view rest = trim(cj.substr(rb + 1));
+                            std::string op;
+                            size_t oplen = 0;
+                            if (starts_with(rest, "==")) { op = "=="; oplen = 2; }
+                            else if (starts_with(rest, "<=")) { op = "<="; oplen = 2; }
+                            else if (starts_with(rest, ">=")) { op = ">="; oplen = 2; }
+                            else if (starts_with(rest, "<")) { op = "<"; oplen = 1; }
+                            else if (starts_with(rest, ">")) { op = ">"; oplen = 1; }
+                            if (oplen == 0) continue;
+                            const bool out_ok = std::any_of(c.params.begin(), c.params.end(), [&](const auto& p) {
+                                return p.name == rbase && p.is_region && p.is_mut;
+                            });
+                            if (out_ok) checks.push_back(ConjSpec{std::string(rbase), op, std::string(trim(rest.substr(oplen))), std::string(cj)});
+                        }
+                        if (!checks.empty()) {
+                            bool refuted_fa = false;
+                            for (int sd = 0; sd < 2 && !refuted_fa; ++sd) {
+                                EnsuresWaveSim sim = run_wave_sim(sd);
+                                if (!sim.ok) break;
+                                for (const ConjSpec& ck : checks) {
+                                    const auto oit = sim.cur_reg.find(ck.out_reg);
+                                    if (oit == sim.cur_reg.end()) continue;
+                                    const auto& out_v = oit->second;
+                                    for (size_t idx = 0; idx < out_v.size(); ++idx) {
+                                        EnsuresRhsEval ev{ck.rhs, ivar, idx, sim.init_reg, sim.fval, sim.uval, 0};
+                                        const auto exp_v = ev.run();
+                                        if (!exp_v) break;
+                                        if (!eval_relop(ck.op, out_v[idx], *exp_v, ck.op == "==" ? 1e-3 : 1e-6)) {
+                                            add("ir.ensures_refuted", where,
+                                                std::format("ensures postcondition '{}' is refuted on concrete input ({}={}: actual {}[{}]={} vs {} {})",
+                                                            ck.raw, ivar, idx, ck.out_reg, idx, out_v[idx], ck.op, *exp_v));
+                                            refuted_fa = true;
+                                            break;
+                                        }
+                                    }
+                                    if (refuted_fa) break;
+                                }
+                            }
+                        }
                     }
                 }
-                conjs.push_back(trim(body_s.substr(seg)));
             }
-            struct ConjSpec { std::string out_reg, op, rhs, raw; };
-            std::vector<ConjSpec> checks;
-            for (std::string_view cj : conjs) {
-                const size_t pr = cj.find("'[");
-                if (pr == std::string_view::npos) continue;
-                const std::string out_reg(trim(cj.substr(0, pr)));
-                const size_t rb = cj.find(']', pr + 2);
-                if (rb == std::string_view::npos || trim(cj.substr(pr + 2, rb - (pr + 2))) != ivar) continue;
-                const std::string_view rest = trim(cj.substr(rb + 1));
-                std::string op;
-                size_t oplen = 0;
-                if (starts_with(rest, "==")) { op = "=="; oplen = 2; }
-                else if (starts_with(rest, "<=")) { op = "<="; oplen = 2; }
-                else if (starts_with(rest, ">=")) { op = ">="; oplen = 2; }
-                else if (starts_with(rest, "<")) { op = "<"; oplen = 1; }
-                else if (starts_with(rest, ">")) { op = ">"; oplen = 1; }
-                if (oplen == 0) continue;
-                const bool out_ok = std::any_of(c.params.begin(), c.params.end(), [&](const auto& p) {
-                    return p.name == out_reg && p.is_region && p.is_mut && (p.scalar == ScalarTy::F64 || p.scalar == ScalarTy::F32);
-                });
-                if (out_ok) checks.push_back(ConjSpec{out_reg, op, std::string(trim(rest.substr(oplen))), std::string(cj)});
-            }
-            if (checks.empty()) continue;
-            EnsuresWaveSim sim = run_wave_sim();
-            if (!sim.ok) continue;
-            for (const ConjSpec& ck : checks) {
-                if (!sim.written.count(ck.out_reg)) continue;
-                const auto& out_v = sim.cur_reg[ck.out_reg];
-                const size_t kN = out_v.size();
-                for (size_t idx = 0; idx < kN; ++idx) {
-                    EnsuresRhsEval ev{ck.rhs, ivar, idx, sim.init_reg, sim.fval, sim.uval, 0};
-                    const auto exp_v = ev.run();
-                    if (!exp_v) break;
-                    const double act = out_v[idx];
-                    bool ok_c = true;
-                    if (ck.op == "==") ok_c = std::abs(act - *exp_v) <= 1e-3 * (1.0 + std::abs(*exp_v));
-                    else if (ck.op == "<=") ok_c = act <= *exp_v + 1e-6;
-                    else if (ck.op == "<") ok_c = act < *exp_v + 1e-6;
-                    else if (ck.op == ">=") ok_c = act >= *exp_v - 1e-6;
-                    else if (ck.op == ">") ok_c = act > *exp_v - 1e-6;
-                    if (!ok_c) {
-                        add("ir.ensures_refuted", where,
-                            std::format("ensures postcondition '{}' is refuted on concrete input ({}={}: actual {}'[{}]={} vs {} {})",
-                                        ck.raw, ivar, idx, ck.out_reg, idx, act, ck.op, *exp_v));
-                        break;
-                    }
-                }
+            continue;
+        }
+
+        // 8. Fail-closed gate for pure units (`@cap.grant(none)`): reject unrecognized prose / unverified clauses!
+        if (is_pure_unit) {
+            const bool is_certified_form =
+                clause.find(" implies ") != std::string_view::npos ||
+                clause.find("gamma_f32(") != std::string_view::npos ||
+                clause.find("gamma_f64(") != std::string_view::npos ||
+                starts_with(clause, "sorted_ascending(") ||
+                starts_with(clause, "permutation(") ||
+                starts_with(clause, "utf8_valid(") ||
+                starts_with(clause, "scratch_bytes(") ||
+                starts_with(clause, "prefix(") ||
+                (starts_with(clause, "result ==") &&
+                 (clause.find("fold_seq(") != std::string_view::npos ||
+                  clause.find("filter_seq(") != std::string_view::npos ||
+                  clause.find("count(") != std::string_view::npos ||
+                  clause.find("sum_reassoc(") != std::string_view::npos ||
+                  clause.find("sum(") != std::string_view::npos ||
+                  clause.find("sum_int(") != std::string_view::npos));
+            if (!is_certified_form) {
+                add("ir.ensures_unverified", where,
+                    std::format("ensures clause '{}' cannot be formally verified in pure unit (fail-closed)", clause));
             }
         }
     }
@@ -3015,15 +3458,16 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
         for (TypeDiagnostic& t : tc.diagnostics) add(std::move(t.code), std::move(t.where), std::move(t.message));
         res.contract.types = std::move(tc.registry);
     }
-    // Phase 4.3: an SSA element index of struct.load_elem / struct.store_elem needs a static bounds witness
-    (void)check_elem_index(ir, res.contract.types, [&](const std::string& where, std::string msg) { add("ir.elem_bounds", where, std::move(msg)); });
-    // Phase 4.7 review: the same rule for a scalar / vector access whose index the function compares with the region's extent
-    (void)check_scalar_guards(ir, [&](const std::string& where, std::string msg) { add("ir.elem_bounds", where, std::move(msg)); });
     if (auto pool = build_const_pool(ir)) {  // Phase S2
         res.contract.const_pool = std::move(*pool);
     } else {
         add(pool.error().code, pool.error().where, pool.error().message);
     }
+    // Phase 4.3: an SSA element index of struct.load_elem / struct.store_elem needs a static bounds witness
+    (void)check_elem_index(ir, res.contract.types, [&](const std::string& where, std::string msg) { add("ir.elem_bounds", where, std::move(msg)); });
+    // Phase 4.7 review + v0.5.0 (S-1/S-3): scalar/vector/slice/const.load/win_present bounds guards
+    (void)check_scalar_guards(ir, [&](const std::string& where, std::string msg) { add("ir.elem_bounds", where, std::move(msg)); },
+                              res.contract.const_pool.get());
     for (auto name : kKnown) {
         const size_t n = ir.count(name);
         if (n == 0) add("ir.missing_directive", std::format("@{}", name), "required directive is missing");

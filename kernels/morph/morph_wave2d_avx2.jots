@@ -14,7 +14,7 @@
   req proof.zero_alloc()
   req proof.wcet_cycles(1600000)
   ensures forall(y in 1..H-1, x in 1..W-1: at(Next', y, x) == fma(c1, (at(Cur, y, x-1) + at(Cur, y, x+1)) + (at(Cur, y-1, x) + at(Cur, y+1, x)), c0 * at(Cur, y, x) - c2 * at(Prev, y, x))) where at(R, y, x) = R[128*y + x]
-  ensures every other cell of Next is unchanged
+  ensures forall(y in 0..H, x in 0..W: (y == 0 or x == 0) implies at(Next', y, x) == at(Next, y, x)) where at(R, y, x) = R[128*y + x]
   ensures writes(Next)
 }
 @topology topo(H, W, Cur, Prev, Next, c0, c1, c2) {

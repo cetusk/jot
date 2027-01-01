@@ -9,7 +9,7 @@
 @const bytes JO_GTEXT = utf8(".jotg@node --format\0-o\0dll\0elf-so\0pe-exe\0elf-exe\0elf-kernel\0.dll.so.exe.elfJOT-GRAPH-BUILD/1 BUILT nodes=--unsafe-skip-verify--allow-deferred\0.jots")
 @const bytes JO_GMERGED = utf8(".merged.jots@import @module @unit @cap.grant(@const @type @fn ")
 @const bytes JO_V48 = utf8("--emit-map\0--step-limit--fn--map.jotmap")
-@const bytes JO_DS_T = utf8("--check-needs\0-o\0.ds.tmp.jots")
+@const bytes JO_DS_T = utf8("--check-needs\0-o\0.ds.tmp.jots--tree\0.list")
 @fn jo_v48_eq(H:region_mut<u8,1048576>, off:u64, n:u64, vo:u64, vn:u64) -> u64 {
   proof.stack_bound(256)
   %k0:u64 = const.u64(0)
@@ -1473,7 +1473,7 @@
     %go:bool = cmp.lt(%i, n)
     wave.cond(%go)
     %p:u64 = iadd(off, %i)
-    %ok:bool = cmp.lt(%p, 29)
+    %ok:bool = cmp.lt(%p, 41)
     %ps:u64 = select.scalar(%ok, %p, %k0)
     %b:u8 = const.load<u8>(JO_DS_T, %ps)
     %bu:u64 = cast.zext<u64>(%b)
@@ -1548,6 +1548,7 @@
         call.direct(jo_narg, H, W, N, ai)
         call.direct(jo_ds_nlit, W, N, 14, 3)
         call.direct(pl_nh, H, W, N, %dst0, %tn)
+        call.direct(jo_ds_nlit, W, N, 29, 7)
         %drc:u64 = call.direct(jo_run, P, H, W, E, N, 18)
         %ok_d:bool = cmp.eq(%drc, 0)
         wave.if (%ok_d) {
@@ -1582,7 +1583,7 @@
   wave.return(%res)
 }
 @fn jo_ds_cleanup(P:region_mut<u8,4096>, H:region_mut<u8,1048576>, W:region_mut<u64,524288>) -> void {
-  proof.stack_bound(512)
+  proof.stack_bound(2048)
   %did:u64 = load.scalar<u64>(W, 240)
   %is_did:bool = cmp.eq(%did, 1)
   wave.if (%is_did) {
@@ -1614,6 +1615,71 @@
       wave.yield(%ni)
     }
     %rm_ig:u64 = cap.fs_remove(P, %tn_s)
+    %l_ok:bool = cmp.le(%tn_s, 4088)
+    wave.if (%l_ok) {
+      wave.while iter(%li = %k0) -> (%liE) {
+        proof.terminates(max_steps = 8)
+        %lg:bool = cmp.lt(%li, 5)
+        wave.cond(%lg)
+        %ls0:u64 = iadd(36, %li)
+        %ls_ok:bool = cmp.lt(%ls0, 41)
+        %ls_s:u64 = select.scalar(%ls_ok, %ls0, %k0)
+        %lb:u8 = const.load<u8>(JO_DS_T, %ls_s)
+        %lp0:u64 = iadd(%tn_s, %li)
+        %lpm:u64 = bit.and(%lp0, 4095)
+        store.scalar(P, %lpm, %lb)
+        %nli:u64 = iadd(%li, 1)
+        wave.yield(%nli)
+      }
+      %lpl:u64 = iadd(%tn_s, 5)
+      %lpl_ok:bool = cmp.le(%lpl, 4096)
+      %lpl_s:u64 = select.scalar(%lpl_ok, %lpl, %k0)
+      %Lbuf:local_mut<u8,1024> = local.buf<u8,1024>()
+      %Lrd:u64 = cap.fs_read(P, %lpl_s, %Lbuf, 1024)
+      %kfail_l:u64 = const.u64(18446744073709551615)
+      %l_rd_ok0:bool = cmp.ne(%Lrd, %kfail_l)
+      %l_rd_ok1:bool = cmp.le(%Lrd, 1024)
+      %l_rd_ok:bool = bit.and(%l_rd_ok0, %l_rd_ok1)
+      wave.if (%l_rd_ok) {
+        %rm_l:u64 = cap.fs_remove(P, %lpl_s)
+        wave.while iter(%lp = %k0) -> (%lpE) {
+          proof.terminates(max_steps = 1024)
+          %g_lp:bool = cmp.lt(%lp, %Lrd)
+          wave.cond(%g_lp)
+          wave.while iter(%le = %lp, %len_p = %k0) -> (%leE, %lenE) {
+            proof.terminates(max_steps = 1024)
+            %g0:bool = cmp.lt(%le, %Lrd)
+            %lem:u64 = bit.and(%le, 1023)
+            %cb:u8 = load.scalar<u8>(%Lbuf, %lem)
+            %cbu:u64 = cast.zext<u64>(%cb)
+            %nnl:bool = cmp.ne(%cbu, 10)
+            %g_e:bool = bit.and(%g0, %nnl)
+            wave.cond(%g_e)
+            %ncr:bool = cmp.ne(%cbu, 13)
+            wave.if (%ncr) -> (%nlen:u64) {
+              %pm2:u64 = bit.and(%len_p, 4095)
+              store.scalar(P, %pm2, %cb)
+              %nl1:u64 = iadd(%len_p, 1)
+              wave.yield(%nl1)
+            }
+            wave.else {
+              wave.yield(%len_p)
+            }
+            %nle:u64 = iadd(%le, 1)
+            wave.yield(%nle, %nlen)
+          }
+          %hp_e:bool = cmp.gt(%lenE, 0)
+          %lp_ok2:bool = cmp.le(%lenE, 4095)
+          %do_rm:bool = bit.and(%hp_e, %lp_ok2)
+          wave.if (%do_rm) {
+            %len_s:u64 = select.scalar(%do_rm, %lenE, %k0)
+            %rm_c:u64 = cap.fs_remove(P, %len_s)
+          }
+          %nlp:u64 = iadd(%leE, 1)
+          wave.yield(%nlp)
+        }
+      }
+    }
     store.scalar(W, 240, 0)
   }
   wave.return_void

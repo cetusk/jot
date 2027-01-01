@@ -407,6 +407,8 @@ struct NativeWindow {
     }
 
     uint64_t present(const uint32_t* pixels, uint64_t count) noexcept {
+        const uint64_t req = uint64_t(width) * uint64_t(height);
+        if (count < req || fb.size() < req) return UINT64_MAX;
         const size_t n = std::min<size_t>(size_t(count), fb.size());
         if (n != 0) std::memcpy(fb.data(), pixels, n * sizeof(uint32_t));
         uint64_t h = 0xCBF29CE484222325ull ^ uint64_t(n);

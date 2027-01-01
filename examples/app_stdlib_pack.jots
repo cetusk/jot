@@ -174,7 +174,13 @@
   wave.for %ti = 0 to 62 step 1 unroll(1) {
     proof.terminates(steps = 62)
     proof.affine_bounds(%ti < 62)
-    %tc:u8 = const.load<u8>(P_TOML, %ti)
+    %clz_0:u64 = const.u64(0)
+    %clo_0:bool = cmp.lt(%ti, 60)
+    %cli_0:u64 = select.scalar(%clo_0, %ti, %clz_0)
+    %clr_0:u8 = const.load<u8>(P_TOML, %cli_0)
+    %clu_0:u64 = cast.zext<u64>(%clr_0)
+    %clv_0:u64 = select.scalar(%clo_0, %clu_0, %clz_0)
+    %tc:u8 = cast.trunc<u8>(%clv_0)
     store.scalar(%Toml, %ti, %tc)
   }
   wave.for %si = 0 to 6 step 1 unroll(1) {

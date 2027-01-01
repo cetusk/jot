@@ -471,8 +471,8 @@ void test_phase_7_9_v023() {
 
     // 1. Reuse cached Stage 1 jotc2, reach 3-stage cross-OS fixed point jotc2 == jotc3
     auto& ptc = PureToolsCache::get();
-    const std::string kFixedPe = "18be8249bcb67a9a7b5713cdbbf4dd3f4ef121553baf9d0ad6c35b35bf76e33b";
-    const std::string kFixedElf = "85fcf75f046826ead63c93f5e93f36c4873e44d3b9914e85f8d118e697cda17a";
+    const std::string kFixedPe = "6c5bdd2fd8aaa02c00570457460dfd2d5a905012be905f607788a6bc1dca3b41";
+    const std::string kFixedElf = "b3b1a5675e2012b19c7f1c1851b997fa2145e451db294537a70b9d301366feb6";
     const std::string& native_fmt = ptc.native_fmt;
     const fs::path& jotc2 = ptc.jotc2;
 #ifdef _WIN32
@@ -7191,6 +7191,315 @@ static void test_phase_7_38_v0413() {
     std::printf("    [v0.4.13] Stage F: D-1 (8192 Cap Budget/--fn Diff), D-2 (Inline Desugar/Auto-Stack/Cross-@import/f32_to_u64+slice/Diags) & D-3 (@fn-Wide jotopt) (%u passed, 0 failed)\n", passed);
 }
 
+void test_phase_7_39_v050_stage1() {
+    const fs::path root = repo_root();
+    auto& cache = PureToolsCache::get();
+    const fs::path jotverify_bin = cache.ensure_tool("jotverify");
+    const fs::path jotbuild_bin = cache.ensure_tool("jotbuild");
+    const fs::path jothybrid_bin = cache.ensure_tool("jothybrid");
+    const fs::path jotdesugar_bin = cache.ensure_tool("jotdesugar");
+#ifdef _WIN32
+    const std::string lib_fmt = "dll", lib_ext = ".dll", exe_fmt = "pe-exe", exe_ext = ".exe";
+#else
+    const std::string lib_fmt = "elf-so", lib_ext = ".so", exe_fmt = "elf-exe", exe_ext = "";
+#endif
+    const fs::path tmp = fs::temp_directory_path() / "jot_test_v050_stage1";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+    unsigned passed = 0;
+
+    auto write_str = [&](const fs::path& p, const std::string& s) {
+        std::ofstream f(p, std::ios::binary);
+        f.write(s.data(), std::streamsize(s.size()));
+    };
+    auto has_diag = [](const jot::IrCheckResult& v, std::string_view code) {
+        return std::any_of(v.diagnostics.begin(), v.diagnostics.end(), [&](const auto& d) { return d.code == code; });
+    };
+
+    // ---- S-1: region.slice_mut dynamic offset & const.load dynamic index bounds ----
+    {
+        const std::string slice_bad =
+            "@unit s1_slice_bad\n@cap.grant(none)\n"
+            "@axiom spec(M:region_mut<u64, 64>, off:u64) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n"
+            "  axiom.grounding(dim: M -> scalar)\n"
+            "  req proof.align(M, 8)\n  ensures writes(M)\n}\n"
+            "@topology topo(M, off) {\n  core.pin(pcore, efficiency_class > 0)\n}\n"
+            "@wave pipe<W=1>(M, off) verifies_algebraic(spec) {\n"
+            "  %S:region_mut<u64, 4> = region.slice_mut(M, off, 4)\n"
+            "  %v:u64 = load.scalar<u64>(%S, 0)\n  wave.return(%v)\n}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(M=>rcx, off=>rdx) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11) save(rbx, rsi, rdi, r12, r13, r14, r15) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=64)\n  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n";
+        const std::string slice_ok =
+            "@unit s1_slice_ok\n@cap.grant(none)\n"
+            "@axiom spec(M:region_mut<u64, 64>, off:u64) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n"
+            "  axiom.grounding(dim: M -> scalar)\n"
+            "  req proof.align(M, 8)\n  ensures writes(M)\n}\n"
+            "@topology topo(M, off) {\n  core.pin(pcore, efficiency_class > 0)\n}\n"
+            "@wave pipe<W=1>(M, off) verifies_algebraic(spec) {\n"
+            "  %z:u64 = const.u64(0)\n  %ok:bool = cmp.lt(off, 61)\n"
+            "  %safe:u64 = select.scalar(%ok, off, %z)\n"
+            "  proof.bounds(%safe + 3 < 64)\n"
+            "  %S:region_mut<u64, 4> = region.slice_mut(M, %safe, 4)\n"
+            "  %v:u64 = load.scalar<u64>(%S, 0)\n  wave.return(%v)\n}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(M=>rcx, off=>rdx) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11) save(rbx, rsi, rdi, r12, r13, r14, r15) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=64)\n  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n";
+        const std::string const_bad =
+            "@const bytes TBL = hex(01020304)\n@unit s1_const_bad\n@cap.grant(none)\n"
+            "@axiom spec(M:region_mut<u64, 4>, idx:u64) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n"
+            "  axiom.grounding(dim: M -> scalar)\n"
+            "  req proof.align(M, 8)\n  ensures writes(M)\n}\n"
+            "@topology topo(M, idx) {\n  core.pin(pcore, efficiency_class > 0)\n}\n"
+            "@wave pipe<W=1>(M, idx) verifies_algebraic(spec) {\n"
+            "  %b:u8 = const.load<u8>(TBL, idx)\n  %v:u64 = cast.zext<u64>(%b)\n"
+            "  store.scalar(M, 0, %v)\n  wave.return(%v)\n}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(M=>rcx, idx=>rdx, ctx=>r8) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11) save(rbx, rsi, rdi, r12, r13, r14, r15) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=64)\n  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n";
+        const std::string const_ok =
+            "@const bytes TBL = hex(01020304)\n@unit s1_const_ok\n@cap.grant(none)\n"
+            "@axiom spec(M:region_mut<u64, 4>, idx:u64) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n"
+            "  axiom.grounding(dim: M -> scalar)\n"
+            "  req proof.align(M, 8)\n  ensures writes(M)\n}\n"
+            "@topology topo(M, idx) {\n  core.pin(pcore, efficiency_class > 0)\n}\n"
+            "@wave pipe<W=1>(M, idx) verifies_algebraic(spec) {\n"
+            "  %z:u64 = const.u64(0)\n  %ok:bool = cmp.lt(idx, 4)\n"
+            "  %ix:u64 = select.scalar(%ok, idx, %z)\n"
+            "  %b:u8 = const.load<u8>(TBL, %ix)\n  %v:u64 = cast.zext<u64>(%b)\n"
+            "  store.scalar(M, 0, %v)\n  wave.return(%v)\n}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(M=>rcx, idx=>rdx, ctx=>r8) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11) save(rbx, rsi, rdi, r12, r13, r14, r15) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=64)\n  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n";
+
+        auto p_sb = parse_jots(slice_bad); check(p_sb.has_value(), "parse s1_slice_bad");
+        const auto v_sb = verify_ir(*p_sb);
+        check(!v_sb.ok && has_diag(v_sb, "ir.elem_bounds"), "S-1 Stage 0 must reject unguarded region.slice_mut");
+        auto p_cb = parse_jots(const_bad); check(p_cb.has_value(), "parse s1_const_bad");
+        const auto v_cb = verify_ir(*p_cb);
+        check(!v_cb.ok && has_diag(v_cb, "ir.elem_bounds"), "S-1 Stage 0 must reject unguarded const.load");
+
+        const fs::path f_sb = tmp / "s1_slice_bad.jots", f_so = tmp / "s1_slice_ok.jots";
+        const fs::path f_cb = tmp / "s1_const_bad.jots", f_co = tmp / "s1_const_ok.jots";
+        write_str(f_sb, slice_bad); write_str(f_so, slice_ok);
+        write_str(f_cb, const_bad); write_str(f_co, const_ok);
+
+        auto [rsb, osb] = quote_run_cmd(jotverify_bin.string(), {f_sb.string()});
+        check(rsb == 1 && osb.contains("ir.elem_bounds"), "S-1 jotverify must reject unguarded slice_mut: " + osb);
+        auto [rcb, ocb] = quote_run_cmd(jotverify_bin.string(), {f_cb.string()});
+        check(rcb == 1 && ocb.contains("ir.elem_bounds"), "S-1 jotverify must reject unguarded const.load: " + ocb);
+
+        // Even if built into a DLL, jothybrid MUST also reject unguarded slice_mut & const.load!
+        const fs::path d_sb = tmp / ("s1_slice_bad" + lib_ext);
+        auto [rbsb, obsb] = quote_run_cmd(jotbuild_bin.string(), {f_sb.string(), "--format", lib_fmt, "-o", d_sb.string()});
+        check(rbsb == 0, "S-1 build slice_bad dll for hybrid probe: " + obsb);
+        auto [rhsb, ohsb] = quote_run_cmd(jothybrid_bin.string(), {f_sb.string(), "--binary", d_sb.string(), "--no-cache"});
+        check(rhsb == 1 && ohsb.contains("REJECTED"), "S-1 jothybrid must reject unguarded slice_mut DLL: " + ohsb);
+
+        // Guarded slice_ok & const_ok MUST pass jotverify + jotbuild + jothybrid with 0 deferred
+        for (const auto& [name, fp] : std::vector<std::pair<std::string, fs::path>>{{"s1_slice_ok", f_so}, {"s1_const_ok", f_co}}) {
+            auto [rv, ov] = quote_run_cmd(jotverify_bin.string(), {fp.string()});
+            check(rv == 0 && ov.contains("VERIFIED ") && ov.contains("0 deferred"), "S-1 guarded " + name + " jotverify failed: " + ov);
+            const fs::path dll = tmp / (name + lib_ext);
+            auto [rb, ob] = quote_run_cmd(jotbuild_bin.string(), {fp.string(), "--format", lib_fmt, "-o", dll.string()});
+            check(rb == 0, "S-1 guarded " + name + " jotbuild failed: " + ob);
+            auto [rh, oh] = quote_run_cmd(jothybrid_bin.string(), {fp.string(), "--binary", dll.string(), "--no-cache"});
+            check(rh == 0 && oh.contains("VERIFIED "), "S-1 guarded " + name + " jothybrid failed: " + oh);
+        }
+        passed += 6;
+    }
+
+    // ---- S-2: fail-closed ensures on non-constant functions ----
+    {
+        auto make_ens = [](const char* uname, const char* ens_line) {
+            return std::string("@unit ") + uname + "\n@cap.grant(none)\n"
+                   "@axiom spec(M:region_mut<u64, 4>, x:u64) -> u64 {\n"
+                   "  fp.mode(strict_ieee, ftz_daz=off)\n"
+                   "  axiom.grounding(dim: M -> scalar)\n"
+                   "  req proof.align(M, 8)\n  ensures writes(M)\n  ensures " + ens_line + "\n}\n"
+                   "@topology topo(M, x) {\n  core.pin(pcore, efficiency_class > 0)\n}\n"
+                   "@wave pipe<W=1>(M, x) verifies_algebraic(spec) {\n"
+                   "  %r:u64 = iadd(x, 1)\n  store.scalar(M, 1, %r)\n  wave.return(%r)\n}\n"
+                   "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+                   "  abi.reg_graph in(M=>rcx, x=>rdx) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11) save(rbx, rsi, rdi, r12, r13, r14, r15) preserve(win64_nonvolatile)\n"
+                   "  abi.spill_frame(auto, max_scratch=64)\n  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+                   "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n";
+        };
+        const std::vector<std::pair<const char*, const char*>> false_ens = {
+            {"s2_const_false", "0 == 1"},
+            {"s2_dyn_res_eq", "result == 1"},
+            {"s2_dyn_res_le", "result <= 100"},
+            {"s2_conj_unsat", "result <= 8 && result >= 9"},
+            {"s2_bad_forall", "forall i: M[i] == 0"},
+            {"s2_mem_elem", "M[1] <= 6"},
+            {"s2_prose", "anything goes here"},
+        };
+        for (const auto& [name, clause] : false_ens) {
+            const std::string src = make_ens(name, clause);
+            auto p = parse_jots(src); check(p.has_value(), std::string("parse ") + name);
+            const auto v0 = verify_ir(*p);
+            check(!v0.ok, std::string("S-2 Stage 0 must reject false/unverified ensures: ") + clause);
+            const fs::path fp = tmp / (std::string(name) + ".jots");
+            write_str(fp, src);
+            auto [rv, ov] = quote_run_cmd(jotverify_bin.string(), {fp.string()});
+            check(rv == 1 && ov.contains("REJECTED "), std::string("S-2 pure jotverify must reject ") + clause + ": " + ov);
+            ++passed;
+        }
+    }
+
+    // ---- S-3: cap.win_present static & runtime bounds ----
+    {
+        const std::string win_bad =
+            "@const bytes T = utf8(\"win\")\n@unit s3_win_bad\n@cap.grant(win)\n"
+            "@axiom spec(Fb:region_mut<u32, 64>) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n"
+            "  axiom.grounding(dim: Fb -> scalar)\n"
+            "  req proof.align(Fb, 4)\n  ensures writes(Fb)\n}\n"
+            "@topology topo(Fb) {\n  core.pin(pcore, efficiency_class > 0)\n}\n"
+            "@wave pipe<W=1>(Fb) verifies_algebraic(spec) {\n"
+            "  %w:u64 = cap.win_open(T, 3, 1024, 1024, 0)\n"
+            "  %p:u64 = cap.win_present(%w, Fb, 64)\n  wave.return(%p)\n}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(Fb=>rcx, ctx=>rdx) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11) save(rbx, rsi, rdi, r12, r13, r14, r15) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=64)\n  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n";
+        auto p_wb = parse_jots(win_bad); check(p_wb.has_value(), "parse s3_win_bad");
+        const auto v_wb = verify_ir(*p_wb);
+        check(!v_wb.ok && has_diag(v_wb, "ir.elem_bounds"), "S-3 Stage 0 must reject undersized cap.win_present");
+        const fs::path f_wb = tmp / "s3_win_bad.jots";
+        write_str(f_wb, win_bad);
+        auto [rv_wb, ov_wb] = quote_run_cmd(jotverify_bin.string(), {f_wb.string()});
+        check(rv_wb == 1 && ov_wb.contains("ir.elem_bounds"), "S-3 pure jotverify must reject undersized cap.win_present: " + ov_wb);
+
+        // Runtime standalone check: open 16x16 (256 px) with 256-elem Fb, pass dynamic count=16 (< 256) -> must fail (UINT64_MAX -> exit 42)
+        const std::string win_rt =
+            "@const bytes T = utf8(\"rt\")\n@unit s3_win_rt\n@cap.grant(win, args)\n"
+            "@axiom spec(Fb:region_mut<u32, 256>) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n"
+            "  axiom.grounding(dim: Fb -> scalar)\n"
+            "  req proof.align(Fb, 4)\n  ensures writes(Fb)\n}\n"
+            "@topology topo(Fb) {\n  core.pin(pcore, efficiency_class > 0)\n}\n"
+            "@wave pipe<W=1>(Fb) verifies_algebraic(spec) {\n"
+            "  %w:u64 = cap.win_open(T, 2, 16, 16, 0)\n"
+            "  %ac:u64 = cap.args_count()\n"
+            "  %bad_cnt:u64 = iadd(%ac, 16)\n"
+            "  %p:u64 = cap.win_present(%w, Fb, %bad_cnt)\n"
+            "  %c:u64 = cap.win_close(%w)\n"
+            "  %err:u64 = const.u64(18446744073709551615)\n"
+            "  %is_err:bool = cmp.eq(%p, %err)\n"
+            "  %rc:u64 = select.scalar(%is_err, 42, 0)\n"
+            "  wave.return(%rc)\n}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(Fb=>rcx, ctx=>rdx) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11) save(rbx, rsi, rdi, r12, r13, r14, r15) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=128)\n  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n";
+        const fs::path f_wrt = tmp / "s3_win_rt.jots";
+        const fs::path e_wrt = tmp / ("s3_win_rt" + exe_ext);
+        write_str(f_wrt, win_rt);
+        auto [rb_w, ob_w] = quote_run_cmd(jotbuild_bin.string(), {f_wrt.string(), "--format", exe_fmt, "-o", e_wrt.string()});
+        check(rb_w == 0, "S-3 build win_rt exe failed: " + ob_w);
+#ifdef _WIN32
+        _putenv_s("JOT_HEADLESS", "1");
+#else
+        setenv("JOT_HEADLESS", "1", 1);
+#endif
+        auto [rr_w, or_w] = quote_run_cmd(e_wrt.string(), {});
+        check(rr_w == 42, std::format("S-3 runtime cap.win_present(count<w*h) must return UINT64_MAX (exit 42), got {}: {}", rr_w, or_w));
+        passed += 3;
+    }
+
+    // ---- S-4: jothybrid exact BigInt float literal (2^126 f32) + sin(-5pi) + ffma cancellation ----
+    {
+        const std::string s4_src =
+            "@import \"lib/math.jots\"\n@module s4_fp\n@unit s4_fp_test\n@cap.grant(none)\n"
+            "@axiom spec(Out:region_mut<f64, 4>) -> f64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n"
+            "  axiom.grounding(dim: Out -> scalar)\n"
+            "  req proof.align(Out, 8)\n  ensures writes(Out)\n}\n"
+            "@topology topo(Out) {\n  core.pin(pcore, efficiency_class > 0)\n}\n"
+            "@wave pipe<W=1>(Out) verifies_algebraic(spec) {\n"
+            "  %big:f32 = const.f32(85070591730234615865843651857942052864.0)\n"
+            "  %bigd:f64 = cast.f32_to_f64(%big)\n"
+            "  %m5p:f64 = const.f64(-15.707963267948966)\n"
+            "  %s5p:f64 = call.direct(math_sin_f64, %m5p)\n"
+            "  %a:f64 = const.f64(1.000000007450580596923828125)\n"
+            "  %c:f64 = const.f64(-1.00000001490116119384765625)\n"
+            "  %fm:f64 = ffma(%a, %a, %c)\n"
+            "  store.scalar(Out, 0, %bigd)\n  store.scalar(Out, 1, %s5p)\n  store.scalar(Out, 2, %fm)\n"
+            "  wave.return(%s5p)\n}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(Out=>rcx) out(result=>xmm0) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=512)\n"
+            "  abi.call_graph(max_depth=8, max_stack_bytes=4096, acyclic=true)\n"
+            "  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n";
+        const fs::path f_s4 = tmp / "s4_fp_test.jots";
+        const fs::path d_s4 = tmp / ("s4_fp_test" + lib_ext);
+        write_str(f_s4, s4_src);
+        auto [rb4, ob4] = quote_run_cmd(jotbuild_bin.string(), {f_s4.string(), "-I", root.string(), "--format", lib_fmt, "-o", d_s4.string()});
+        check(rb4 == 0, "S-4 jotbuild failed: " + ob4);
+        auto [rh4, oh4] = quote_run_cmd(jothybrid_bin.string(), {f_s4.string(), "-I", root.string(), "--binary", d_s4.string(), "--no-cache"});
+        check(rh4 == 0 && oh4.contains("VERIFIED "), "S-4 jothybrid must VERIFY 2^126 f32 + sin(-5pi) + ffma: " + oh4);
+        passed += 2;
+    }
+
+    // ---- S-5: jotdesugar >128 consts, unary '-', @const f64, >64KB hex + // comment, --tree @import ----
+    {
+        const fs::path f_sub = tmp / "s5_sub.jots";
+        const fs::path f_main = tmp / "s5_main.jots";
+        const fs::path f_ds = tmp / "s5_main_ds.jots";
+        std::string sub_src = "@const f64 SUB_PI = 3.141592653589793\n";
+        for (int i = 0; i < 200; ++i) sub_src += std::format("@const u64 C_{} = {}\n", i, i + 10);
+        sub_src += "@fn sub_neg(a:f64) -> f64 {\n  proof.stack_bound(128)\n"
+                   "  %r:f64 = eval(-a + SUB_PI)\n  wave.return(%r)\n}\n";
+        write_str(f_sub, sub_src);
+
+        std::string big_hex(70000, 'a');
+        const std::string main_src =
+            "@import \"s5_sub.jots\"\n@module s5_mod\n@unit s5_unit\n@cap.grant(none)\n"
+            "@const bytes BIG = hex(" + big_hex + ") // trailing comment past 65536\n"
+            "@axiom spec(Out:region_mut<u64, 4>) -> u64 {\n"
+            "  fp.mode(strict_ieee, ftz_daz=off)\n"
+            "  axiom.grounding(dim: Out -> scalar)\n"
+            "  req proof.align(Out, 8)\n  ensures writes(Out)\n}\n"
+            "@topology topo(Out) {\n  core.pin(pcore, efficiency_class > 0)\n}\n"
+            "@wave pipe<W=1>(Out) verifies_algebraic(spec) {\n"
+            "  %v:u64 = const.u64(C_199)\n  %z:f64 = const.f64(1.0)\n"
+            "  %f:f64 = call.direct(sub_neg, %z)\n  %u:u64 = cast.bitcast_f64_to_u64(%f)\n"
+            "  store.scalar(Out, 0, %v)\n  store.scalar(Out, 1, %u)\n  wave.return(%v)\n}\n"
+            "@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {\n"
+            "  abi.reg_graph in(Out=>rcx) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)\n"
+            "  abi.spill_frame(auto, max_scratch=256)\n"
+            "  abi.call_graph(max_depth=4, max_stack_bytes=1024, acyclic=true)\n"
+            "  code.dsb_align(64)\n  uop.lower(wave_ssa)\n"
+            "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n";
+        write_str(f_main, main_src);
+
+        auto [rd, od] = quote_run_cmd(jotdesugar_bin.string(), {f_main.string(), "-o", f_ds.string(), "--tree"});
+        check(rd == 0, "S-5 jotdesugar --tree failed: " + od);
+        auto [rv5, ov5] = quote_run_cmd(jotverify_bin.string(), {f_ds.string()});
+        check(rv5 == 0 && ov5.contains("VERIFIED "), "S-5 desugared tree unit failed jotverify: " + ov5);
+        const fs::path d_s5 = tmp / ("s5_unit" + lib_ext);
+        auto [rb5, ob5] = quote_run_cmd(jotbuild_bin.string(), {f_ds.string(), "--format", lib_fmt, "-o", d_s5.string()});
+        check(rb5 == 0, "S-5 desugared tree unit failed jotbuild: " + ob5);
+        auto [rh5, oh5] = quote_run_cmd(jothybrid_bin.string(), {f_ds.string(), "--binary", d_s5.string(), "--no-cache"});
+        check(rh5 == 0 && oh5.contains("VERIFIED "), "S-5 desugared tree unit failed jothybrid: " + oh5);
+        passed += 4;
+    }
+
+    fs::remove_all(tmp, ec);
+    std::printf("    [v0.5.0] Stage 1: S-1 (slice_mut/const.load), S-2 (fail-closed ensures), S-3 (win_present bounds), S-4 (BigInt fp/ffma) & S-5 (4096-const/unary-/--tree desugar) (%u passed, 0 failed)\n", passed);
+}
+
 }  // namespace
 
 void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -7286,6 +7595,9 @@ void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(110, "v0.4.13 Stage F: D-1 (8192 Cap Budget/--fn Diff), D-2 (Inline Desugar/Auto-Stack/Cross-@import/f32_to_u64+slice/Diags) & D-3 (@fn-Wide jotopt)", [] {
         test_phase_7_38_v0413();
+    });
+    suite(111, "v0.5.0 Stage 1: P0 Soundness S-1..S-5 (slice_mut/const.load, Fail-Closed ensures, win_present, BigInt fp/ffma & 4096-const/--tree desugar)", [] {
+        test_phase_7_39_v050_stage1();
     });
 }
 

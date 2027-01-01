@@ -10784,6 +10784,11 @@ inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         a.load(r12, ws(offsetof(S, args) + 8));   // pixels ptr
         a.load(r13, ws(offsetof(S, args) + 16));  // pixel_count
         cmp_j(r13, 16777216, CC::A, invalid);
+        a.load(rax, at(r15, offsetof(W, width)));
+        a.load(rcx, at(r15, offsetof(W, height)));
+        a.mul(rcx);
+        a.alu(Alu::Cmp, r13, rax);
+        a.jcc(CC::B, invalid);  // v0.5.0 (S-3): reject pixel_count < width * height before StretchDIBits/hash
         a.mov(r14, r13);
         a.shl(r14, 2);  // nbytes = pixel_count * 4
         check_buf(r12, r14, false);

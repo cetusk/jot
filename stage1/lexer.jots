@@ -235,7 +235,13 @@
 }
 @fn lex_char(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, pos:u64, c:u64) -> void {
   proof.stack_bound(704)
-  %cls_b:u8 = const.load<u8>(CHAR_CLASS, c)
+  %clz_0:u64 = const.u64(0)
+  %clo_0:bool = cmp.lt(c, 256)
+  %cli_0:u64 = select.scalar(%clo_0, c, %clz_0)
+  %clr_0:u8 = const.load<u8>(CHAR_CLASS, %cli_0)
+  %clu_0:u64 = cast.zext<u64>(%clr_0)
+  %clv_0:u64 = select.scalar(%clo_0, %clu_0, %clz_0)
+  %cls_b:u8 = cast.trunc<u8>(%clv_0)
   %cls:u64 = cast.zext<u64>(%cls_b)
   %state:u64 = load.scalar<u64>(Work, 8)
   %t1:bool = cmp.eq(%cls, 1)

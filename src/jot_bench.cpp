@@ -5194,7 +5194,16 @@ int cmd_bench(const std::filesystem::path& examples, bool json) {
                 for (size_t p = s.find(from); p != std::string::npos; p = s.find(from, p + to.size())) s.replace(p, from.size(), to);
                 return s;
             };
-            src = replace_all(replace_all(std::move(src), "@cap.grant(watchdog)", "@cap.grant(none)"), "cap.watchdog_poll()", "const.bool(false)");
+            src = replace_all(std::move(src), "@cap.grant(watchdog)", "@cap.grant(none)");
+            {
+                std::string filtered;
+                std::istringstream iss(src);
+                for (std::string line; std::getline(iss, line);) {
+                    if (line.find("ensures cap.watchdog_poll()") == std::string::npos) filtered += line + '\n';
+                }
+                src = std::move(filtered);
+            }
+            src = replace_all(std::move(src), "cap.watchdog_poll()", "const.bool(false)");
             const std::filesystem::path np = tmp / std::format("jot_p24_nopoll_{:x}.jots", tag);
             {
                 std::ofstream f(np, std::ios::binary);

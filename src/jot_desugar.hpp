@@ -871,6 +871,14 @@ inline std::string desugar_jots_with_decls(std::string_view src, const SugarDecl
                     line = std::format("@const bytes {} = hex({})", tname, bytes_to_hex(raw.data(), raw.size()));
                     continue;
                 }
+            } else if (eq != std::string_view::npos && lb == std::string_view::npos && rb == std::string_view::npos) {
+                const auto cname = trim_sv(tr.substr(11, eq - 11));
+                const auto cval = trim_sv(tr.substr(eq + 1));
+                if (!cname.empty() && !cval.empty()) {
+                    scalars[std::string(cname)] = std::string(cval);
+                    line.clear();
+                    continue;
+                }
             }
         }
     }

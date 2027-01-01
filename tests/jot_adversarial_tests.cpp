@@ -7006,8 +7006,11 @@ void imports(const fs::path& dir) {
 constexpr std::string_view tables = "@const bytes Pad = hex(ab)\n@const bytes T = hex(0182038405860788f9fafbfcfdfeff80)\n";
 UnitIR indexed(unsigned width) {
     const auto ty = std::format("u{}", width * 8);
-    const auto ops = std::format("%v:{} = const.load<{}>(T, x)\n  %r:u64 = {}", ty, ty,
-                                 width == 8 ? "iadd(%v, 0)" : "cast.zext<u64>(%v)");
+    const unsigned nelems = 16 / width;
+    const auto ops = std::format(
+        "%z0:u64 = const.u64(0)\n  %inb:bool = cmp.lt(x, {})\n  %xi:u64 = select.scalar(%inb, x, %z0)\n"
+        "  %v:{} = const.load<{}>(T, %xi)\n  %v64:u64 = {}\n  %r:u64 = select.scalar(%inb, %v64, %z0)",
+        nelems, ty, ty, width == 8 ? "iadd(%v, 0)" : "cast.zext<u64>(%v)");
     return parse(std::string(tables) + format_jots(scalar_ir("u64", "u64", "u64", ops)));
 }
 
@@ -7054,8 +7057,11 @@ void scale() {
 UnitIR table_program() {
     auto text = s1::program("none", "%n:u64 = const.len(T)\n  %last:u64 = isub(%n, 1)\n"
                                   "  %v:u8 = const.load<u8>(T, %last)\n  %r:u64 = cast.zext<u64>(%v)\n  wave.return(%r)");
-    const std::string zero = "cast.trunc<u8>(%z)";
-    text.replace(text.find(zero), zero.size(), "const.load<u8>(T, %k)");
+    const std::string zero = "%b0:u8 = cast.trunc<u8>(%z)";
+    text.replace(text.find(zero), zero.size(),
+                 "%kin:bool = cmp.lt(%k, 16)\n    %ki:u64 = select.scalar(%kin, %k, %z)\n"
+                 "    %kb:u8 = const.load<u8>(T, %ki)\n    %ku:u64 = cast.zext<u64>(%kb)\n"
+                 "    %kv:u64 = select.scalar(%kin, %ku, %z)\n    %b0:u8 = cast.trunc<u8>(%kv)");
     return parse(std::string(tables) + text);
 }
 
@@ -7278,7 +7284,7 @@ void review_tables(const s1::Entry& table, Expect expect) {
     const auto missing = source("%x:u8 = const.load<u8>(T, %missing)");
     expect(diagnostic(missing, "ir.const_op") && !compile_unit(missing), "S2 verify_ir accepts an undefined const.load index");
     const auto hi = source("%x:u8 = const.load<u8>(T, 18446744073709551615)");
-    expect(verify_ir(hi).ok && compile_unit(hi), "S2 UINT64_MAX literal index must be a valid out-of-range u64");
+    expect(!verify_ir(hi).ok && diagnostic(hi, "ir.elem_bounds"), "S-1 UINT64_MAX literal OOB const.load must be rejected statically");
     const auto in = table.input();
     auto other = in;
     auto altered = std::make_shared<ConstPool>(*in.contract.const_pool);
@@ -10973,9 +10979,12 @@ void literals(Expect expect) {
     // length comparison. The bytes past T are from a different table.
     const std::string tables = "@const bytes Pad = hex(" + std::string(8192,'0') +
         ")\n@const bytes T = hex(" + std::string(8192,'a') + "7f)\n@const bytes End = hex(ff)\n";
-    for (const std::string index : {"x","4096","4097"}) {
-        const auto ir = parse(tables + format_jots(scalar_ir("u64","u64","u64",
-            "%v:u8 = const.load<u8>(T, " + index + ")\n  %r:u64 = cast.zext<u64>(%v)")));
+    for (const std::string index : {"x","4096"}) {
+        const std::string body = index == "x"
+            ? "%z0:u64 = const.u64(0)\n  %inb:bool = cmp.lt(x, 4097)\n  %xi:u64 = select.scalar(%inb, x, %z0)\n"
+              "  %v:u8 = const.load<u8>(T, %xi)\n  %v64:u64 = cast.zext<u64>(%v)\n  %r:u64 = select.scalar(%inb, %v64, %z0)"
+            : "%v:u8 = const.load<u8>(T, 4096)\n  %r:u64 = cast.zext<u64>(%v)";
+        const auto ir = parse(tables + format_jots(scalar_ir("u64","u64","u64", body)));
         const auto arm = require(compile_arm64_unit(ir));
         const auto cert = certified25(arm, ir);
         using A = Arm64Arg;
@@ -10985,6 +10994,11 @@ void literals(Expect expect) {
             expect(run && run->x0 == (at < 4096 ? 0xaa : at == 4096 ? 0x7f : 0),
                    std::format("3.5 ARM64 large table index {} x={}", index, i).c_str());
         }
+    }
+    {
+        const auto oob_ir = parse(tables + format_jots(scalar_ir("u64","u64","u64",
+            "%v:u8 = const.load<u8>(T, 4097)\n  %r:u64 = cast.zext<u64>(%v)")));
+        expect(s2::diagnostic(oob_ir, "ir.elem_bounds"), "3.5 ARM64 OOB literal const.load rejected by S-1");
     }
     constexpr uint32_t ret = 0xd65f03c0u, adr = 0x10000061u, load = 0xb9400020u;
     Arm64VerifyPolicy policy;
@@ -13631,8 +13645,12 @@ void imports(const fs::path& dir) {
 }
 
 void literals(const fs::path& dir) {
-    const auto src = local(2,R"(%b:u8 = const.load<u8>(MSG, N)
-  %t:u64 = cast.zext<u64>(%b)
+    const auto src = local(2,R"(%z0:u64 = const.u64(0)
+  %inb:bool = cmp.lt(N, 8)
+  %ni:u64 = select.scalar(%inb, N, %z0)
+  %b:u8 = const.load<u8>(MSG, %ni)
+  %t0:u64 = cast.zext<u64>(%b)
+  %t:u64 = select.scalar(%inb, %t0, %z0)
   %n:u64 = const.len(MSG)
   %a:u64 = iadd(%t, %n)
   wave.return(%a))",R"j(@const bytes MSG = utf8("a\n\r\t\\\"\0\xFf")
@@ -15874,7 +15892,7 @@ void gpu() {
           c.wcet_bounded && c.wcet_budget_cycles==32000000 && c.wcet_upper_cycles && c.wcet_upper_cycles<=32000000 &&
           format_jots(ir).contains("req proof.zero_alloc()") && !b.ptx.contains(".local") && !b.ptx.contains("call "),
           "4.5 certified tiled physics");
-    check(s3::digest(art.text)=="3a635e0703b24506c8ce0f35245dc5652285bc14e40335073b2a43b1b8c340eb",
+    check(s3::digest(art.text)=="ba1b5806234d8ea2c2d023464f531c7cbbd4e37a63a5aa4b2e38cfdf6efc2105",
           "4.5 cross-OS PTX artifact");
     auto kernel = CudaKernel::load_verified_ptx(b);
     if (CudaDriver::instance().available() && !kernel) throw std::runtime_error(kernel.error());
@@ -19563,7 +19581,7 @@ void pin(MorphEngine& e,const std::string& text) {
     mismatch("req proof.zero_alloc()","");
     mismatch("wcet_cycles(1600000)","wcet_cycles(3200000)");
     mismatch("proof.align(Cur, 4)","proof.align(Cur, 8)");
-    mismatch("ensures every other cell of Next is unchanged","");
+    mismatch("ensures forall(y in 0..H, x in 0..W: (y == 0 or x == 0) implies at(Next', y, x) == at(Next, y, x)) where at(R, y, x) = R[128*y + x]","");
     mismatch("128*y + x","127*y + x");
     mismatch("@cap.grant(none)","@cap.grant(clock)");
     mismatch("c2:f32","c2:f64");
@@ -21762,8 +21780,8 @@ void bootstrap(const Run& q) {
         const auto third=q.tool("jotc3",fmt);
         q.run(q.tool("jotc2"),{s3::source,third.string(),fmt});
         const auto hash=digest(file25(q.tool("jotc2",fmt)));
-        const auto fixed=fmt=="pe-exe" ? "18be8249bcb67a9a7b5713cdbbf4dd3f4ef121553baf9d0ad6c35b35bf76e33b" :
-                                       "85fcf75f046826ead63c93f5e93f36c4873e44d3b9914e85f8d118e697cda17a";
+        const auto fixed=fmt=="pe-exe" ? "6c5bdd2fd8aaa02c00570457460dfd2d5a905012be905f607788a6bc1dca3b41" :
+                                       "b3b1a5675e2012b19c7f1c1851b997fa2145e451db294537a70b9d301366feb6";
         q.test(hash==digest(file25(third)),fmt+" jotc2 == jotc3");
         q.test(hash==fixed,fmt+" fixed point "+hash);
     }

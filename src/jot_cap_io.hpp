@@ -2175,6 +2175,8 @@ inline uint64_t dispatch_hi(CapContext& c, uint32_t op_id, const std::array<uint
                 const uint64_t slot = cap_handle_slot(a[0]);
                 NativeWindow* w = c.res && slot >= 1 && slot <= kWinSlots ? &c.res->wins[size_t(slot - 1)] : nullptr;
                 if (w == nullptr || !w->used || a[0] != cap_handle(w->gen, slot)) return fail(c, "cap.bad_handle");
+                const uint64_t req_pixels = uint64_t(w->width) * uint64_t(w->height);
+                if (a[2] < req_pixels) return fail(c, "cap.buffer_bounds");
                 if (a[2] > kWinMaxPixels || a[2] > (std::numeric_limits<uint64_t>::max() >> 2)) return fail(c, "cap.win_args");
                 const uint64_t nbytes = a[2] << 2;
                 if (!in_bounds(c, a[1], nbytes, false)) return fail(c, "cap.buffer_bounds");

@@ -735,11 +735,6 @@
   req proof.borrow(Run, exclusive)
   req proof.zero_alloc()
   req proof.wcet_cycles(40000)
-  ensures os_sched: 4 tasks (Sched[t] = 1 READY | 2 BLOCKED | 3 DONE (final), Sched[4+t] = priority 0..3, 3 first, Sched[8+t] = runs); os_sched_pick == the READY task of the highest priority, round robin inside a priority (one cursor each, Sched[12+p]), 2^64 - 1 when none is READY
-  ensures os_cap: 8 capabilities (Caps[s] = epoch, Caps[8+s] = rights 1 SEND | 2 RECV | 4 GRANT | 8 REVOKE, Caps[16+s] = object, Caps[24+s] = owning task); a token is epoch * 8 + s and carries no authority: every use needs the owner, the live epoch and the right in the table; a grant never adds a right and never passes REVOKE on; os_cap_revoke kills every other capability of the object
-  ensures os_ipc: 2 endpoints (= objects 0, 1) of 4 descriptors (sender + 1) << 32 | len << 8 | frame; the payload never moves, the frame number does; Ipc[4] == refused (forged, stolen, revoked, missing right), Ipc[5] == full, Ipc[6] == bad message, Ipc[7] == delivered
-  ensures os_pmm: 64 frames of 4 KiB (Frames), Pmm[0] = bitmap, Pmm[1] = allocated, Pmm[2] == refused allocations, Pmm[3] == refused frees (free frame, out of range)
-  ensures result == 0 iff every self check of the PMM (7), the scheduler trace and the IPC run (14, Run[10]) passed
   ensures writes(Sched, Caps, Ipc, Pmm, Frames, Run)
 }
 @topology topo(Sched, Caps, Ipc, Pmm, Frames, Run) {

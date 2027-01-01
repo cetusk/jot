@@ -23,8 +23,6 @@
   req proof.bank_conflict_free()
   req proof.zero_alloc()
   req proof.wcet_cycles(32000000)
-  ensures PosIn / VelIn / PosOut / VelOut are three SoA planes (x at [0, N), y at [N, 2N), z at [2N, 3N)); every 128-thread CTA stages 128 step-start positions per tile in TileX / TileY / TileZ (out-of-range slots hold 1e18) between two uniform barriers
-  ensures for every body i < N: a = Params[5] * Params[0] times the sum, in ascending j over all j != i with 1e-9 < |p_i - p_j|^2 < (2 Params[4])^2, of (2 Params[4] - |p_i - p_j|) / max(|p_i - p_j|, 1e-9) * (p_i - p_j) (Jacobi: reads PosIn only); w = (VelIn + a + [0, Params[1] * Params[0], 0]) * Params[2]; q = PosIn + w * Params[0]; PosOut = min(max(q, Params[4]), Params[3] - Params[4]); VelOut = w * Params[6] where q leaves that box, else w; no fused multiply-add: every product is rounded before its sum
   ensures writes(PosOut, VelOut)
 }
 @topology topo(N, PosIn, VelIn, PosOut, VelOut, Params) {

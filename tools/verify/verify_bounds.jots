@@ -772,7 +772,9 @@
   wave.return_void
 }
 @fn vx_body(S:region_mut<u8,4194304>, H:region_mut<u8,4194304>, W:region_mut<u64,4194304>, X:region_mut<u64,4194304>, fi:u64) -> void {
-  proof.stack_bound(6720)
+  proof.stack_bound(6912)
+  store.scalar(W, 950, 0)
+  store.scalar(W, 951, 0)
   call.direct(vx_collect, H, W, X, fi)
   %t2:u64 = iadd(fi, 241920)
   %r3:u64 = call.direct(vl_nf, W, %t2, 0)
@@ -794,8 +796,11 @@
     %c17:bool = cmp.ne(%r16, 1073741824)
     %r16_sl:u64 = call.direct(vl_hfind_t, H, W, %r10, %r11, 23385, 12)
     %c17_sl:bool = cmp.ne(%r16_sl, 1073741824)
+    %r16_w:u64 = call.direct(vl_hfind_t, H, W, %r10, %r11, 22308, 4)
+    %c17_w:bool = cmp.ne(%r16_w, 1073741824)
     %c18a:bool = bit.or(%c15, %c17)
-    %c18:bool = bit.or(%c18a, %c17_sl)
+    %c18b:bool = bit.or(%c17_sl, %c17_w)
+    %c18:bool = bit.or(%c18a, %c18b)
     %c19:bool = bit.and(%c13, %c18)
     wave.if (%c19) {
       %r20:u64 = call.direct(vl_stmt, H, W, %t8)
@@ -893,7 +898,15 @@
           %sl_ok0:bool = cmp.eq(%sl_lok, 1)
           %sl_go:bool = bit.and(%sl_ok0, %sl_lpos)
           %sl_eff:u64 = select.scalar(%sl_go, %sl_lv, 1)
+          store.scalar(W, 950, 1)
           call.direct(vx_scalar, S, H, W, X, %t8, %sl_eff)
+          store.scalar(W, 950, 0)
+        }
+        wave.if (%c15) {
+          call.direct(vx_const_load, S, H, W, X, %t8)
+        }
+        wave.if (%c17_w) {
+          call.direct(vx_win_check, S, H, W, X, %t8)
         }
       }
     }
@@ -921,7 +934,7 @@
   wave.return_void
 }
 @fn vb_run(S:region_mut<u8,4194304>, H:region_mut<u8,4194304>, W:region_mut<u64,4194304>, X:region_mut<u64,4194304>) -> void {
-  proof.stack_bound(6848)
+  proof.stack_bound(7040)
   %z1:u64 = const.u64(0)
   wave.while iter(%w2 = %z1) -> (%w2e) {
     proof.terminates(max_steps = 1099511627776)

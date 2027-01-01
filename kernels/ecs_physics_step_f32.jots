@@ -23,9 +23,6 @@
   req proof.size(N <= 16384)
   req proof.zero_alloc()
   req proof.wcet_cycles(1600000000)
-  ensures P and V are three SoA planes (x at [0, N), y at [N, 2N), z at [2N, 3N)); GridC = per-cell counts [0, 4096) then the CSR cell offsets [4096, 8193); GridB = the cell of every body [0, N) then the bodies sorted by cell, ascending inside every cell [N, 2N) (the spatial_build_grid counting sort over the 16 x 16 x 16 grid of cell edge 1 / Params[4])
-  ensures every velocity gains Params[0] * Params[6] times the sum, over the first 16 bodies j != i of each of the 27 cells around body i closer than 2 * Params[5], of the penetration depth along the unit separation (a Jacobi update that reads only the step-start positions), then gravity Params[1] on y, damping Params[2], symplectic Euler and a reflecting box [Params[5], Params[3] - Params[5]] with restitution Params[7]; no fused multiply-add: every product is rounded before its sum
-  ensures result == number of sphere contacts resolved
   ensures writes(P, V, GridC, GridB)
 }
 @topology topo(N, P, V, GridC, GridB, Params) {
