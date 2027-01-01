@@ -2350,7 +2350,7 @@ private:
             auto x = a.empty() ? std::nullopt : val(a[0], env);
             return set_all(DVal{true, x && x->fp ? x->d : 0, std::nullopt});
         }
-        if (op == "cast.f64_to_f32" || op == "cast.i32_to_f32" || op == "cast.i64_to_f64" ||
+        if (op == "cast.f64_to_f32" || op == "cast.i32_to_f32" || op == "cast.i64_to_f64" || op == "cast.i64_to_f32" ||
             op == "cast.f32_to_bf16" || op == "cast.f32_to_f16") {  // one rounding to the target format
             auto x = a.empty() ? std::nullopt : val(a[0], env);
             return set_all(DVal{true, (x && x->fp ? x->d : 0) + 1, std::nullopt});
@@ -14737,6 +14737,11 @@ private:
             if (q == 0 || (p == mn && q == -1)) return puti(*fb);
             return puti(uint64_t(op == "sdiv.checked" ? p / q : p % q));
         }
+        if (op == "bit.not" && a.size() == 1 && !vec) {
+            auto x = I(0);
+            if (!x) return false;
+            return puti(~*x);
+        }
         if ((op == "bit.ctz" || op == "bit.clz" || op == "bit.popcnt") && a.size() == 1 && !vec) {
             auto x = I(0);
             if (!x) return false;
@@ -15020,6 +15025,7 @@ private:
             if (op == "cast.f32_to_f64") return put(IVal{IVal::F64, dbits(double(bitsf(u))), {}, -1});
             if (op == "cast.f64_to_f32") return put(IVal{IVal::Int, fbits(float(bitsd(u))), {}, -1});
             if (op == "cast.i64_to_f64") return put(IVal{IVal::F64, dbits(double(int64_t(u))), {}, -1});
+            if (op == "cast.i64_to_f32") return put(IVal{IVal::Int, fbits(float(int64_t(u))), {}, -1});
             if (op == "cast.i32_to_f64") return put(IVal{IVal::F64, dbits(double(int32_t(uint32_t(u)))), {}, -1});
             if (op == "cast.f64_to_i64_trunc") return puti(ref_cvtt_i64(bitsd(u)));
             if (op == "cast.f32_to_i32_trunc") return puti(ref_cvtt_i32(double(bitsf(u))));
@@ -20343,7 +20349,7 @@ inline void tier3(const UnitModel& M, std::span<const XInst> X0, TierReport& R) 
                 if (!lc[i]) lr(i);
             }
         }
-        constexpr uint64_t kMaxStack = 16384;  // the TCB's whole-call-graph limit, stated here independently
+        constexpr uint64_t kMaxStack = 65536;  // the TCB's whole-call-graph limit, stated here independently (v0.5.0 P-1)
         uint64_t limit = std::min<uint64_t>(M.cg_max_stack ? M.cg_max_stack : kMaxStack, kMaxStack);
         if (lreach[0] != 0) limit = std::min<uint64_t>(limit + lreach[0], kMaxStack);
         if (!M.call_graph || depth[0] > M.cg_max_depth || stack[0] > limit) {

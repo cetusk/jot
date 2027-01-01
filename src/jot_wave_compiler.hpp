@@ -377,7 +377,7 @@ enum class DivK : uint8_t { UDiv, URem, SDiv, SRem };
 
 enum class CmpK : uint8_t { Eq, Ne, Lt, Le, Gt, Ge };
 enum class CastK : uint8_t {
-    Zext, Sext, Trunc, I32F32, I64F64, I32F64, F32F64, F64F32, F32I32, F64I64, BitF32U32, BitU32F32, BitF64U64, BitU64F64,
+    Zext, Sext, Trunc, I32F32, I64F64, I64F32, I32F64, F32F64, F64F32, F32I32, F64I64, BitF32U32, BitU32F32, BitF64U64, BitU64F64,
     // Phase 4.3: unsigned conversions (exact / correctly rounded; saturating truncation) and lane-wise v<8,i32> <-> v<8,f32>
     U64F64, U32F32, U64F32, U32F64, F64U64, F32U32, F32U64, V8I32F32, V8F32I32,
     // v0.1.1: IEEE-754 binary16 (f16) and bfloat16 (bf16) bit-exact conversions (zero F16C dependency)
@@ -1123,7 +1123,7 @@ private:
             ix.add += ix.base.imm;
             ix.base = Operand{};
         }
-        if (ix.add < 0 || ix.add > (1 << 20)) fail(std::format("index offset of '{}' out of range", s));
+        if (ix.add < 0 || ix.add > (1 << 27)) fail(std::format("index offset of '{}' out of range", s));
         return ix;
     }
 
@@ -2407,6 +2407,7 @@ private:
             };
             static constexpr C kCasts[] = {
                 {"cast.i32_to_f32", CastK::I32F32, Ty::I32, Ty::F32},       {"cast.i64_to_f64", CastK::I64F64, Ty::I64, Ty::F64},
+                {"cast.i64_to_f32", CastK::I64F32, Ty::I64, Ty::F32},
                 {"cast.i32_to_f64", CastK::I32F64, Ty::I32, Ty::F64},       {"cast.f32_to_f64", CastK::F32F64, Ty::F32, Ty::F64},
                 {"cast.f64_to_f32", CastK::F64F32, Ty::F64, Ty::F32},       {"cast.f32_to_i32_trunc", CastK::F32I32, Ty::F32, Ty::I32},
                 {"cast.f64_to_i64_trunc", CastK::F64I64, Ty::F64, Ty::I64}, {"bitcast.f32_u32", CastK::BitF32U32, Ty::F32, Ty::U32},
@@ -4848,6 +4849,7 @@ private:
                     }
                     case CastK::I32F32:
                     case CastK::I64F64:
+                    case CastK::I64F32:
                     case CastK::I32F64: {
                         if (unrolled_ && k == CastK::I32F32 && s.args[0].k == Operand::K::Val) {  // a sum of lanes is still in its xmm register
                             const auto sum = isum_.find(val_vreg_[size_t(s.args[0].id)]);
@@ -4861,7 +4863,7 @@ private:
                             }
                         }
                         const int d = new_vreg(true);
-                        MInst m{.op = MOp::VCvtSI, .def = d, .sub = uint8_t(k == CastK::I32F32 ? 0 : 1), .l = k == CastK::I64F64};
+                        MInst m{.op = MOp::VCvtSI, .def = d, .sub = uint8_t((k == CastK::I32F32 || k == CastK::I64F32) ? 0 : 1), .l = (k == CastK::I64F64 || k == CastK::I64F32)};
                         m.u[0] = gpr_of(s.args[0]);
                         emit(std::move(m));
                         def_g(d);

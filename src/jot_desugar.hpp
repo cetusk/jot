@@ -389,16 +389,50 @@ struct EvalParser {
     }
 };
 
-// Rename locally defined `%ssa` names in duplicated multi-value wave.case arms (arm index > 0)
+// Rename ALL locally defined `%ssa` names in duplicated multi-value wave.case arms (arm index > 0):
+// covers `%x:T = ...`, `wave.for %iv = ...`, `iter(%a = ..., %b = ...)`, and `-> (%r0, %r1:T, ...)`
 inline std::vector<std::string> rename_case_arm_ssa(const std::vector<std::string>& body, uint32_t arm_idx) {
     if (arm_idx == 0) return body;
     std::unordered_set<std::string> defs;
     for (const auto& line : body) {
-        const auto tr = trim_sv(line);
-        if (tr.starts_with('%')) {
-            size_t j = 1;
-            while (j < tr.size() && is_ident_char(tr[j])) ++j;
-            if (j > 1 && j < tr.size() && tr[j] == ':') defs.emplace(tr.substr(0, j));
+        bool in_str = false, esc = false;
+        const size_t arrow = line.find("->");
+        size_t arrow_lp = std::string::npos, arrow_rp = std::string::npos;
+        if (arrow != std::string::npos) {
+            arrow_lp = line.find('(', arrow + 2);
+            if (arrow_lp != std::string::npos) arrow_rp = line.find(')', arrow_lp + 1);
+        }
+        for (size_t i = 0; i < line.size(); ) {
+            const char c = line[i];
+            if (in_str) {
+                if (esc) esc = false;
+                else if (c == '\\') esc = true;
+                else if (c == '"') in_str = false;
+                ++i;
+                continue;
+            }
+            if (c == '"') { in_str = true; ++i; continue; }
+            if (c == '%') {
+                size_t j = i + 1;
+                while (j < line.size() && is_ident_char(line[j])) ++j;
+                if (j > i + 1) {
+                    const std::string tok = line.substr(i, j - i);
+                    bool is_def = (j < line.size() && line[j] == ':');
+                    if (!is_def) {
+                        size_t k = j;
+                        while (k < line.size() && (line[k] == ' ' || line[k] == '\t')) ++k;
+                        if (k < line.size() && line[k] == '=') is_def = true;
+                    }
+                    if (!is_def && arrow_lp != std::string::npos && arrow_rp != std::string::npos &&
+                        i > arrow_lp && j <= arrow_rp) {
+                        is_def = true;
+                    }
+                    if (is_def) defs.emplace(tok);
+                }
+                i = j;
+                continue;
+            }
+            ++i;
         }
     }
     if (defs.empty()) return body;
@@ -528,7 +562,7 @@ inline void resolve_auto_stack_bounds(std::vector<std::string>& lines) {
     for (size_t i = 0; i < fns.size(); ++i) {
         const uint64_t spill = std::min<uint64_t>(512, 128 + fns[i].stmt_count * 16);
         const uint64_t base = fns[i].local_bytes + spill;
-        total[i] = std::clamp<uint64_t>((base + 63u) & ~uint64_t(63u), 128, 16384);
+        total[i] = std::clamp<uint64_t>((base + 63u) & ~uint64_t(63u), 128, 65536);
     }
     for (size_t iter = 0; iter < fns.size() + 1; ++iter) {
         bool changed = false;
@@ -542,7 +576,7 @@ inline void resolve_auto_stack_bounds(std::vector<std::string>& lines) {
                 }
             }
             const uint64_t spill = std::min<uint64_t>(512, 128 + fns[i].stmt_count * 16);
-            const uint64_t need = std::clamp<uint64_t>(((fns[i].local_bytes + spill + max_cal) + 63u) & ~uint64_t(63u), 128, 16384);
+            const uint64_t need = std::clamp<uint64_t>(((fns[i].local_bytes + spill + max_cal) + 63u) & ~uint64_t(63u), 128, 65536);
             if (need > total[i]) {
                 total[i] = need;
                 changed = true;
@@ -576,13 +610,15 @@ inline bool needs_desugar(std::string_view src) {
     if (src.find("cast.f64_to_u32_trunc(") != std::string_view::npos) return true;
     if (src.find("const.load<f32>(") != std::string_view::npos) return true;
     if (src.find("const.load<f64>(") != std::string_view::npos) return true;
-    // Check for multi-value wave.case (comma before '{') or direct-param wave.switch (non-% inside parens)
+    // Check for multi-value wave.case (comma or '|' before '{') or direct-param wave.switch (non-% inside parens)
     size_t p = 0;
     while ((p = src.find("wave.case ", p)) != std::string_view::npos) {
         const size_t nl = src.find('\n', p);
         const size_t br = src.find('{', p);
         const size_t cm = src.find(',', p);
-        if (cm != std::string_view::npos && cm < br && (nl == std::string_view::npos || cm < nl)) return true;
+        const size_t pp = src.find('|', p);
+        const size_t sep = std::min(cm, pp);
+        if (sep != std::string_view::npos && sep < br && (nl == std::string_view::npos || sep < nl)) return true;
         p += 10;
     }
     p = 0;
@@ -888,7 +924,7 @@ inline std::string desugar_jots_with_decls(std::string_view src, const SugarDecl
         if (!line.empty()) line = substitute_idents(line, scalars, dotted);
     }
 
-    // Pass 4a: expand multi-value `wave.case v1, v2, ... { ... }`
+    // Pass 4a: expand multi-value `wave.case v1, v2, ... { ... }` and `wave.case v1 | v2 | ... { ... }`
     {
         std::vector<std::string> expanded;
         expanded.reserve(lines.size());
@@ -897,14 +933,16 @@ inline std::string desugar_jots_with_decls(std::string_view src, const SugarDecl
             if (tr.starts_with("wave.case ")) {
                 const size_t br = tr.find('{');
                 const size_t cm = tr.find(',');
-                if (br != std::string_view::npos && cm != std::string_view::npos && cm < br) {
+                const size_t pp = tr.find('|');
+                const size_t sep = std::min(cm, pp);
+                if (br != std::string_view::npos && sep != std::string_view::npos && sep < br) {
                     const size_t ind_len = lines[i].find_first_not_of(" \t");
                     const std::string ind = (ind_len == std::string::npos) ? std::string() : lines[i].substr(0, ind_len);
                     const auto vals_sv = trim_sv(tr.substr(10, br - 10));
                     std::vector<std::string> vals;
                     size_t c = 0;
                     while (c <= vals_sv.size()) {
-                        size_t nc = vals_sv.find(',', c);
+                        size_t nc = vals_sv.find_first_of(",|", c);
                         if (nc == std::string_view::npos) nc = vals_sv.size();
                         const auto vt = trim_sv(vals_sv.substr(c, nc - c));
                         if (!vt.empty()) vals.emplace_back(vt);

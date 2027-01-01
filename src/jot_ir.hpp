@@ -717,7 +717,7 @@ inline std::expected<void, std::string> validate_canonical(const UnitIR& ir) {
 // -------------------------------------------------------------------------------------
 inline constexpr size_t kImportMaxDepth = 32;  // nested @import levels below the entry file
 inline constexpr size_t kImportMaxFiles = 256;     // distinct imported files of one unit (Phase 4.3: 64 -> 256)
-inline constexpr size_t kImportMaxLocalFiles = 64; // of them, files imported by a path that does not start with "lib/"
+inline constexpr size_t kImportMaxLocalFiles = 256; // of them, files imported by a path that does not start with "lib/" (v0.5.0 P-1: 64 -> 256)
 inline constexpr size_t kImportLibAncestors = 4;   // "lib/..." fallback: the entry file's directory and 4 ancestors
 
 // v0.4.7 (P-3): process-wide -I <dir> search paths and executable directory (used for bundled lib/ & std/... imports).

@@ -12,7 +12,7 @@
 @cap.grant(args, env, fs_read, fs_write, stdio)
 @const bytes JB_ENV_LP = utf8("JOT_LIB_PATH")
 @unit jotbuild
-@axiom spec(Path:region_mut<u8, 4096>, Src:region_mut<u64, 524288>, Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> u64 {
+@axiom spec(Path:region_mut<u8, 4096>, Src:region_mut<u64, 1048576>, Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> u64 {
   fp.mode(strict_ieee, ftz_daz=off)
   axiom.grounding(dim: Src -> Work -> Out, map: jotbuild argv: jots source ++ imports -> confined x86-64 pe-exe / elf-exe or dll / elf-so or bare-metal elf-kernel (+ .jotmap, .h, .rs), oracle: spec(Path, Src, Work, Out) == 1)
   req region.disjoint(Path, Src)
@@ -25,9 +25,9 @@
   req proof.align(Src, 64)
   req proof.align(Work, 64)
   req proof.align(Out, 64)
-  req arena.reserve_va(Src, max_bytes = 4194304, align = 64)
-  req arena.reserve_va(Work, max_bytes = 4194304, align = 64)
-  req arena.reserve_va(Out, max_bytes = 4194304, align = 64)
+  req arena.reserve_va(Src, max_bytes = 8388608, align = 64)
+  req arena.reserve_va(Work, max_bytes = 8388608, align = 64)
+  req arena.reserve_va(Out, max_bytes = 8388608, align = 64)
   req proof.borrow(Path, exclusive)
   req proof.borrow(Src, exclusive)
   req proof.borrow(Work, exclusive)

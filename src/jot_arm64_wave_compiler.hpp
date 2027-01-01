@@ -2103,10 +2103,11 @@ private:
             }
             case CastK::I32F32:
             case CastK::I64F64:
+            case CastK::I64F32:
             case CastK::I32F64: {
                 const unsigned a = gs(s.args[0]);
                 const unsigned d = fd(s.dst);
-                A.scvtf(d, a, k != CastK::I32F32);
+                A.scvtf(d, a, k != CastK::I32F32 && k != CastK::I64F32);
                 fput(s.dst, d);
                 return;
             }

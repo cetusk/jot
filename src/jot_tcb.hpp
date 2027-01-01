@@ -123,6 +123,8 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <tuple>
 #include <vector>
 
@@ -255,15 +257,15 @@ inline constexpr uint32_t kSpillMaxScratch = 1024;
 inline constexpr uint32_t kSpillMaxFrame = 4096;  // < one 4 KiB guard page: __chkstk never required
 // Phase 2.2 limits.
 inline constexpr uint32_t kSpillAutoMaxScratch = 4096;   // abi.spill_frame(auto, max_scratch=K): K <= 4096, K % 8 == 0
-inline constexpr uint32_t kCallGraphMaxDepth = 64;       // abi.call_graph(max_depth=D): v0.4.11 raised 16 -> 64: 1 <= D <= 16
-inline constexpr uint32_t kCallGraphMaxStack = 16384;    // abi.call_graph(max_stack_bytes=S): 1 <= S <= 16384 (every frame <= kSpillMaxFrame)
-inline constexpr uint32_t kFnStackBoundMax = 16384;      // @fn proof.stack_bound(B): 0 <= B <= 16384
+inline constexpr uint32_t kCallGraphMaxDepth = 64;       // abi.call_graph(max_depth=D): v0.4.11 raised 16 -> 64
+inline constexpr uint32_t kCallGraphMaxStack = 65536;    // abi.call_graph(max_stack_bytes=S): v0.5.0 P-1 raised 16384 -> 65536 (every single frame <= kSpillMaxFrame)
+inline constexpr uint32_t kFnStackBoundMax = 65536;      // @fn proof.stack_bound(B): 0 <= B <= 65536
 // Phase 4.3 local.buf<T, N>: one buffer <= 2048 B; each buffer occupies its size rounded up to 32 B at the bottom of the
 // function's automatic frame scratch ([rsp + 16X, rsp + 16X + L)). The local bytes L of every function are added to its
-// proof.stack_bound and (along the deepest chain) to abi.call_graph(max_stack_bytes) -- never above 16384 B in total, and
+// proof.stack_bound and (along the deepest chain) to abi.call_graph(max_stack_bytes) -- never above 65536 B in total, and
 // every single frame stays <= kSpillMaxFrame (4096 B: no __chkstk / guard-page probing).
 inline constexpr uint32_t kLocalBufMaxBytes = 2048;
-inline constexpr uint32_t kCallGraphMaxStackLocal = 16384;
+inline constexpr uint32_t kCallGraphMaxStackLocal = 65536;
 inline constexpr uint64_t kWhileMaxSteps = uint64_t(1) << 40;  // wave.while proof.terminates(max_steps = <const>)
 // Limits of functions: the __jot_cap_gate span of a buffer is none and comes on top.
 inline constexpr size_t kMaxFunctionSpans = 1024;        // functions per verified code buffer, default of X64Policy
@@ -3419,6 +3421,462 @@ JOT_TCB_NOINLINE inline void check_ensures_contracts(const UnitIR& ir, const IrC
         }
     }
 }
+
+// v0.5.0 (S-6): Front-end acceptance parity between jotverify and jotbuild/jothybrid.
+// Rejects unknown op names, hex immediates, duplicate/undefined SSA variables, nonexistent struct fields,
+// writes/ffi_region_ptr on read-only region<T>, and unexpanded/malformed eval(...) at the IR frontend.
+JOT_TCB_NOINLINE inline void check_s6_frontend_parity(const UnitIR& ir, const IrContract& c, std::vector<Diagnostic>& D) {
+    auto add = [&](std::string code, std::string where, std::string msg) {
+        D.push_back(Diagnostic{std::move(code), std::move(where), std::move(msg)});
+    };
+    const bool is_template = !c.uop_template.empty();
+
+    static const std::unordered_set<std::string_view> kValueOps = {
+        "iadd", "isub", "imul", "imul.hi_u64", "imul.hi_i64", "ineg",
+        "udiv.checked", "urem.checked", "sdiv.checked", "srem.checked",
+        "bit.and", "bit.or", "bit.xor", "bit.not", "bit.shl", "bit.shr", "bit.sar",
+        "bit.rol", "bit.ror", "bit.ctz", "bit.clz", "bit.popcnt", "bit.bswap",
+        "cmp.eq", "cmp.ne", "cmp.lt", "cmp.le", "cmp.gt", "cmp.ge",
+        "select.scalar", "select.vec", "select",
+        "fadd", "fsub", "fmul", "fdiv", "fmin", "fmax", "fsqrt", "fabs", "fneg", "ffma",
+        "fround", "ffloor", "fceil", "ftrunc", "fexp.fast", "flog.fast",
+        "splat", "iota", "gather", "idx.align_down", "idx.rem",
+        "mask.lt_u32", "mask.lt_u64", "mask.lt_f32", "mask.lt_f64", "mask.all_true",
+        "reduce.add", "reduce.max", "byte.ascii_mask32", "byte.eq_mask32", "idot.i8x16",
+        "load.scalar", "load.vec", "load.masked",
+        "const.bool", "const.u8", "const.u16", "const.u32", "const.u64",
+        "const.i8", "const.i16", "const.i32", "const.i64", "const.f32", "const.f64",
+        "const.len", "const.load",
+        "struct.load_field", "struct.load_elem", "enum.tag", "enum.payload",
+        "region.slice", "region.slice_mut", "local.buf",
+        "call.direct", "call.table",
+        "cast.zext", "cast.sext", "cast.trunc",
+        "cast.i32_to_f32", "cast.i64_to_f64", "cast.i64_to_f32", "cast.i32_to_f64",
+        "cast.u32_to_f32", "cast.u32_to_f64", "cast.u64_to_f32", "cast.u64_to_f64",
+        "cast.f32_to_f64", "cast.f64_to_f32",
+        "cast.f32_to_i32_trunc", "cast.f64_to_i64_trunc",
+        "cast.f32_to_u32_trunc", "cast.f32_to_u64_trunc", "cast.f64_to_u64_trunc",
+        "cast.v8i32_to_v8f32", "cast.v8f32_to_v8i32_trunc",
+        "cast.bf16_to_f32", "cast.f32_to_bf16", "cast.f16_to_f32", "cast.f32_to_f16",
+        "cast.bitcast_f32_to_u32", "cast.bitcast_u32_to_f32",
+        "cast.bitcast_f64_to_u64", "cast.bitcast_u64_to_f64",
+        "bitcast.f32_u32", "bitcast.u32_f32", "bitcast.f64_u64", "bitcast.u64_f64",
+        "gpu.tid_x", "gpu.tid_y", "gpu.tid_z", "gpu.bid_x", "gpu.bid_y", "gpu.bid_z",
+        "gpu.bdim_x", "gpu.bdim_y", "gpu.bdim_z", "gpu.gdim_x", "gpu.gdim_y", "gpu.gdim_z",
+        "gpu.warp_reduce_add", "gpu.warp_reduce_max", "gpu.lane_id",
+        "shared.load", "shared.alloc",
+    };
+
+    const auto is_idch = [](char ch) {
+        return std::isalnum(static_cast<unsigned char>(ch)) != 0 || ch == '_';
+    };
+    const auto is_hex_dig = [](char ch) {
+        return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+    };
+    const auto has_hex_imm = [&](std::string_view s) -> bool {
+        bool in_str = false, esc = false;
+        for (size_t i = 0; i + 2 < s.size(); ++i) {
+            const char ch = s[i];
+            if (in_str) {
+                if (esc) esc = false;
+                else if (ch == '\\') esc = true;
+                else if (ch == '"') in_str = false;
+                continue;
+            }
+            if (ch == '"') { in_str = true; continue; }
+            if (ch == '0' && (s[i + 1] == 'x' || s[i + 1] == 'X') && is_hex_dig(s[i + 2])) {
+                if (i == 0 || (!is_idch(s[i - 1]) && s[i - 1] != '.')) return true;
+            }
+        }
+        return false;
+    };
+
+    // Global known bare identifiers (consts, fns, types, keywords)
+    std::unordered_set<std::string> base_idents = {"true", "false"};
+    if (c.const_pool) {
+        for (const auto& t : c.const_pool->tables) base_idents.insert(t.name);
+    }
+    for (const auto& f : c.fns) base_idents.insert(f.name);
+    for (const auto& s : c.types.structs) base_idents.insert(s.name);
+    for (const auto& e : c.types.enums) base_idents.insert(e.name);
+
+    const auto is_dec_num = [](std::string_view s) -> bool {
+        if (s.empty()) return false;
+        size_t i = (s[0] == '-' || s[0] == '+') ? 1 : 0;
+        if (i >= s.size()) return false;
+        bool dig = false;
+        for (; i < s.size(); ++i) {
+            const char ch = s[i];
+            if (ch >= '0' && ch <= '9') dig = true;
+            else if (ch == '.' || ch == 'e' || ch == 'E' || ch == '+' || ch == '-') continue;
+            else return false;
+        }
+        return dig;
+    };
+
+    for (const Directive& d : ir.directives) {
+        if (d.name != "wave" && d.name != "fn") continue;
+        const std::string fn_where = d.name == "wave" ? std::string("@wave") : ("@fn " + fn_directive_name(d));
+        const std::vector<IrContract::IrParamSpec>* plist = nullptr;
+        if (d.name == "wave") {
+            plist = &c.params;
+        } else {
+            const std::string fn = fn_directive_name(d);
+            auto it = std::find_if(c.fns.begin(), c.fns.end(), [&](const auto& f) { return f.name == fn; });
+            if (it == c.fns.end()) continue;
+            plist = &it->params;
+        }
+
+        std::unordered_map<std::string, bool> reg_mut;
+        std::unordered_map<std::string, std::string> reg_elem;
+        std::unordered_set<std::string> known_idents = base_idents;
+        if (c.const_pool) {
+            for (const auto& t : c.const_pool->tables) {
+                reg_mut[t.name] = false;
+                reg_elem[t.name] = "u8";
+            }
+        }
+        for (const auto& p : *plist) {
+            known_idents.insert(p.name);
+            if (p.is_region) {
+                reg_mut[p.name] = p.is_mut;
+                reg_elem[p.name] = p.elem_type;
+            }
+        }
+        std::unordered_set<std::string> defined_ssa;
+
+        const auto check_ssa_uses_in = [&](std::string_view text, const std::string& where,
+                                           const std::unordered_set<std::string>* skip_set = nullptr) {
+            bool in_str = false, esc = false;
+            for (size_t i = 0; i < text.size(); ) {
+                const char ch = text[i];
+                if (in_str) {
+                    if (esc) esc = false;
+                    else if (ch == '\\') esc = true;
+                    else if (ch == '"') in_str = false;
+                    ++i;
+                    continue;
+                }
+                if (ch == '"') { in_str = true; ++i; continue; }
+                if (ch == '%') {
+                    size_t j = i + 1;
+                    while (j < text.size() && is_idch(text[j])) ++j;
+                    if (j > i + 1) {
+                        const std::string tok(text.substr(i, j - i));
+                        if ((!skip_set || !skip_set->contains(tok)) && !defined_ssa.contains(tok)) {
+                            add("ir.undef_ssa", where, std::format("use of undefined SSA variable '{}'", tok));
+                        }
+                    }
+                    i = j;
+                    continue;
+                }
+                ++i;
+            }
+        };
+
+        const auto def_ssa = [&](const std::string& name, const std::string& where) {
+            if (!defined_ssa.insert(name).second) {
+                add("ir.dup_ssa", where, std::format("duplicate SSA definition '{}'", name));
+            }
+        };
+
+        const auto check_tok_defined = [&](std::string_view tok, const std::string& where, const char* ctx) {
+            tok = trim(tok);
+            if (tok.empty() || is_dec_num(tok) || tok.front() == '"') return;
+            if (tok.front() == '%') {
+                if (!defined_ssa.contains(std::string(tok))) {
+                    add("ir.undef_ssa", where, std::format("undefined SSA variable '{}' in {}", tok, ctx));
+                }
+            } else if (is_idch(tok.front())) {
+                // strip simple unary or keep exact ident
+                bool pure_id = true;
+                for (char ch : tok) { if (!is_idch(ch)) { pure_id = false; break; } }
+                if (pure_id && !known_idents.contains(std::string(tok))) {
+                    add("ir.undef_ssa", where, std::format("undefined identifier '{}' in {}", tok, ctx));
+                }
+            }
+        };
+
+        const auto walk = [&](const auto& self, const std::vector<Stmt>& body) -> void {
+            for (const Stmt& s : body) {
+                const std::string_view h = trim(s.head);
+                if (h.empty()) continue;
+                const std::string where = fn_where + ": " + std::string(h);
+
+                // 1. Hex immediate check (outside strings, skip @const)
+                if (has_hex_imm(h)) {
+                    add("ir.hex_immediate", where, "hexadecimal immediate (0x...) is not allowed in canonical IR; use decimal");
+                }
+
+                // 2. Assignment statement `%lhs:T = rhs`
+                if (starts_with(h, "%")) {
+                    const size_t eq = h.find(" = ");
+                    const size_t col = h.find(':');
+                    if (eq != std::string_view::npos && col != std::string_view::npos && col < eq) {
+                        const std::string lhs(trim(h.substr(0, col)));
+                        const std::string_view rhs = trim(h.substr(eq + 3));
+
+                        // Residual / malformed eval(...)
+                        if (starts_with(rhs, "eval(")) {
+                            add("ir.bad_eval", where, "unexpanded or malformed eval(...) expression in canonical IR");
+                        } else if (const auto oc = parse_call(rhs, true)) {
+                            std::string_view op = oc->name;
+                            if (const size_t lt = op.find('<'); lt != std::string_view::npos) op = op.substr(0, lt);
+
+                            if (!is_template && !starts_with(op, "cap.") && !kValueOps.contains(op)) {
+                                add("ir.unknown_op", where, std::format("unknown operation '{}'", op));
+                            }
+
+                            // Track local.buf / region.slice[_mut] for readonly & struct field checks
+                            if (op == "local.buf") {
+                                reg_mut[lhs] = true;
+                                const size_t lt = oc->name.find('<'), cm = oc->name.find(',');
+                                if (lt != std::string::npos && cm != std::string::npos && cm > lt + 1) {
+                                    reg_elem[lhs] = std::string(trim(std::string_view(oc->name).substr(lt + 1, cm - lt - 1)));
+                                }
+                            } else if ((op == "region.slice" || op == "region.slice_mut") && !oc->args.empty()) {
+                                const std::string par(trim(oc->args[0]));
+                                reg_mut[lhs] = (op == "region.slice_mut");
+                                if (auto it = reg_elem.find(par); it != reg_elem.end()) reg_elem[lhs] = it->second;
+                            }
+
+                            // Read-only region check for cap.ffi_region_ptr
+                            if (op == "cap.ffi_region_ptr" && !oc->args.empty()) {
+                                const std::string r(trim(oc->args[0]));
+                                if (auto it = reg_mut.find(r); it != reg_mut.end() && !it->second) {
+                                    add("ir.readonly_region", where,
+                                        std::format("cap.ffi_region_ptr requires a mutable region, got read-only '{}'", r));
+                                }
+                            }
+
+                            // Struct field existence check on struct.load_field / struct.load_elem
+                            if ((op == "struct.load_field" || op == "struct.load_elem") && oc->args.size() >= 3) {
+                                const std::string r(trim(oc->args[0]));
+                                const std::string fld(trim(oc->args[2]));
+                                if (auto it = reg_elem.find(r); it != reg_elem.end()) {
+                                    if (const StructDecl* sd = c.types.find_struct(it->second)) {
+                                        std::string why;
+                                        if (!c.types.resolve_field_path(*sd, fld, &why)) {
+                                            add("ir.unknown_field", where,
+                                                std::format("struct '{}' has no field '{}'", sd->name, fld));
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Check %ssa uses (and bare ident args for call.direct)
+                            if (!is_template) {
+                                check_ssa_uses_in(rhs, where);
+                                if (op == "call.direct" && oc->args.size() >= 2) {
+                                    for (size_t ai = 1; ai < oc->args.size(); ++ai) {
+                                        check_tok_defined(oc->args[ai], where, "call.direct argument");
+                                    }
+                                }
+                            }
+                        } else if (!is_template) {
+                            check_ssa_uses_in(rhs, where);
+                        }
+                        if (!is_template) def_ssa(lhs, where);
+                    }
+                    self(self, s.body);
+                    continue;
+                }
+
+                // 3. Void / control-flow statements
+                if (starts_with(h, "wave.for ")) {
+                    std::vector<std::string> res_defs;
+                    std::unordered_set<std::string> header_defs;
+                    const size_t eq = h.find(" = "), to = h.find(" to "), sp = h.find(" step ");
+                    if (!is_template && eq != std::string_view::npos && to != std::string_view::npos &&
+                        sp != std::string_view::npos && eq < to && to < sp) {
+                        const std::string iv(trim(h.substr(9, eq - 9)));
+                        const std::string_view lo = trim(h.substr(eq + 3, to - eq - 3));
+                        const std::string_view hi = trim(h.substr(to + 4, sp - to - 4));
+                        std::string_view rest = trim(h.substr(sp + 6));
+                        const size_t sp_end = rest.find_first_of(" \t");
+                        const std::string_view stp = sp_end == std::string_view::npos ? rest : rest.substr(0, sp_end);
+                        check_tok_defined(lo, where, "wave.for start");
+                        check_tok_defined(hi, where, "wave.for bound");
+                        check_tok_defined(stp, where, "wave.for step");
+                        if (!iv.empty() && iv.front() == '%') {
+                            header_defs.insert(iv);
+                        }
+                    }
+                    // Parse iter(%a = init, ...)
+                    if (!is_template) {
+                        if (const size_t it_p = h.find("iter("); it_p != std::string_view::npos) {
+                            if (const size_t it_rp = h.find(')', it_p + 5); it_rp != std::string_view::npos) {
+                                for (const std::string& b : split_args(h.substr(it_p + 5, it_rp - (it_p + 5)), true)) {
+                                    const size_t beq = b.find('=');
+                                    if (beq != std::string::npos) {
+                                        const std::string bv(trim(std::string_view(b).substr(0, beq)));
+                                        const std::string_view init = trim(std::string_view(b).substr(beq + 1));
+                                        check_tok_defined(init, where, "iter initializer");
+                                        if (!bv.empty() && bv.front() == '%') header_defs.insert(bv);
+                                    }
+                                }
+                            }
+                        }
+                        if (const size_t ar_p = h.find("->"); ar_p != std::string_view::npos) {
+                            const size_t lp = h.find('(', ar_p + 2), rp = lp == std::string_view::npos ? lp : h.find(')', lp + 1);
+                            if (lp != std::string_view::npos && rp != std::string_view::npos) {
+                                for (const std::string& r : split_args(h.substr(lp + 1, rp - lp - 1), true)) {
+                                    std::string_view rv = trim(r);
+                                    if (const size_t rc = rv.find(':'); rc != std::string_view::npos) rv = trim(rv.substr(0, rc));
+                                    if (!rv.empty() && rv.front() == '%') res_defs.emplace_back(rv);
+                                }
+                            }
+                        }
+                        for (const auto& rd : res_defs) def_ssa(rd, where);
+                    }
+                    {
+                        const auto saved_ssa = defined_ssa;
+                        if (!is_template) {
+                            for (const auto& hd : header_defs) def_ssa(hd, where);
+                        }
+                        self(self, s.body);
+                        defined_ssa = saved_ssa;
+                    }
+                    continue;
+                }
+
+                if (starts_with(h, "wave.while")) {
+                    std::vector<std::string> res_defs;
+                    std::vector<std::string> iter_defs;
+                    if (!is_template) {
+                        if (const size_t it_p = h.find("iter("); it_p != std::string_view::npos) {
+                            if (const size_t it_rp = h.find(')', it_p + 5); it_rp != std::string_view::npos) {
+                                for (const std::string& b : split_args(h.substr(it_p + 5, it_rp - (it_p + 5)), true)) {
+                                    const size_t beq = b.find('=');
+                                    if (beq != std::string::npos) {
+                                        const std::string bv(trim(std::string_view(b).substr(0, beq)));
+                                        const std::string_view init = trim(std::string_view(b).substr(beq + 1));
+                                        check_tok_defined(init, where, "iter initializer");
+                                        if (!bv.empty() && bv.front() == '%') iter_defs.push_back(bv);
+                                    }
+                                }
+                            }
+                        }
+                        if (const size_t ar_p = h.find("->"); ar_p != std::string_view::npos) {
+                            const size_t lp = h.find('(', ar_p + 2), rp = lp == std::string_view::npos ? lp : h.find(')', lp + 1);
+                            if (lp != std::string_view::npos && rp != std::string_view::npos) {
+                                for (const std::string& r : split_args(h.substr(lp + 1, rp - lp - 1), true)) {
+                                    std::string_view rv = trim(r);
+                                    if (const size_t rc = rv.find(':'); rc != std::string_view::npos) rv = trim(rv.substr(0, rc));
+                                    if (!rv.empty() && rv.front() == '%') res_defs.emplace_back(rv);
+                                }
+                            }
+                        }
+                        for (const auto& rd : res_defs) def_ssa(rd, where);
+                    }
+                    {
+                        const auto saved_ssa = defined_ssa;
+                        if (!is_template) {
+                            for (const auto& id : iter_defs) def_ssa(id, where);
+                        }
+                        self(self, s.body);
+                        defined_ssa = saved_ssa;
+                    }
+                    continue;
+                }
+
+                if (starts_with(h, "wave.if") || starts_with(h, "wave.switch")) {
+                    std::vector<std::string> res_defs;
+                    if (!is_template) {
+                        const size_t ar_p = h.find("->");
+                        const std::string_view cond_part = ar_p == std::string_view::npos ? h : h.substr(0, ar_p);
+                        check_ssa_uses_in(cond_part, where);
+                        if (ar_p != std::string_view::npos) {
+                            const size_t lp = h.find('(', ar_p + 2), rp = lp == std::string_view::npos ? lp : h.find(')', lp + 1);
+                            if (lp != std::string_view::npos && rp != std::string_view::npos) {
+                                for (const std::string& r : split_args(h.substr(lp + 1, rp - lp - 1), true)) {
+                                    std::string_view rv = trim(r);
+                                    if (const size_t rc = rv.find(':'); rc != std::string_view::npos) rv = trim(rv.substr(0, rc));
+                                    if (!rv.empty() && rv.front() == '%') res_defs.emplace_back(rv);
+                                }
+                            }
+                        }
+                    }
+                    if (!is_template) {
+                        for (const auto& rd : res_defs) def_ssa(rd, where);
+                    }
+                    {
+                        const auto saved_ssa = defined_ssa;
+                        self(self, s.body);
+                        defined_ssa = saved_ssa;
+                    }
+                    continue;
+                }
+
+                // Store / struct.store / enum.store / cap / call.direct / wave.* / proof.*
+                if (const auto oc = parse_call(h, true)) {
+                    std::string_view op = oc->name;
+                    if (const size_t lt = op.find('<'); lt != std::string_view::npos) op = op.substr(0, lt);
+
+                    const bool is_store = (op == "store.scalar" || op == "store.vec" || op == "store.masked" ||
+                                           op == "store.vec_nt" || op == "struct.store_field" ||
+                                           op == "struct.store_elem" || op == "enum.store");
+                    if (is_store && !oc->args.empty()) {
+                        const std::string r(trim(oc->args[0]));
+                        if (auto it = reg_mut.find(r); it != reg_mut.end() && !it->second) {
+                            add("ir.readonly_region", where,
+                                std::format("{} cannot write to read-only region '{}'", op, r));
+                        }
+                    }
+                    if ((op == "struct.store_field" || op == "struct.store_elem") && oc->args.size() >= 3) {
+                        const std::string r(trim(oc->args[0]));
+                        const std::string fld(trim(oc->args[2]));
+                        if (auto it = reg_elem.find(r); it != reg_elem.end()) {
+                            if (const StructDecl* sd = c.types.find_struct(it->second)) {
+                                std::string why;
+                                if (!c.types.resolve_field_path(*sd, fld, &why)) {
+                                    add("ir.unknown_field", where,
+                                        std::format("struct '{}' has no field '{}'", sd->name, fld));
+                                }
+                            }
+                        }
+                    }
+                    if (op == "cap.ffi_region_ptr" && !oc->args.empty()) {
+                        const std::string r(trim(oc->args[0]));
+                        if (auto it = reg_mut.find(r); it != reg_mut.end() && !it->second) {
+                            add("ir.readonly_region", where,
+                                std::format("cap.ffi_region_ptr requires a mutable region, got read-only '{}'", r));
+                        }
+                    }
+                    if (!is_template) {
+                        const bool known_void = is_store || starts_with(op, "wave.") || starts_with(op, "proof.") ||
+                                                starts_with(op, "cap.") || op == "call.direct" || op == "call.table" ||
+                                                op == "fence.store" || op == "hint.prefetch_t0" ||
+                                                starts_with(op, "gpu.") || starts_with(op, "shared.");
+                        if (!known_void) {
+                            add("ir.unknown_op", where, std::format("unknown statement operation '{}'", op));
+                        }
+                        if (!starts_with(op, "proof.")) {
+                            check_ssa_uses_in(h, where);
+                            if (op == "call.direct" && oc->args.size() >= 2) {
+                                for (size_t ai = 1; ai < oc->args.size(); ++ai) {
+                                    check_tok_defined(oc->args[ai], where, "call.direct argument");
+                                }
+                            }
+                        }
+                    }
+                } else if (!is_template && h != "wave.else" && h != "wave.default" && h != "wave.return_void" &&
+                           !starts_with(h, "wave.case ") && !starts_with(h, "wave.loop ") &&
+                           !starts_with(h, "gpu.")) {
+                    add("ir.unknown_op", where, std::format("unrecognized statement '{}'", h));
+                }
+
+                if (!s.body.empty()) {
+                    const auto saved_ssa = defined_ssa;
+                    self(self, s.body);
+                    defined_ssa = saved_ssa;
+                }
+            }
+        };
+
+        walk(walk, d.body);
+    }
+}
 }  // namespace tcb_detail
 
 inline IrCheckResult verify_ir(const UnitIR& ir) {
@@ -5173,6 +5631,7 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
         }
     }
     tcb_detail::check_ensures_contracts(ir, res.contract, D);
+    tcb_detail::check_s6_frontend_parity(ir, res.contract, D);
     res.ok = D.empty();
     if (res.ok) mint_contract(res.contract);
     return res;

@@ -4210,8 +4210,8 @@ void test_contracts22(const Phase22& p) {
     for (const auto& [from, to] : std::initializer_list<std::pair<const char*, const char*>>{
              {"@module modular_hash\n", ""}, {"@fn mix_u64", "@fn Mix"}, {"@fn mix_u64", "@fn score_packet"},
              {"x:u64, k:u64", "x:u64, x:u64"}, {"x:u64, k:u64", "x:u64, k:u64, a:u64, b:u64, c:u64"},
-             {"  proof.stack_bound(64)\n", ""}, {"stack_bound(64)", "stack_bound(16385)"},
-             {"max_depth=2", "max_depth=0"}, {"max_stack_bytes=512", "max_stack_bytes=16385"},
+             {"  proof.stack_bound(64)\n", ""}, {"stack_bound(64)", "stack_bound(65537)"},
+             {"max_depth=2", "max_depth=0"}, {"max_stack_bytes=512", "max_stack_bytes=65537"},
              {"acyclic=true", "acyclic=false"}, {"max_scratch=256", "max_scratch=7"}, {"max_scratch=256", "max_scratch=4104"}})
         check(!verify_ir(mutate(m, from, to)).ok, to);
     for (int k : {0, 8, 4096})
@@ -6993,14 +6993,14 @@ void imports(const fs::path& dir) {
     put(file(33), leaf);
     check(import_error(root, "ir.import_depth"), "33 nested imports");
     std::string fan;
-    for (int i = 1; i <= 65; ++i) {
+    for (int i = 1; i <= 257; ++i) {
         put(file(i), std::format("@const bytes t{} = hex(00)\n", i));
-        if (i <= 64) fan += edge(i);
+        if (i <= 256) fan += edge(i);
     }
     put(root, fan + edge(1));
-    check(load(root).count("const") == 64, "64 distinct files plus duplicate");
-    put(root, fan + edge(65));
-    check(import_error(root, "ir.import_limit"), "65 distinct files");
+    check(load(root).count("const") == 256, "256 distinct files plus duplicate");
+    put(root, fan + edge(257));
+    check(import_error(root, "ir.import_limit"), "257 distinct files");
 }
 
 constexpr std::string_view tables = "@const bytes Pad = hex(ab)\n@const bytes T = hex(0182038405860788f9fafbfcfdfeff80)\n";
@@ -7034,7 +7034,7 @@ void tables_and_jit() {
 }
 
 void scale() {
-    check(kMaxFunctionSpans == 1024 && kSpillMaxFrame == 4096 && kCallGraphMaxStack == 16384 && kCallGraphMaxDepth == 64 &&
+    check(kMaxFunctionSpans == 1024 && kSpillMaxFrame == 4096 && kCallGraphMaxStack == 65536 && kCallGraphMaxDepth == 64 &&
           kWhileMaxSteps == 1099511627776 && kCertSchema == "JOT-CERT/6" && kProofCacheSchema == "JOT-CACHE/6" &&
           kHybridVerifierSchema.starts_with("JOT-HYBRID/8 "), "S2 budgets and schema compatibility");
     Bytes code;
@@ -7250,7 +7250,7 @@ void review_imports(const fs::path& dir, Expect expect) {
            diagnostic(mutate(demo, "Path, %plen, Out, %slen", "Path, %plen, Out"), "ir.cap_op"), "S2 capability arity");
     const auto module = [&](std::string_view from, std::string_view to) { return verify_ir(mutate(demo, from, to)).ok; };
     expect(module("max_depth=1", "max_depth=64") && !module("max_depth=1", "max_depth=65"), "S2 depth limit");
-    expect(module("max_stack_bytes=512", "max_stack_bytes=16384") && !module("max_stack_bytes=512", "max_stack_bytes=16385"), "S2 stack limit");
+    expect(module("max_stack_bytes=512", "max_stack_bytes=65536") && !module("max_stack_bytes=512", "max_stack_bytes=65537"), "S2 stack limit");
     expect(module("max_scratch=256", "max_scratch=4096") && !module("max_scratch=256", "max_scratch=4104"), "S2 scratch limit");
     expect(verify_ir(swap22("1099511627776")).ok && !verify_ir(swap22("1099511627777")).ok, "S2 while budget limit");
 }
@@ -13606,7 +13606,7 @@ void negative(const fs::path& dir) {
   }
   wave.return(N))",change(scalar_req,"V, 1","V, 8")),"local address in external region");
         check(accepted(dir,chain(7),stage1),"4.3 seven-frame chain");
-        reject(chain(8),"over 16384 byte chain");
+        reject(change(chain(32),"max_depth=8","max_depth=32"),"over 65536 byte chain");
         reject(many(13,12),"13 entry arguments");
         reject(many(12,13),"13 helper arguments");
         check(accepted(dir,declarations(40),stage1),"4.3 forty type declarations");
@@ -13622,7 +13622,7 @@ void negative(const fs::path& dir) {
     check(accepted(dir,declarations(64),false),"4.3 Stage 0 64 types");
     check(!accepted(dir,local(2,"%x:u64 = load.scalar<u64>(%s, 2)\n  wave.return(%x)"),false),"4.3 local OOB");
     check(!accepted(dir,change(rows(copy_fields),"array<f64,3>","array<f64, 3>"),false),"4.3 whitespace inside array");
-    put(dir/"stack43.jots",chain(8));
+    put(dir/"stack43.jots",change(chain(32),"max_depth=8","max_depth=32"));
     s1::run(dir/s3::compiler,{"stack43.jots","--verify"},8,"ERROR 8\n");
 }
 
@@ -16256,23 +16256,23 @@ void patterns(const fs::path& dir) {
 }
 
 void stack(const fs::path& dir,const Review& expect) {
-    const auto src = change(change(dispatch(),"max_stack_bytes=4096","max_stack_bytes=16384"),
-                            "proof.stack_bound(512)","proof.stack_bound(16384)");
+    const auto src = change(change(dispatch(),"max_stack_bytes=4096","max_stack_bytes=65536"),
+                            "proof.stack_bound(512)","proof.stack_bound(65536)");
     for (bool stage1 : {false,true}) {
         const auto test = [&](const std::string& source,bool ok,const char* why) {
             expect(phase43::accepted(dir,source,stage1,"stack46.jots")==ok,
                    std::format("4.6 Stage {} {}",int(stage1),why).c_str());
         };
-        test(src,true,"16 KiB bounds");
-        test(change(src,"stack_bound(16384)","stack_bound(16385)"),false,"helper over 16 KiB");
-        test(change(src,"stack_bound(16384)","stack_bound(1)"),false,"undersized non-leaf helper");
-        test(change(src,"max_stack_bytes=16384","max_stack_bytes=16385"),false,"graph over 16 KiB");
-        test(change(src,"max_stack_bytes=16384","max_stack_bytes=1"),false,"undersized call graph");
+        test(src,true,"64 KiB bounds");
+        test(change(src,"stack_bound(65536)","stack_bound(65537)"),false,"helper over 64 KiB");
+        test(change(src,"stack_bound(65536)","stack_bound(1)"),false,"undersized non-leaf helper");
+        test(change(src,"max_stack_bytes=65536","max_stack_bytes=65537"),false,"graph over 64 KiB");
+        test(change(src,"max_stack_bytes=65536","max_stack_bytes=1"),false,"undersized call graph");
     }
 }
 
 void diagnostics(const fs::path& dir,const Review& expect) {
-    const auto src = "@import \"lib/strconv.jots\"\n"+change(dispatch(),"proof.stack_bound(512)","proof.stack_bound(16385)");
+    const auto src = "@import \"lib/strconv.jots\"\n"+change(dispatch(),"proof.stack_bound(512)","proof.stack_bound(65537)");
     put(dir/"scope46.jots",src);
     const auto exe = phase42::root/"bin"/(s3::windows ? "jot.exe" : "jot");
     const auto [rc,err] = review_cli_json(dir,L"jot.exe verify scope46.jots --no-cache",exe,true);
@@ -21574,7 +21574,7 @@ void driver(const Run& q) {
     q.test(verified.contains("VERIFIED dot_f64") && verified.contains("tier3") && verified.contains("sha256_code="),"driver verify");
     q.test(run({"hybrid","--self-test"}).contains("self-test PASS"),"driver hybrid");
     run({"build",phase49b::kernel,"--format","elf-kernel","-o","os.elf"});
-    q.test(s3::digest(file25(q.dir/"os.elf"))=="66851ff99d039a0f83382496516afc112d7ceff23def3fb6b975742837b00a7a",
+    q.test(s3::digest(file25(q.dir/"os.elf"))=="f32b9941bbbe9a71e7287adbca14a19156a9b1fcfff535410fbd47e6569cac23",
            "driver jot_os_pure.elf SHA-256");
     run({"build",dot,"--arch","arm64","--format","elf-obj","-o","dot.o"});
     const auto arm=file25(q.dir/"dot.o");
@@ -21780,8 +21780,8 @@ void bootstrap(const Run& q) {
         const auto third=q.tool("jotc3",fmt);
         q.run(q.tool("jotc2"),{s3::source,third.string(),fmt});
         const auto hash=digest(file25(q.tool("jotc2",fmt)));
-        const auto fixed=fmt=="pe-exe" ? "6c5bdd2fd8aaa02c00570457460dfd2d5a905012be905f607788a6bc1dca3b41" :
-                                       "b3b1a5675e2012b19c7f1c1851b997fa2145e451db294537a70b9d301366feb6";
+        const auto fixed=fmt=="pe-exe" ? "a8ebe5230a4cd7e9e76ed4d2d8d029fdeefd818bc507c3a4caad94c5e638c669" :
+                                       "071ab648dbbc34fc681c2865dca62e978d08c4efd5198239886e17d1d694a05f";
         q.test(hash==digest(file25(third)),fmt+" jotc2 == jotc3");
         q.test(hash==fixed,fmt+" fixed point "+hash);
     }

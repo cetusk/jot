@@ -5,7 +5,7 @@
 @const bytes JK_TAB = hex(00000000000000000000000000000000000000000000000000000000000000000000000000000000ffff0000009baf00ffff00000093cf0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000680000f9030080fb030001f8030000f9030003fb0300c7fa030003fc03001120000011a000002021000028a100000421000002a100000121000001a10000fe210000ffa10000344300009c4000002e400000801f00000000000027000000000000000000000000000000ff0f00000000000000000d0a5b4a4f542d4f53204641554c54207665633d207269703d3078206372323d30785d0d0a0d0a5b4a4f542d4f535d20435055206c61636b73206c6f6e67206d6f64652c204e582c20464d41206f7220415658320d0a)
 @const bytes JK_TAB_FIX = hex(6400040000c000008400040000e0000022010400000000003201040000100000)
 @const bytes JK_STRIP = hex(dddab66233a2e643a7b35b85e4df9864f7d105576687d39617aebd0b636b0b6ee4ec0d8c45886151b4e2df2bf6c52c5ee64e958bf56541d5)
-@fn jk_free(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>) -> void {
+@fn jk_free(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(320)
   %n:u64 = load.scalar<u64>(Work, 64)
   %k0:u64 = const.u64(0)
@@ -53,7 +53,7 @@
   store.scalar(Work, 200056, %v)
   wave.return_void
 }
-@fn jk_import(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, off:u64) -> bool {
+@fn jk_import(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, off:u64) -> bool {
   proof.stack_bound(320)
   %t1:u64 = load.scalar<u64>(Work, 200056)
   %t2:bool = cmp.ne(%t1, 0)
@@ -69,7 +69,7 @@
   call.direct(st, Work, %at, %v)
   wave.return(%kern)
 }
-@fn jk_strip(Src:region_mut<u64, 524288>, at:u64) -> bool {
+@fn jk_strip(Src:region_mut<u64, 1048576>, at:u64) -> bool {
   proof.stack_bound(320)
   %k14695981039346656037:u64 = const.u64(14695981039346656037)
   %i:u64 = iadd(at, 1)
@@ -102,7 +102,7 @@
   }
   wave.return(%hit_2)
 }
-@fn jk_skip(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, at:u64, end:u64) -> bool {
+@fn jk_skip(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, at:u64, end:u64) -> bool {
   proof.stack_bound(448)
   %is0:bool = const.bool(false)
   %t1:u64 = load.scalar<u64>(Work, 2)
@@ -161,7 +161,7 @@
   }
   wave.return(%r_1)
 }
-@fn jk_line(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, at:u64, end:u64) -> void {
+@fn jk_line(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, at:u64, end:u64) -> void {
   proof.stack_bound(576)
   %c:bool = call.direct(jk_skip, Work, Src, at, end)
   wave.if (%c) {
@@ -169,7 +169,7 @@
   }
   wave.return_void
 }
-@fn jk_root(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, at:u64) -> u64 {
+@fn jk_root(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, at:u64) -> u64 {
   proof.stack_bound(1216)
   %t1:u64 = load.scalar<u64>(Work, 71)
   %k0:u64 = const.u64(0)
@@ -186,7 +186,7 @@
   }
   wave.return(%r_2)
 }
-@fn jk_begin(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn jk_begin(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(832)
   %t1:u64 = load.scalar<u64>(Work, 200051)
   %c:bool = cmp.ne(%t1, 0)
@@ -220,8 +220,8 @@
       %t6:u64 = bit.shl(%i, 2)
       %t7:u64 = iadd(3232, %t6)
       %t8:u64 = call.direct(ld, Work, %t7)
-      %t9:u64 = bit.and(%t8, 8191)
-      %t10:u64 = iadd(32768, %t9)
+      %t9:u64 = bit.and(%t8, 32767)
+      %t10:u64 = iadd(557056, %t9)
       %v_1:u64 = call.direct(ld, Work, %t10)
       call.direct(st, Work, %at, %v_1)
     }
@@ -231,7 +231,7 @@
   }
   wave.return_void
 }
-@fn jk_cert(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn jk_cert(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(832)
   store.scalar(Work, 6, 0)
   %k4840579407805697866:u64 = const.u64(4840579407805697866)
@@ -275,7 +275,7 @@
   call.direct(jb_keep_cert, Work)
   wave.return_void
 }
-@fn jk_fields(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, from_:u64) -> void {
+@fn jk_fields(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, from_:u64) -> void {
   proof.stack_bound(320)
   %clz_1:u64 = const.u64(0)
   %clo_1:bool = cmp.lt(from_, 197)
@@ -309,7 +309,7 @@
   }
   wave.return_void
 }
-@fn jk_caps(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn jk_caps(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(448)
   %caps:u64 = load.scalar<u64>(Work, 32)
   %is0:bool = const.bool(false)
@@ -345,7 +345,7 @@
   }
   wave.return_void
 }
-@fn jk_note(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn jk_note(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(832)
   %note:u64 = load.scalar<u64>(Work, 6)
   %k4:u64 = const.u64(4)
@@ -408,7 +408,7 @@
   store.scalar(Work, 3411, %v)
   wave.return_void
 }
-@fn jk_const(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn jk_const(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(448)
   wave.for %i = 0 to 16 step 1 unroll(1) {
     proof.terminates(steps = 16)
@@ -464,7 +464,7 @@
   }
   wave.return_void
 }
-@fn jk_layout(Work:region_mut<u64, 524288>) -> void {
+@fn jk_layout(Work:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(192)
   %n:u64 = load.scalar<u64>(Work, 35)
   %k0:u64 = const.u64(0)
@@ -572,7 +572,7 @@
   store.scalar(Work, 3423, %v_11)
   wave.return_void
 }
-@fn jk_ctx(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn jk_ctx(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(320)
   wave.for %i = 0 to 83 step 1 unroll(1) {
     proof.terminates(steps = 83)
@@ -670,7 +670,7 @@
   }
   wave.return_void
 }
-@fn jk_row(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, value:u64, to:u64) -> void {
+@fn jk_row(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, value:u64, to:u64) -> void {
   proof.stack_bound(320)
   %t1:u64 = bit.and(to, 4294967295)
   %t3:u64 = call.direct(or_32, %t1, value)
@@ -681,7 +681,7 @@
   call.direct(put_8, Work, Out, %t7)
   wave.return_void
 }
-@fn jk_leaf(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, from_:u64, flags:u64) -> void {
+@fn jk_leaf(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, from_:u64, flags:u64) -> void {
   proof.stack_bound(448)
   %at:u64 = bit.and(from_, 4294967295)
   %t1:u64 = bit.shr(from_, 32)
@@ -699,7 +699,7 @@
   call.direct(jk_row, Work, Out, %t5, %t11)
   wave.return_void
 }
-@fn jk_map(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn jk_map(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(576)
   %k9223372036854775808:u64 = const.u64(9223372036854775808)
   %t:u64 = load.scalar<u64>(Work, 3395)
@@ -785,7 +785,7 @@
   }
   wave.return_void
 }
-@fn jk_patch(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, base:u64, boot:bool) -> void {
+@fn jk_patch(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, base:u64, boot:bool) -> void {
   proof.stack_bound(320)
   %k40:u64 = const.u64(40)
   %k4:u64 = const.u64(4)
@@ -820,7 +820,7 @@
   }
   wave.return_void
 }
-@fn jk_tables(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn jk_tables(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(704)
   %t1:u64 = load.scalar<u64>(Work, 6)
   %k16:u64 = const.u64(16)
@@ -877,7 +877,7 @@
   call.direct(jk_patch, Work, Out, %tab, %is0)
   wave.return_void
 }
-@fn jk_text(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn jk_text(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(448)
   %boot:u64 = load.scalar<u64>(Work, 3408)
   %k0:u64 = const.u64(0)
@@ -930,7 +930,7 @@
   %ret:u64 = bit.shr(%t1, 32)
   wave.return(%ret)
 }
-@fn jk_names(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, names:u64) -> void {
+@fn jk_names(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, names:u64) -> void {
   proof.stack_bound(448)
   %regs:u64 = load.scalar<u64>(Work, 3427)
   %k1:u64 = const.u64(1)
@@ -1032,7 +1032,7 @@
   }
   wave.return_void
 }
-@fn jk_tail(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn jk_tail(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(576)
   %t1:u64 = load.scalar<u64>(Work, 6)
   %t2:u64 = call.direct(align_up_8, %t1)
@@ -1068,7 +1068,7 @@
   call.direct(jk_fields, Work, Out, %k88)
   wave.return_void
 }
-@fn jk_kernel(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn jk_kernel(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(960)
   wave.for %i = 0 to 48 step 1 unroll(1) {
     proof.terminates(steps = 48)
@@ -1135,7 +1135,7 @@
   }
   wave.return_void
 }
-@fn jk_image(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn jk_image(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(1600)
   %t1:u64 = load.scalar<u64>(Work, 200051)
   %c:bool = cmp.ne(%t1, 0)

@@ -5438,7 +5438,7 @@
   %c3:bool = cmp.eq(%t2, 256)
   %c4:bool = cmp.ne(islib, 1)
   %t5:u64 = load.scalar<u64>(W, 164)
-  %c6:bool = cmp.eq(%t5, 64)
+  %c6:bool = cmp.eq(%t5, 256)
   %c7:bool = bit.and(%c4, %c6)
   %c8:bool = bit.or(%c3, %c7)
   wave.if (%c8) {
@@ -5449,7 +5449,7 @@
       call.direct(jc_efrom_hdr, H, W, E, from, d)
       call.direct(jc_elit, W, E, 999, 9)
       %c14:bool = cmp.eq(islib, 1)
-      %t15:u64 = select.scalar(%c14, 256, 64)
+      %t15:u64 = select.scalar(%c14, 256, 256)
       call.direct(jc_edec, W, E, %t15)
       call.direct(jc_elit, W, E, 1637, 15)
     }

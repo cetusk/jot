@@ -7,7 +7,7 @@
 @const bytes DISPATCH_LINUX = hex(5355565741544155415641574881ec48000000488d1d000000008be9483bd30f8553060000488d8340010000483b43480f85420600008b8330010000483b83000200000f852f06000031c9488b44cb70483b84cb400100000f851a06000048ffc14881f9180000000f82ddffffff488d45ff4881f8070000000f87f90500004c8d1d00000000488bc5b9060000004881fd07000000480f44c1b9040000004881fd08000000480f44c1490fa343000f83c4050000488b8308020000493b43100f83b305000048ffc0488983080200004c8b63504c8b6b584c8b73604c8b7b684881fd010000000f84600000004881fd020000000f84e60000004881fd030000000f846a0100004881fd040000000f84640200004881fd050000000f849d0400004881fd060000000f84c70400004881fd070000000f84320500004881fd080000000f8447030000e92c050000498bfc498bf531d2e83a05000085c00f8417050000488b83100200004903c50f82070500004c8d1d00000000493b43180f87f6040000bd010000004d8bf44d8bfd4d85ff0f843a000000b801000000488bfd498bf6498bd70f054881f8fcffffff0f84daffffff4885c00f8ebc040000493bc70f87b30400004c03f04c2bf8e9bdffffff4c01ab10020000498bc5e9a0040000498bfc498bf5ba01000000e8a404000085c00f8481040000488b83100200004903c50f82710400004c8d1d00000000493b43180f876004000031ed4d8bf44d8bfd4531e44d85ff0f843500000031c0488bfd498bf6498bd70f054881f8fcffffff0f84ddffffff4885c00f88290400000f840c000000493bc70f871a0400004c03e04c01a310020000498bc4e90f040000498bfc498bf531d2e81604000085c00f84f3030000498bfe498bf7ba01000000e8fe03000085c00f84db030000488b83100200004903c70f82cb0300004c8d1d00000000493b43180f87ba030000e898040000e8dd040000b80101000048c7c79cffffff488db340060000ba000908004531d20f054881f8fcffffff0f84d6ffffff4885c00f887d030000488be8e8e50600004531e44d85ff0f844000000031c0488bfd498bf6498bd70f054881f8fcffffff0f84ddffffff4885c00f88360000000f8417000000493bc70f87270000004c03e04c03f04c2bf8e9b7ffffffb803000000488bfd0f054c01a310020000498bc4e917030000b803000000488bfd0f05e901030000498bfc498bf531d2e80f03000085c00f84ec020000498bfe498bf731d2e8fa02000085c00f84d7020000488b83100200004903c70f82c70200004c8d1d00000000493b43180f87b6020000e894030000e8d9030000b80101000048c7c79cffffff488db340060000ba410b080041baa40100000f054881f8fcffffff0f84d3ffffff4885c00f8876020000488be8e8de0500004d8be74d85ff0f843a000000b801000000488bfd498bf6498bd70f054881f8fcffffff0f84daffffff4885c00f8e43000000493bc70f873a0000004c03f04c2bf8e9bdffffffb803000000488bfd0f054881f8fcffffff0f84090000004885c00f88080200004c01a310020000498bc4e900020000b803000000488bfd0f05e9ea010000498bfc498bf531d2e8f801000085c00f84d5010000498bfe498bf731d2e8e301000085c00f84c0010000488b83100200004903c70f82b00100004c8d1d00000000493b43180f879f010000e87d020000e8c2020000b80101000048c7c79cffffff488db340060000ba410b080041baed0100000f054881f8fcffffff0f84d3ffffff4885c00f885f010000488be8e8c70400004d8be74d85ff0f843a000000b801000000488bfd498bf6498bd70f054881f8fcffffff0f84daffffff4885c00f8e5b000000493bc70f87520000004c03f04c2bf8e9bdffffffb85b000000488bfdbeed0100000f054885c00f852f000000b803000000488bfd0f054881f8fcffffff0f84090000004885c00f88d90000004c01a310020000498bc4e9d1000000b803000000488bfd0f05e9bb000000b8e4000000bf01000000488db3200600000f054885c00f859f000000488b8320060000b900ca9a3b48f7e148038328060000e98b000000498bfd498bf6ba01000000e88f00000085c00f846c0000004c3ba3180200000f835f0000004e8bbce320040000498bef4d3bf7490f42ee488b83100200004803c50f823d0000004c8d1d00000000493b43180f872c0000004801ab100200004a8bb4e320020000498bfd488bcdfcf3a4498bc7e913000000488b8318020000e90700000048c7c0ffffffff4881c448000000415f415e415d415c5f5e5d5bc34885f60f84b60000004c8bc74c03c60f82b000000031c9483b8b000200000f83440000004c8d4c49004e8d8ccb400100004d8b5100493bfa0f82220000004d0351084d3bc20f871500000085d20f846c000000498b41104885c00f855f00000048ffc1e9afffffff85d20f85240000004c8d0d00000000493bf90f82140000004c8d15000000004d034a004d3bc10f862b000000488d8424c8000000483bf80f8220000000483bbb380600000f82130000004c3b83300600000f8706000000b801000000c331c0c3498d45ff4881f8ff0f00000f872d00000031c9410fb6440c0085c00f841d00000088840b4006000048ffc1493bcd0f82dfffffff31c088840b40060000c34881c408000000e9d3feffff488db3400600000fb646004881f82f0000000f84120000004881f85c0000000f8405000000e9410000000fb646014881f82f0000000f84120000004881f85c0000000f8405000000e91e0000000fb646024881f82e0000000f84d90100004881f83f0000000f84cc0100004531c031c90fb6460085c00f84870000004881f82f0000000f847a0000004881f85c0000000f846d0000004881f83a0000000f84600000004881f82e0000000f845300000048ffc64881f8200000000f843900000085c90f840d00000049c1e0084981c82000000031c9488d509f4881fa190000000f87070000004881e82000000049c1e0084c0bc0e977ffffffb901000000e96dffffffba4e4f43004c3bc20f8426010000ba4e5250004c3bc20f8418010000ba585541004c3bc20f840a010000ba4c554e004c3bc20f84fc00000048ba244e494e4f4300004c3bc20f84e900000048ba2454554f4e4f43004c3bc20f84d600000048ba244b434f4c4300004c3bc20f84c3000000498bd048c1ea084881fa4d4f43000f84670000004881fa54504c000f845a0000004881fac24d4f430f844d0000004881fac254504c0f84400000000fb6460085c00f847b00000048ffc64881f82f0000000f841f0000004881f85c0000000f84120000004881f83a0000000f8405000000e9c5ffffffe97cfeffff498bc04881e0ff000000488d50d04881fa090000000f862d0000004881f8b90000000f84200000004881f8b20000000f84130000004881f8b30000000f8406000000e979ffffffc34881c408000000e990fcffffb805000000488bfd488db3400600000f054885c00f851b0000008b83580600004881e000f000004881f8008000000f8501000000c34881c408000000b803000000488bfd0f05e945fcffffcccccccccc)
 @const bytes DISPATCH_LINUX_FIX = hex(1600010000000000820000000000000074010000000000000a02000000000000b002000000000000b403000000000000cb040000000000003e0600000000000006070000400100001607000028010000)
 
-@fn use_add(Work:region_mut<u64, 524288>, x:u64, d:u64) -> void {
+@fn use_add(Work:region_mut<u64, 1048576>, x:u64, d:u64) -> void {
   proof.stack_bound(320)
   %a:u64 = call.direct(fa, x)
   %b:u64 = call.direct(fb, x)
@@ -39,7 +39,7 @@
   }
   wave.return_void
 }
-@fn cg_prune(Work:region_mut<u64, 524288>) -> u64 {
+@fn cg_prune(Work:region_mut<u64, 1048576>) -> u64 {
   proof.stack_bound(448)
   %t1:u64 = call.direct(nl_1, Work)
   %t2:u64 = bit.shr(%t1, 12)
@@ -104,7 +104,7 @@
   }
   wave.return(%n_3)
 }
-@fn cg_clean(Work:region_mut<u64, 524288>) -> void {
+@fn cg_clean(Work:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(576)
   %k1:u64 = const.u64(1)
   wave.while iter(%n = %k1) -> (%n_end) {
@@ -116,7 +116,7 @@
   }
   wave.return_void
 }
-@fn cg_uses(Work:region_mut<u64, 524288>) -> void {
+@fn cg_uses(Work:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(704)
   %k1:u64 = const.u64(1)
   %t1:u64 = call.direct(nl_1, Work)
@@ -134,7 +134,7 @@
   call.direct(cg_clean, Work)
   wave.return_void
 }
-@fn chained(Work:region_mut<u64, 524288>, id:u64) -> bool {
+@fn chained(Work:region_mut<u64, 1048576>, id:u64) -> bool {
   proof.stack_bound(320)
   %t1:u64 = call.direct(nx, Work, id)
   %c:u64 = call.direct(fc, %t1)
@@ -159,7 +159,7 @@
   %ret:bool = bit.and(%t18, %t21)
   wave.return(%ret)
 }
-@fn even_stop(Work:region_mut<u64, 524288>, stop:u64, step:u64) -> bool {
+@fn even_stop(Work:region_mut<u64, 1048576>, stop:u64, step:u64) -> bool {
   proof.stack_bound(320)
   %x:u64 = call.direct(nx, Work, stop)
   %t1:u64 = call.direct(fb, %x)
@@ -182,7 +182,7 @@
   %ret:bool = bit.or(%t9, %t14)
   wave.return(%ret)
 }
-@fn idle_rest(Work:region_mut<u64, 524288>, pre:u64) -> u64 {
+@fn idle_rest(Work:region_mut<u64, 1048576>, pre:u64) -> u64 {
   proof.stack_bound(448)
   %loop:u64 = call.direct(ny, Work, pre)
   %t1:u64 = call.direct(op_at, Work, pre)
@@ -247,7 +247,7 @@
   }
   wave.return(%r_1)
 }
-@fn value_count(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> u64 {
+@fn value_count(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> u64 {
   proof.stack_bound(576)
   wave.for %k = 0 to 32 step 1 unroll(1) {
     proof.terminates(steps = 32)
@@ -347,7 +347,7 @@
   }
   wave.return(%n_3)
 }
-@fn unroll_undo(Work:region_mut<u64, 524288>, pre:u64) -> void {
+@fn unroll_undo(Work:region_mut<u64, 1048576>, pre:u64) -> void {
   proof.stack_bound(704)
   %loop:u64 = call.direct(ny, Work, pre)
   %t1:u64 = call.direct(ny, Work, %loop)
@@ -413,7 +413,7 @@
   call.direct(cg_clean, Work)
   wave.return_void
 }
-@fn cg_trim(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn cg_trim(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(832)
   %t1:u64 = call.direct(value_count, Work, Out)
   %go:bool = cmp.gt(%t1, 480)
@@ -486,7 +486,7 @@
   call.direct(cg_clean, Work)
   wave.return_void
 }
-@fn affine_row(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, loop:u64, id:u64) -> u64 {
+@fn affine_row(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, loop:u64, id:u64) -> u64 {
   proof.stack_bound(448)
   %t1:u64 = bit.and(id, 2047)
   %t2:u64 = iadd(124928, %t1)
@@ -528,7 +528,7 @@
   }
   wave.return(%r_5)
 }
-@fn affine_node(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, loop:u64, id:u64) -> u64 {
+@fn affine_node(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, loop:u64, id:u64) -> u64 {
   proof.stack_bound(576)
   %x:u64 = call.direct(nx, Work, id)
   %op:u64 = bit.and(%x, 61695)
@@ -602,7 +602,7 @@
   }
   wave.return(%r_1)
 }
-@fn moves(Out:region_mut<u64, 524288>, id:u64) -> bool {
+@fn moves(Out:region_mut<u64, 1048576>, id:u64) -> bool {
   proof.stack_bound(192)
   %t1:u64 = bit.and(id, 2047)
   %t2:u64 = iadd(124928, %t1)
@@ -611,7 +611,7 @@
   %ret:bool = cmp.ne(%t4, 0)
   wave.return(%ret)
 }
-@fn cursor_key(Out:region_mut<u64, 524288>, y:u64) -> u64 {
+@fn cursor_key(Out:region_mut<u64, 1048576>, y:u64) -> u64 {
   proof.stack_bound(192)
   %t1:u64 = call.direct(fb, y)
   %t2:u64 = bit.and(%t1, 2047)
@@ -630,7 +630,7 @@
   %ret:u64 = bit.or(%t12, %t15)
   wave.return(%ret)
 }
-@fn cursor_fit(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, loop:u64) -> bool {
+@fn cursor_fit(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, loop:u64) -> bool {
   proof.stack_bound(704)
   %x:u64 = call.direct(nx, Work, loop)
   %info:u64 = call.direct(ny, Work, loop)
@@ -768,7 +768,7 @@
   %ret:bool = bit.and(%t61, %t71)
   wave.return(%ret)
 }
-@fn cursor_new(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, loop:u64, key:u64) -> void {
+@fn cursor_new(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, loop:u64, key:u64) -> void {
   proof.stack_bound(832)
   %t1:u64 = call.direct(ny, Work, loop)
   %t2:u64 = bit.shr(%t1, 40)
@@ -881,7 +881,7 @@
   store.scalar(Work, 148, %v_4)
   wave.return_void
 }
-@fn cursor_sink(Work:region_mut<u64, 524288>, loop:u64) -> void {
+@fn cursor_sink(Work:region_mut<u64, 1048576>, loop:u64) -> void {
   proof.stack_bound(448)
   %t1:u64 = call.direct(ny, Work, loop)
   %t2:u64 = bit.shr(%t1, 40)
@@ -1018,7 +1018,7 @@
   }
   wave.return_void
 }
-@fn cursor_loop(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, loop:u64) -> void {
+@fn cursor_loop(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, loop:u64) -> void {
   proof.stack_bound(960)
   %info:u64 = call.direct(ny, Work, loop)
   %t1:u64 = bit.shr(%info, 40)
@@ -1135,7 +1135,7 @@
   store.scalar(Work, 145, 1)
   wave.return_void
 }
-@fn cg_cursors(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn cg_cursors(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(1088)
   %values:u64 = call.direct(value_count, Work, Out)
   %is0:bool = const.bool(false)
@@ -1194,7 +1194,7 @@
   }
   wave.return_void
 }
-@fn local_id(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> u64 {
+@fn local_id(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> u64 {
   proof.stack_bound(320)
   %k:u64 = call.direct(vreg_at, Work, id)
   %x:u64 = call.direct(nx, Work, id)
@@ -1228,7 +1228,7 @@
   }
   wave.return(%k_2)
 }
-@fn cg_record(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn cg_record(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(448)
   %k1:u64 = const.u64(1)
   %t1:u64 = call.direct(nl_1, Work)
@@ -1372,14 +1372,14 @@
   }
   wave.return_void
 }
-@fn cu_add(Work:region_mut<u64, 524288>, id:u64) -> void {
+@fn cu_add(Work:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(320)
   %t1:u64 = call.direct(na, Work, id)
   %t2:u64 = iadd(%t1, 4096)
   call.direct(set_a, Work, id, %t2)
   wave.return_void
 }
-@fn cg_fuse(Work:region_mut<u64, 524288>) -> void {
+@fn cg_fuse(Work:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(704)
   %t1:u64 = call.direct(nl_1, Work)
   %t2:u64 = bit.shr(%t1, 12)
@@ -1457,7 +1457,7 @@
   }
   wave.return_void
 }
-@fn cg_carry(Work:region_mut<u64, 524288>) -> void {
+@fn cg_carry(Work:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(320)
   %t1:u64 = call.direct(nl_1, Work)
   %id:u64 = bit.and(%t1, 4095)
@@ -1511,7 +1511,7 @@
   }
   wave.return_void
 }
-@fn small_range(Work:region_mut<u64, 524288>, id:u64) -> bool {
+@fn small_range(Work:region_mut<u64, 1048576>, id:u64) -> bool {
   proof.stack_bound(320)
   %x:u64 = call.direct(nx, Work, id)
   %b:u64 = call.direct(fb, %x)
@@ -1543,7 +1543,7 @@
   %ret:bool = bit.and(%t17, %t21)
   wave.return(%ret)
 }
-@fn cg_ranges(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn cg_ranges(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(704)
   %k1:u64 = const.u64(1)
   %t1:u64 = call.direct(nl_1, Work)
@@ -1630,7 +1630,7 @@
   }
   wave.return_void
 }
-@fn compare_fuse(Work:region_mut<u64, 524288>, id:u64, load:u64) -> bool {
+@fn compare_fuse(Work:region_mut<u64, 1048576>, id:u64, load:u64) -> bool {
   proof.stack_bound(320)
   %x:u64 = call.direct(nx, Work, load)
   %t1:u64 = bit.shr(%x, 8)
@@ -1689,7 +1689,7 @@
   }
   wave.return(%good_3)
 }
-@fn cg_memory(Work:region_mut<u64, 524288>) -> void {
+@fn cg_memory(Work:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(448)
   %t1:u64 = call.direct(nl_1, Work)
   %id:u64 = bit.and(%t1, 4095)
@@ -1741,7 +1741,7 @@
   }
   wave.return_void
 }
-@fn new_vreg(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn new_vreg(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(448)
   %a:u64 = call.direct(na, Work, id)
   %t1:u64 = bit.shr(%a, 24)
@@ -1816,7 +1816,7 @@
   %ret:bool = bit.or(%t21, %t24)
   wave.return(%ret)
 }
-@fn keep_const(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, pre:u64, k:u64) -> u64 {
+@fn keep_const(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, pre:u64, k:u64) -> u64 {
   proof.stack_bound(576)
   %n:u64 = load.scalar<u64>(Work, 400)
   %k0:u64 = const.u64(0)
@@ -1865,7 +1865,7 @@
   }
   wave.return(%r_4)
 }
-@fn fix_const(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64, at:u64) -> void {
+@fn fix_const(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64, at:u64) -> void {
   proof.stack_bound(704)
   %t1:u64 = imul(at, 12)
   %sh:u64 = iadd(16, %t1)
@@ -1912,7 +1912,7 @@
   }
   wave.return_void
 }
-@fn cg_number(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn cg_number(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(832)
   store.scalar(Work, 400, 0)
   store.scalar(Work, 157, 0)
@@ -2024,7 +2024,7 @@
   }
   wave.return_void
 }
-@fn heat(Work:region_mut<u64, 524288>, d:u64) -> u64 {
+@fn heat(Work:region_mut<u64, 1048576>, d:u64) -> u64 {
   proof.stack_bound(64)
   %skip:u64 = load.scalar<u64>(Work, 143)
   %t1:bool = cmp.gt(d, %skip)
@@ -2078,7 +2078,7 @@
   %ret:u64 = select.scalar(%t26, %k4, %t29)
   wave.return(%ret)
 }
-@fn live_use(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64, w:u64) -> void {
+@fn live_use(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64, w:u64) -> void {
   proof.stack_bound(320)
   %t1:u64 = bit.shr(w, 32)
   %t2:u64 = bit.and(%t1, 255)
@@ -2149,7 +2149,7 @@
   }
   wave.return_void
 }
-@fn edges(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, v:u64) -> void {
+@fn edges(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, v:u64) -> void {
   proof.stack_bound(192)
   %own:u64 = bit.shr(v, 6)
   %t1:u64 = bit.and(v, 63)
@@ -2209,7 +2209,7 @@
   }
   wave.return_void
 }
-@fn live_kill(Out:region_mut<u64, 524288>, v:u64) -> void {
+@fn live_kill(Out:region_mut<u64, 1048576>, v:u64) -> void {
   proof.stack_bound(192)
   %t1:u64 = bit.shr(v, 6)
   %at:u64 = iadd(466944, %t1)
@@ -2222,7 +2222,7 @@
   call.direct(st, Out, %at, %v_1)
   wave.return_void
 }
-@fn live_def(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64, w:u64) -> void {
+@fn live_def(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64, w:u64) -> void {
   proof.stack_bound(320)
   %v:u64 = call.direct(vreg_at, Work, id)
   %c:bool = cmp.ne(%v, 0)
@@ -2239,7 +2239,7 @@
   }
   wave.return_void
 }
-@fn forbid(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, mask:u64) -> void {
+@fn forbid(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, mask:u64) -> void {
   proof.stack_bound(192)
   %t1:u64 = load.scalar<u64>(Work, 157)
   %t2:u64 = iadd(%t1, 63)
@@ -2283,7 +2283,7 @@
   }
   wave.return_void
 }
-@fn mark_bits(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64, bits:u64) -> void {
+@fn mark_bits(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64, bits:u64) -> void {
   proof.stack_bound(320)
   %v:u64 = call.direct(vreg_at, Work, id)
   %c:bool = cmp.ne(%v, 0)
@@ -2296,7 +2296,7 @@
   }
   wave.return_void
 }
-@fn live_copy(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, last:u64) -> u64 {
+@fn live_copy(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, last:u64) -> u64 {
   proof.stack_bound(448)
   wave.while iter(%id = last) -> (%id_2) {
     proof.terminates(max_steps = 4194304)
@@ -2410,7 +2410,7 @@
   }
   wave.return(%id_2)
 }
-@fn set_save(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, part:u64) -> void {
+@fn set_save(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, part:u64) -> void {
   proof.stack_bound(192)
   %t1:u64 = load.scalar<u64>(Work, 175)
   %t2:u64 = imul(32, %t1)
@@ -2427,7 +2427,7 @@
   }
   wave.return_void
 }
-@fn set_load(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, part:u64, keep:u64) -> void {
+@fn set_load(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, part:u64, keep:u64) -> void {
   proof.stack_bound(192)
   %t1:u64 = load.scalar<u64>(Work, 175)
   %t2:u64 = imul(32, %t1)
@@ -2447,7 +2447,7 @@
   }
   wave.return_void
 }
-@fn live_outer(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64, depth:u64) -> void {
+@fn live_outer(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64, depth:u64) -> void {
   proof.stack_bound(448)
   %t1:u64 = call.direct(nx, Work, id)
   %x:u64 = bit.and(%t1, 255)
@@ -2463,7 +2463,7 @@
   }
   wave.return_void
 }
-@fn live_loop(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, end:u64) -> void {
+@fn live_loop(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, end:u64) -> void {
   proof.stack_bound(576)
   %loop:u64 = call.direct(ny, Work, end)
   %t1:u64 = call.direct(depth_at, Work, %loop)
@@ -2488,7 +2488,7 @@
   }
   wave.return_void
 }
-@fn live_control(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn live_control(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(704)
   %x:u64 = call.direct(nx, Work, id)
   %op:u64 = bit.and(%x, 255)
@@ -2626,7 +2626,7 @@
   }
   wave.return_void
 }
-@fn live_value(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn live_value(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(448)
   %x:u64 = call.direct(nx, Work, id)
   %op:u64 = bit.and(%x, 255)
@@ -2784,7 +2784,7 @@
   call.direct(live_use, Work, Out, %e, %t66)
   wave.return_void
 }
-@fn cg_live(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn cg_live(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(832)
   %t1:u64 = load.scalar<u64>(Work, 157)
   %n:u64 = bit.shl(%t1, 4)
@@ -2844,7 +2844,7 @@
   }
   wave.return_void
 }
-@fn rep(Out:region_mut<u64, 524288>, v:u64) -> u64 {
+@fn rep(Out:region_mut<u64, 1048576>, v:u64) -> u64 {
   proof.stack_bound(192)
   %t1:u64 = iadd(461824, v)
   %t2:u64 = call.direct(ld, Out, %t1)
@@ -2860,7 +2860,7 @@
   }
   wave.return(%r_1)
 }
-@fn merge(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, a:u64, b:u64) -> void {
+@fn merge(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, a:u64, b:u64) -> void {
   proof.stack_bound(320)
   %u:u64 = call.direct(rep, Out, a)
   %v:u64 = call.direct(rep, Out, b)
@@ -2944,7 +2944,7 @@
   }
   wave.return_void
 }
-@fn cg_merge(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn cg_merge(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(448)
   %k7:u64 = const.u64(7)
   wave.while iter(%d = %k7) -> (%d_end) {
@@ -2988,7 +2988,7 @@
   }
   wave.return_void
 }
-@fn choose(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, v:u64, free:u64) -> u64 {
+@fn choose(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, v:u64, free:u64) -> u64 {
   proof.stack_bound(320)
   %t1:u64 = iadd(461824, v)
   %t2:u64 = call.direct(ld, Out, %t1)
@@ -3039,7 +3039,7 @@
   %ret:u64 = bit.ctz(%pick_2)
   wave.return(%ret)
 }
-@fn pool_of(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, v:u64) -> u64 {
+@fn pool_of(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, v:u64) -> u64 {
   proof.stack_bound(192)
   %t1:u64 = iadd(461824, v)
   %t2:u64 = call.direct(ld, Out, %t1)
@@ -3050,7 +3050,7 @@
   %ret:u64 = select.scalar(%t4, %t5, %t6)
   wave.return(%ret)
 }
-@fn color_one(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, v:u64, evict:u64) -> void {
+@fn color_one(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, v:u64, evict:u64) -> void {
   proof.stack_bound(448)
   wave.for %i = 0 to 16 step 1 unroll(1) {
     proof.terminates(steps = 16)
@@ -3200,7 +3200,7 @@
   call.direct(st, Out, %at_5, %v_3)
   wave.return_void
 }
-@fn color_all(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, again:u64) -> u64 {
+@fn color_all(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, again:u64) -> u64 {
   proof.stack_bound(576)
   store.scalar(Work, 131, 0)
   %k1:u64 = const.u64(1)
@@ -3267,7 +3267,7 @@
   }
   wave.return(%spilled_4)
 }
-@fn pick_slot(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, v:u64) -> u64 {
+@fn pick_slot(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, v:u64) -> u64 {
   proof.stack_bound(192)
   wave.for %i = 0 to 8 step 1 unroll(1) {
     proof.terminates(steps = 8)
@@ -3352,7 +3352,7 @@
   }
   wave.return(%r_2)
 }
-@fn zero_moved(Work:region_mut<u64, 524288>, id:u64) -> bool {
+@fn zero_moved(Work:region_mut<u64, 1048576>, id:u64) -> bool {
   proof.stack_bound(320)
   %is1:bool = const.bool(true)
   %t1:u64 = call.direct(nl_1, Work)
@@ -3384,7 +3384,7 @@
   }
   wave.return(%good_2)
 }
-@fn copied(Work:region_mut<u64, 524288>, id:u64) -> bool {
+@fn copied(Work:region_mut<u64, 1048576>, id:u64) -> bool {
   proof.stack_bound(320)
   %t1:u64 = call.direct(nl_1, Work)
   %n:u64 = bit.and(%t1, 4095)
@@ -3406,7 +3406,7 @@
   }
   wave.return(%r_2)
 }
-@fn in_frame(Work:region_mut<u64, 524288>, id:u64) -> bool {
+@fn in_frame(Work:region_mut<u64, 1048576>, id:u64) -> bool {
   proof.stack_bound(448)
   %op:u64 = call.direct(op_at, Work, id)
   %k:u64 = call.direct(ny, Work, id)
@@ -3450,7 +3450,7 @@
   }
   wave.return(%r_4)
 }
-@fn cg_place(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn cg_place(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(576)
   wave.for %k = 0 to 4 step 1 unroll(1) {
     proof.terminates(steps = 4)
@@ -3540,7 +3540,7 @@
   store.scalar(Work, 181, %v_7)
   wave.return_void
 }
-@fn weight(Out:region_mut<u64, 524288>, v:u64) -> u64 {
+@fn weight(Out:region_mut<u64, 1048576>, v:u64) -> u64 {
   proof.stack_bound(192)
   %t1:u64 = iadd(460800, v)
   %t2:u64 = call.direct(ld, Out, %t1)
@@ -3555,7 +3555,7 @@
   %ret:u64 = bit.shl(%t3, %t8)
   wave.return(%ret)
 }
-@fn color_try(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, how:u64) -> u64 {
+@fn color_try(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, how:u64) -> u64 {
   proof.stack_bound(704)
   %k0:u64 = const.u64(0)
   wave.while iter(%v = %k0) -> (%v_end) {
@@ -3629,7 +3629,7 @@
   }
   wave.return(%sum_2)
 }
-@fn in_memory(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> bool {
+@fn in_memory(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> bool {
   proof.stack_bound(320)
   %v:u64 = call.direct(vreg_at, Work, id)
   %c:bool = cmp.ne(%v, 0)
@@ -3649,7 +3649,7 @@
   %ret:bool = cmp.eq(%t5, 4095)
   wave.return(%ret)
 }
-@fn hand_free(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> bool {
+@fn hand_free(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> bool {
   proof.stack_bound(448)
   %is1:bool = const.bool(true)
   %t1:u64 = call.direct(nl_1, Work)
@@ -3737,7 +3737,7 @@
   }
   wave.return(%free_6)
 }
-@fn is_wide(Work:region_mut<u64, 524288>, id:u64) -> bool {
+@fn is_wide(Work:region_mut<u64, 1048576>, id:u64) -> bool {
   proof.stack_bound(320)
   %t1:bool = call.direct(is_const, Work, id)
   %t2:u64 = call.direct(op_at, Work, id)
@@ -3749,7 +3749,7 @@
   %ret:bool = bit.and(%t4, %t7)
   wave.return(%ret)
 }
-@fn x_free(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> bool {
+@fn x_free(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> bool {
   proof.stack_bound(448)
   %is1:bool = const.bool(true)
   %t1:u64 = call.direct(nl_1, Work)
@@ -3811,7 +3811,7 @@
   }
   wave.return(%free_5)
 }
-@fn cg_color(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn cg_color(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(832)
   call.direct(cg_merge, Work, Out)
   %k0:u64 = const.u64(0)
@@ -3906,7 +3906,7 @@
   %ret:u64 = call.direct(or_16, %t2, %t3)
   wave.return(%ret)
 }
-@fn truth(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> u64 {
+@fn truth(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> u64 {
   proof.stack_bound(320)
   %x:u64 = call.direct(nx, Work, id)
   %op:u64 = bit.and(%x, 255)
@@ -3970,7 +3970,7 @@
   %m:u64 = select.scalar(%t1, %k43690, %t5)
   wave.return(%m)
 }
-@fn thread_leaves(Work:region_mut<u64, 524288>, root:u64) -> u64 {
+@fn thread_leaves(Work:region_mut<u64, 1048576>, root:u64) -> u64 {
   proof.stack_bound(320)
   store.scalar(Work, 49152, root)
   %k0:u64 = const.u64(0)
@@ -4021,7 +4021,7 @@
   }
   wave.return(%n_3)
 }
-@fn same_as(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, w:u64) -> u64 {
+@fn same_as(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, w:u64) -> u64 {
   proof.stack_bound(320)
   %n:u64 = load.scalar<u64>(Work, 324)
   %t1:u64 = bit.and(w, 12031)
@@ -4062,7 +4062,7 @@
   }
   wave.return(%r_2)
 }
-@fn thread_twin(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64, cond:u64) -> u64 {
+@fn thread_twin(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64, cond:u64) -> u64 {
   proof.stack_bound(448)
   %x:u64 = call.direct(nx, Work, id)
   %op:u64 = bit.and(%x, 255)
@@ -4138,7 +4138,7 @@
   %ret:u64 = bit.or(%r_4, %t45)
   wave.return(%ret)
 }
-@fn count_uses(Work:region_mut<u64, 524288>, from_:u64, to:u64, id:u64) -> u64 {
+@fn count_uses(Work:region_mut<u64, 1048576>, from_:u64, to:u64, id:u64) -> u64 {
   proof.stack_bound(320)
   %k0:u64 = const.u64(0)
   wave.while iter(%from__1 = from_, %n = %k0) -> (%from__end, %n_2) {
@@ -4168,7 +4168,7 @@
   }
   wave.return(%n_2)
 }
-@fn thread_needs(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, ifn:u64, skip:u64) -> u64 {
+@fn thread_needs(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, ifn:u64, skip:u64) -> u64 {
   proof.stack_bound(448)
   %first:u64 = load.scalar<u64>(Work, 325)
   wave.while iter(%id = %first) -> (%id_2) {
@@ -4246,7 +4246,7 @@
   }
   wave.return(%r_2)
 }
-@fn calm_to(Work:region_mut<u64, 524288>, id:u64) -> u64 {
+@fn calm_to(Work:region_mut<u64, 1048576>, id:u64) -> u64 {
   proof.stack_bound(320)
   %k0:u64 = const.u64(0)
   wave.while iter(%id_1 = id, %n = %k0) -> (%id_3, %n_end) {
@@ -4265,7 +4265,7 @@
   }
   wave.return(%id_3)
 }
-@fn cg_thread(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, cond:u64) -> void {
+@fn cg_thread(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, cond:u64) -> void {
   proof.stack_bound(576)
   %loop:u64 = call.direct(ny, Work, cond)
   %t1:u64 = call.direct(nx, Work, cond)
@@ -4418,7 +4418,7 @@
   }
   wave.return_void
 }
-@fn cg_threads(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn cg_threads(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(704)
   store.scalar(Work, 140, 0)
   %t1:u64 = call.direct(nl_1, Work)
@@ -4438,7 +4438,7 @@
   }
   wave.return_void
 }
-@fn thread_of(Work:region_mut<u64, 524288>, id:u64, sh:u64) -> u64 {
+@fn thread_of(Work:region_mut<u64, 1048576>, id:u64, sh:u64) -> u64 {
   proof.stack_bound(192)
   %k0:u64 = const.u64(0)
   wave.while iter(%k = %k0, %r = %k0) -> (%k_end, %r_2) {
@@ -4458,7 +4458,7 @@
   }
   wave.return(%r_2)
 }
-@fn thread_exit(Work:region_mut<u64, 524288>, cases:u64) -> u64 {
+@fn thread_exit(Work:region_mut<u64, 1048576>, cases:u64) -> u64 {
   proof.stack_bound(192)
   %at:u64 = load.scalar<u64>(Work, 141)
   %t1:bool = cmp.ne(%at, 0)
@@ -4508,7 +4508,7 @@
   }
   wave.return(%r_2)
 }
-@fn ub_of(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> u64 {
+@fn ub_of(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> u64 {
   proof.stack_bound(320)
   %w:u64 = call.direct(width_at, Work, id)
   %t1:u64 = bit.and(id, 2047)
@@ -4531,7 +4531,7 @@
   %ret:u64 = select.scalar(%t8, %t11, %r_1)
   wave.return(%ret)
 }
-@fn trip_sel(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> u64 {
+@fn trip_sel(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> u64 {
   proof.stack_bound(448)
   %x:u64 = call.direct(nx, Work, id)
   %t1:u64 = call.direct(fa, %x)
@@ -4632,7 +4632,7 @@
   }
   wave.return(%r_2)
 }
-@fn trip_value(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> u64 {
+@fn trip_value(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> u64 {
   proof.stack_bound(576)
   %x:u64 = call.direct(nx, Work, id)
   %op:u64 = bit.and(%x, 255)
@@ -4760,7 +4760,7 @@
   %ret:u64 = select.scalar(%wraps, %k0_5, %r_12)
   wave.return(%ret)
 }
-@fn trip_loop(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, loop:u64) -> void {
+@fn trip_loop(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, loop:u64) -> void {
   proof.stack_bound(448)
   %x:u64 = call.direct(nx, Work, loop)
   %a:u64 = call.direct(fa, %x)
@@ -4828,7 +4828,7 @@
   store.scalar(Work, 506, %v_4)
   wave.return_void
 }
-@fn cg_trips(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn cg_trips(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(704)
   %v:u64 = load.scalar<u64>(Work, 506)
   store.scalar(Work, 507, %v)
@@ -4893,7 +4893,7 @@
   }
   wave.return_void
 }
-@fn trip_mark(Work:region_mut<u64, 524288>, loop:u64) -> void {
+@fn trip_mark(Work:region_mut<u64, 1048576>, loop:u64) -> void {
   proof.stack_bound(192)
   %k:u64 = load.scalar<u64>(Work, 507)
   wave.while iter(%k_1 = %k) -> (%k_end) {
@@ -4922,7 +4922,7 @@
   }
   wave.return_void
 }
-@fn is_x(Work:region_mut<u64, 524288>, id:u64) -> bool {
+@fn is_x(Work:region_mut<u64, 1048576>, id:u64) -> bool {
   proof.stack_bound(320)
   %x:u64 = call.direct(nx, Work, id)
   %t1:u64 = bit.shr(%x, 8)
@@ -4933,14 +4933,14 @@
   %ret:bool = bit.and(%t3, %t5)
   wave.return(%ret)
 }
-@fn x_kind(Work:region_mut<u64, 524288>, id:u64) -> u64 {
+@fn x_kind(Work:region_mut<u64, 1048576>, id:u64) -> u64 {
   proof.stack_bound(320)
   %t1:u64 = call.direct(nx, Work, id)
   %t2:u64 = bit.shr(%t1, 8)
   %ret:u64 = bit.and(%t2, 15)
   wave.return(%ret)
 }
-@fn load_fuse(Work:region_mut<u64, 524288>, id:u64, load:u64) -> bool {
+@fn load_fuse(Work:region_mut<u64, 1048576>, id:u64, load:u64) -> bool {
   proof.stack_bound(448)
   %x:u64 = call.direct(nx, Work, load)
   %t1:u64 = bit.and(%x, 255)
@@ -4992,7 +4992,7 @@
   }
   wave.return(%good_2)
 }
-@fn x_fuse(Work:region_mut<u64, 524288>, id:u64) -> void {
+@fn x_fuse(Work:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(576)
   %x:u64 = call.direct(nx, Work, id)
   %op:u64 = bit.and(%x, 255)
@@ -5041,7 +5041,7 @@
   }
   wave.return_void
 }
-@fn e_vex(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, f:u64, rm:u64) -> void {
+@fn e_vex(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, f:u64, rm:u64) -> void {
   proof.stack_bound(448)
   %mem:bool = cmp.gt(rm, 15)
   %t1:u64 = load.scalar<u64>(Work, 177)
@@ -5113,7 +5113,7 @@
   call.direct(e_rm, Work, Out, %t56)
   wave.return_void
 }
-@fn x_slot(Work:region_mut<u64, 524288>, k:u64) -> void {
+@fn x_slot(Work:region_mut<u64, 1048576>, k:u64) -> void {
   proof.stack_bound(192)
   %t1:u64 = load.scalar<u64>(Work, 33)
   %frame:bool = cmp.lt(%t1, 2)
@@ -5138,7 +5138,7 @@
   call.direct(e_mem, Work, %t2, %t18)
   wave.return_void
 }
-@fn x_move(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, f:u64, rm:u64) -> void {
+@fn x_move(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, f:u64, rm:u64) -> void {
   proof.stack_bound(576)
   %t:u64 = bit.and(f, 15)
   %t1:u64 = bit.shr(f, 4)
@@ -5159,7 +5159,7 @@
   call.direct(e_vex, Work, Out, %t13, rm)
   wave.return_void
 }
-@fn x_mov(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, dk:u64, s:u64) -> void {
+@fn x_mov(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, dk:u64, s:u64) -> void {
   proof.stack_bound(576)
   %r:u64 = bit.shr(dk, 4)
   %c:bool = cmp.ne(%r, s)
@@ -5175,7 +5175,7 @@
   }
   wave.return_void
 }
-@fn x_pool(Work:region_mut<u64, 524288>, id:u64) -> void {
+@fn x_pool(Work:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(320)
   %t1:u64 = load.scalar<u64>(Work, 33)
   %t2:bool = cmp.lt(%t1, 2)
@@ -5191,7 +5191,7 @@
   call.direct(e_mem, Work, %t3, %t9)
   wave.return_void
 }
-@fn x_again(Work:region_mut<u64, 524288>, id:u64) -> bool {
+@fn x_again(Work:region_mut<u64, 1048576>, id:u64) -> bool {
   proof.stack_bound(320)
   %t1:u64 = call.direct(nx, Work, id)
   %t2:u64 = bit.and(%t1, 255)
@@ -5201,7 +5201,7 @@
   %ret:bool = bit.and(%t3, %t5)
   wave.return(%ret)
 }
-@fn x_rm(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> u64 {
+@fn x_rm(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> u64 {
   proof.stack_bound(832)
   %t1:u64 = call.direct(vreg_at, Work, id)
   %c:u64 = isub(%t1, 1)
@@ -5240,7 +5240,7 @@
   }
   wave.return(%r_1)
 }
-@fn x_rd(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64, t:u64) -> u64 {
+@fn x_rd(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64, t:u64) -> u64 {
   proof.stack_bound(960)
   %c:bool = call.direct(x_again, Work, id)
   wave.if (%c) -> (%r_1:u64) {
@@ -5270,7 +5270,7 @@
   }
   wave.return(%r_2)
 }
-@fn x_take(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, r:u64, id:u64) -> void {
+@fn x_take(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, r:u64, id:u64) -> void {
   proof.stack_bound(960)
   %c:bool = call.direct(x_again, Work, id)
   wave.if (%c) -> (%s_1:u64) {
@@ -5295,7 +5295,7 @@
   }
   wave.return_void
 }
-@fn x_dst(Work:region_mut<u64, 524288>, id:u64) -> u64 {
+@fn x_dst(Work:region_mut<u64, 1048576>, id:u64) -> u64 {
   proof.stack_bound(320)
   %t1:u64 = call.direct(vreg_at, Work, id)
   %c:u64 = isub(%t1, 1)
@@ -5304,7 +5304,7 @@
   %ret:u64 = select.scalar(%t2, %c, %k4)
   wave.return(%ret)
 }
-@fn x_keep(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn x_keep(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(704)
   %t1:u64 = call.direct(vreg_at, Work, id)
   %c:u64 = isub(%t1, 1)
@@ -5318,7 +5318,7 @@
   }
   wave.return_void
 }
-@fn x_pmove(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, e:u64, t:u64) -> void {
+@fn x_pmove(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, e:u64, t:u64) -> void {
   proof.stack_bound(704)
   %d:u64 = bit.and(e, 65535)
   %t1:u64 = bit.shr(e, 16)
@@ -5362,13 +5362,13 @@
   }
   wave.return_void
 }
-@fn x_bits(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, f:u64, r:u64) -> void {
+@fn x_bits(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, f:u64, r:u64) -> void {
   proof.stack_bound(576)
   %t1:u64 = bit.or(1280, f)
   call.direct(e_vex, Work, Out, %t1, r)
   wave.return_void
 }
-@fn x_zero(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, d:u64) -> void {
+@fn x_zero(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, d:u64) -> void {
   proof.stack_bound(576)
   %t1:u64 = bit.shl(d, 16)
   %t2:u64 = bit.or(343, %t1)
@@ -5376,7 +5376,7 @@
   call.direct(e_vex, Work, Out, %t4, d)
   wave.return_void
 }
-@fn x_fma(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64, d:u64) -> void {
+@fn x_fma(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64, d:u64) -> void {
   proof.stack_bound(1088)
   %x:u64 = call.direct(nx, Work, id)
   %t1:u64 = bit.shr(%x, 8)
@@ -5444,7 +5444,7 @@
   }
   wave.return_void
 }
-@fn x_reduce(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, a:u64, dk:u64) -> void {
+@fn x_reduce(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, a:u64, dk:u64) -> void {
   proof.stack_bound(1088)
   %d:u64 = bit.and(dk, 15)
   %t1:u64 = bit.shr(dk, 4)
@@ -5505,7 +5505,7 @@
   call.direct(e_vex, Work, Out, %t29, %q)
   wave.return_void
 }
-@fn x_const(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64, d:u64) -> void {
+@fn x_const(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64, d:u64) -> void {
   proof.stack_bound(704)
   %t:u64 = call.direct(x_kind, Work, id)
   %fine:u64 = bit.and(%t, 1)
@@ -5535,7 +5535,7 @@
   }
   wave.return_void
 }
-@fn x_unary(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64, d:u64) -> void {
+@fn x_unary(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64, d:u64) -> void {
   proof.stack_bound(1088)
   %x:u64 = call.direct(nx, Work, id)
   %op:u64 = bit.and(%x, 255)
@@ -5681,7 +5681,7 @@
   }
   wave.return_void
 }
-@fn x_from(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64, d:u64) -> void {
+@fn x_from(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64, d:u64) -> void {
   proof.stack_bound(704)
   %x:u64 = call.direct(nx, Work, id)
   %op:u64 = bit.and(%x, 255)
@@ -5732,7 +5732,7 @@
   }
   wave.return_void
 }
-@fn x_gather(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn x_gather(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(1088)
   %x:u64 = call.direct(nx, Work, id)
   %b:u64 = call.direct(fb, %x)
@@ -5808,7 +5808,7 @@
   }
   wave.return_void
 }
-@fn x_memory(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64, d:u64) -> void {
+@fn x_memory(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64, d:u64) -> void {
   proof.stack_bound(1088)
   %x:u64 = call.direct(nx, Work, id)
   %op:u64 = bit.and(%x, 255)
@@ -5908,7 +5908,7 @@
   }
   wave.return_void
 }
-@fn x_binary(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64, d:u64) -> void {
+@fn x_binary(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64, d:u64) -> void {
   proof.stack_bound(1088)
   %x:u64 = call.direct(nx, Work, id)
   %op:u64 = bit.and(%x, 255)
@@ -6040,13 +6040,13 @@
   }
   wave.return_void
 }
-@fn e_fence(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn e_fence(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(320)
   %k01:u64 = const.u64(16297487)
   call.direct(put_3, Work, Out, %k01)
   wave.return_void
 }
-@fn x_value(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn x_value(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(1216)
   %x:u64 = call.direct(nx, Work, id)
   %op:u64 = bit.and(%x, 255)
@@ -6179,7 +6179,7 @@
   }
   wave.return_void
 }
-@fn e_flags(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> u64 {
+@fn e_flags(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> u64 {
   proof.stack_bound(1088)
   %x:u64 = call.direct(nx, Work, id)
   %a:u64 = call.direct(fa, %x)
@@ -6216,7 +6216,7 @@
   %ret:u64 = bit.and(%t19, 15)
   wave.return(%ret)
 }
-@fn x_saves(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, store:u64) -> void {
+@fn x_saves(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, store:u64) -> void {
   proof.stack_bound(576)
   %all_:u64 = load.scalar<u64>(Work, 132)
   %t1:u64 = load.scalar<u64>(Work, 33)
@@ -6261,7 +6261,7 @@
   }
   wave.return_void
 }
-@fn e_op(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, f:u64, rm:u64) -> void {
+@fn e_op(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, f:u64, rm:u64) -> void {
   proof.stack_bound(448)
   %t1:u64 = bit.shr(f, 24)
   %reg:u64 = bit.and(%t1, 15)
@@ -6337,7 +6337,7 @@
   call.direct(e_rm, Work, Out, %t47)
   wave.return_void
 }
-@fn e_rm(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, w:u64) -> void {
+@fn e_rm(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, w:u64) -> void {
   proof.stack_bound(320)
   %rm:u64 = bit.shr(w, 48)
   %t1:u64 = bit.shr(w, 44)
@@ -6429,7 +6429,7 @@
   }
   wave.return_void
 }
-@fn e_mov(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, d:u64, s:u64) -> void {
+@fn e_mov(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, d:u64, s:u64) -> void {
   proof.stack_bound(576)
   %c:bool = cmp.ne(d, s)
   wave.if (%c) {
@@ -6439,7 +6439,7 @@
   }
   wave.return_void
 }
-@fn e_imm(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, r:u64, v:u64) -> void {
+@fn e_imm(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, r:u64, v:u64) -> void {
   proof.stack_bound(320)
   %half:bool = cmp.lt(v, 4294967296)
   %short:bool = call.direct(fit32, v)
@@ -6482,21 +6482,21 @@
   }
   wave.return_void
 }
-@fn e_zero(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, r:u64) -> void {
+@fn e_zero(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, r:u64) -> void {
   proof.stack_bound(576)
   %t1:u64 = bit.shl(r, 24)
   %t2:u64 = bit.or(65585, %t1)
   call.direct(e_op, Work, Out, %t2, r)
   wave.return_void
 }
-@fn e_mem(Work:region_mut<u64, 524288>, base:u64, disp:u64) -> void {
+@fn e_mem(Work:region_mut<u64, 1048576>, base:u64, disp:u64) -> void {
   proof.stack_bound(64)
   store.scalar(Work, 176, base)
   store.scalar(Work, 177, 0)
   store.scalar(Work, 179, disp)
   wave.return_void
 }
-@fn e_slot(Work:region_mut<u64, 524288>, k:u64) -> void {
+@fn e_slot(Work:region_mut<u64, 1048576>, k:u64) -> void {
   proof.stack_bound(192)
   %t1:u64 = load.scalar<u64>(Work, 33)
   %frame:bool = cmp.lt(%t1, 2)
@@ -6517,7 +6517,7 @@
   call.direct(e_mem, Work, %t2, %t13)
   wave.return_void
 }
-@fn is_imm(Work:region_mut<u64, 524288>, id:u64) -> bool {
+@fn is_imm(Work:region_mut<u64, 1048576>, id:u64) -> bool {
   proof.stack_bound(320)
   %t1:u64 = call.direct(nx, Work, id)
   %op:u64 = bit.and(%t1, 255)
@@ -6529,7 +6529,7 @@
   %ret:bool = bit.or(%t2, %t6)
   wave.return(%ret)
 }
-@fn rm_of(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64, t:u64) -> u64 {
+@fn rm_of(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64, t:u64) -> u64 {
   proof.stack_bound(448)
   %t1:u64 = call.direct(vreg_at, Work, id)
   %c:u64 = isub(%t1, 1)
@@ -6554,7 +6554,7 @@
   }
   wave.return(%r_1)
 }
-@fn hand(Work:region_mut<u64, 524288>, t:u64) -> void {
+@fn hand(Work:region_mut<u64, 1048576>, t:u64) -> void {
   proof.stack_bound(192)
   %t1:bool = cmp.ne(t, 10)
   %t2:u64 = load.scalar<u64>(Work, 158)
@@ -6565,7 +6565,7 @@
   call.direct(need_7, Work, %t6)
   wave.return_void
 }
-@fn rd(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64, t:u64) -> u64 {
+@fn rd(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64, t:u64) -> u64 {
   proof.stack_bound(576)
   %t1:u64 = call.direct(vreg_at, Work, id)
   %t2:u64 = isub(%t1, 1)
@@ -6586,7 +6586,7 @@
   }
   wave.return(%r_1)
 }
-@fn e_take(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, r:u64, id:u64) -> void {
+@fn e_take(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, r:u64, id:u64) -> void {
   proof.stack_bound(576)
   %s:u64 = call.direct(rm_of, Work, Out, id, r)
   %c:bool = cmp.ne(%s, r)
@@ -6597,7 +6597,7 @@
   }
   wave.return_void
 }
-@fn dst_of(Work:region_mut<u64, 524288>, id:u64) -> u64 {
+@fn dst_of(Work:region_mut<u64, 1048576>, id:u64) -> u64 {
   proof.stack_bound(320)
   %t1:u64 = call.direct(vreg_at, Work, id)
   %c:u64 = isub(%t1, 1)
@@ -6606,7 +6606,7 @@
   %ret:u64 = select.scalar(%t2, %c, %k10)
   wave.return(%ret)
 }
-@fn e_keep(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn e_keep(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(576)
   %t1:u64 = call.direct(vreg_at, Work, id)
   %c:u64 = isub(%t1, 1)
@@ -6621,7 +6621,7 @@
   }
   wave.return_void
 }
-@fn e_alui(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, kr:u64, v:u64) -> void {
+@fn e_alui(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, kr:u64, v:u64) -> void {
   proof.stack_bound(576)
   %k:u64 = bit.and(kr, 15)
   %rm:u64 = bit.shr(kr, 4)
@@ -6667,7 +6667,7 @@
   %ret:u64 = select.scalar(%t2, %k2, %t6)
   wave.return(%ret)
 }
-@fn e_alu(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, kd:u64, id:u64) -> void {
+@fn e_alu(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, kd:u64, id:u64) -> void {
   proof.stack_bound(704)
   %k:u64 = bit.and(kd, 15)
   %d:u64 = bit.shr(kd, 8)
@@ -6723,7 +6723,7 @@
   }
   wave.return_void
 }
-@fn e_cmp(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, a:u64, b:u64) -> void {
+@fn e_cmp(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, a:u64, b:u64) -> void {
   proof.stack_bound(960)
   %t1:u64 = call.direct(vreg_at, Work, a)
   %c:u64 = isub(%t1, 1)
@@ -6767,7 +6767,7 @@
   }
   wave.return_void
 }
-@fn label_new(Work:region_mut<u64, 524288>) -> u64 {
+@fn label_new(Work:region_mut<u64, 1048576>) -> u64 {
   proof.stack_bound(192)
   %n:u64 = load.scalar<u64>(Work, 163)
   %t1:bool = cmp.lt(%n, 1023)
@@ -6777,7 +6777,7 @@
   store.scalar(Work, 163, %v)
   wave.return(%n_1)
 }
-@fn label_here(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, lab:u64) -> void {
+@fn label_here(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, lab:u64) -> void {
   proof.stack_bound(192)
   %at:u64 = iadd(125952, lab)
   %t1:u64 = load.scalar<u64>(Work, 6)
@@ -6786,7 +6786,7 @@
   store.scalar(Work, 138, 0)
   wave.return_void
 }
-@fn e_jump(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, cc:u64, lab:u64) -> void {
+@fn e_jump(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, cc:u64, lab:u64) -> void {
   proof.stack_bound(320)
   %j:u64 = load.scalar<u64>(Work, 164)
   %t1:bool = cmp.lt(%j, 1535)
@@ -6844,7 +6844,7 @@
   store.scalar(Work, 164, %v_1)
   wave.return_void
 }
-@fn fix_jumps(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn fix_jumps(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(320)
   %n:u64 = load.scalar<u64>(Work, 164)
   %k0:u64 = const.u64(0)
@@ -6877,7 +6877,7 @@
   }
   wave.return_void
 }
-@fn zero_kept(Work:region_mut<u64, 524288>, id:u64) -> bool {
+@fn zero_kept(Work:region_mut<u64, 1048576>, id:u64) -> bool {
   proof.stack_bound(320)
   %t1:u64 = call.direct(vreg_at, Work, id)
   %t2:u64 = isub(%t1, 1)
@@ -6891,7 +6891,7 @@
   %ret:bool = bit.and(%t7, %t10)
   wave.return(%ret)
 }
-@fn zero_set(Work:region_mut<u64, 524288>, r:u64) -> void {
+@fn zero_set(Work:region_mut<u64, 1048576>, r:u64) -> void {
   proof.stack_bound(64)
   %v:u64 = load.scalar<u64>(Work, 6)
   store.scalar(Work, 138, %v)
@@ -6899,7 +6899,7 @@
   store.scalar(Work, 139, %v_1)
   wave.return_void
 }
-@fn e_test(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn e_test(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(704)
   %t1:u64 = call.direct(vreg_at, Work, id)
   %c:u64 = isub(%t1, 1)
@@ -6937,7 +6937,7 @@
   }
   wave.return_void
 }
-@fn e_branch(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, root:u64, go:u64) -> void {
+@fn e_branch(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, root:u64, go:u64) -> void {
   proof.stack_bound(1216)
   %v:u64 = call.direct(or_12, root, go)
   store.scalar(Work, 49152, %v)
@@ -7093,7 +7093,7 @@
   }
   wave.return_void
 }
-@fn loc_of(Work:region_mut<u64, 524288>, id:u64) -> u64 {
+@fn loc_of(Work:region_mut<u64, 1048576>, id:u64) -> u64 {
   proof.stack_bound(448)
   %t1:bool = call.direct(is_imm, Work, id)
   %t2:bool = call.direct(x_again, Work, id)
@@ -7104,7 +7104,7 @@
   %ret:u64 = select.scalar(%t3, %k4095, %t5)
   wave.return(%ret)
 }
-@fn pm_add(Work:region_mut<u64, 524288>, d:u64, id:u64) -> void {
+@fn pm_add(Work:region_mut<u64, 1048576>, d:u64, id:u64) -> void {
   proof.stack_bound(576)
   %s:u64 = call.direct(loc_of, Work, id)
   %n:u64 = load.scalar<u64>(Work, 167)
@@ -7125,7 +7125,7 @@
   }
   wave.return_void
 }
-@fn pm_move(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, e:u64, t:u64) -> void {
+@fn pm_move(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, e:u64, t:u64) -> void {
   proof.stack_bound(832)
   %t1:u64 = load.scalar<u64>(Work, 128)
   %c:bool = cmp.ne(%t1, 0)
@@ -7137,7 +7137,7 @@
   }
   wave.return_void
 }
-@fn g_pmove(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, e:u64, t:u64) -> void {
+@fn g_pmove(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, e:u64, t:u64) -> void {
   proof.stack_bound(704)
   %d:u64 = bit.and(e, 65535)
   %t1:u64 = bit.shr(e, 16)
@@ -7210,7 +7210,7 @@
   }
   wave.return_void
 }
-@fn pm_run(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn pm_run(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(1088)
   %n:u64 = load.scalar<u64>(Work, 167)
   %t1:u64 = load.scalar<u64>(Work, 128)
@@ -7283,7 +7283,7 @@
   store.scalar(Work, 167, 0)
   wave.return_void
 }
-@fn pm_park(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, how:u64) -> void {
+@fn pm_park(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, how:u64) -> void {
   proof.stack_bound(960)
   %n:u64 = bit.and(how, 255)
   %t1:u64 = bit.shr(how, 8)
@@ -7344,7 +7344,7 @@
   }
   wave.return_void
 }
-@fn e_two(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, kd:u64, ab:u64) -> void {
+@fn e_two(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, kd:u64, ab:u64) -> void {
   proof.stack_bound(832)
   %k:u64 = bit.and(kd, 15)
   %d:u64 = bit.shr(kd, 8)
@@ -7379,7 +7379,7 @@
   }
   wave.return_void
 }
-@fn e_arith(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn e_arith(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(960)
   %x:u64 = call.direct(nx, Work, id)
   %op:u64 = bit.and(%x, 255)
@@ -7508,7 +7508,7 @@
   }
   wave.return_void
 }
-@fn e_shift(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn e_shift(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(704)
   %x:u64 = call.direct(nx, Work, id)
   %op:u64 = bit.and(%x, 255)
@@ -7614,7 +7614,7 @@
   }
   wave.return_void
 }
-@fn e_compare(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn e_compare(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(1216)
   %x:u64 = call.direct(nx, Work, id)
   %a:u64 = call.direct(fa, %x)
@@ -7644,7 +7644,7 @@
   }
   wave.return_void
 }
-@fn e_select(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn e_select(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(1216)
   %x:u64 = call.direct(nx, Work, id)
   %c:u64 = call.direct(fa, %x)
@@ -7712,7 +7712,7 @@
   }
   wave.return_void
 }
-@fn e_divide(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn e_divide(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(704)
   %x:u64 = call.direct(nx, Work, id)
   %a:u64 = call.direct(fa, %x)
@@ -7775,7 +7775,7 @@
   }
   wave.return_void
 }
-@fn e_address(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, x:u64, disp:u64) -> void {
+@fn e_address(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, x:u64, disp:u64) -> void {
   proof.stack_bound(704)
   %b:u64 = call.direct(fb, x)
   %t1:u64 = call.direct(fa, x)
@@ -7800,7 +7800,7 @@
   store.scalar(Work, 178, %v)
   wave.return_void
 }
-@fn e_cmp_late(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, a:u64, b:u64) -> void {
+@fn e_cmp_late(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, a:u64, b:u64) -> void {
   proof.stack_bound(832)
   %x:u64 = call.direct(nx, Work, a)
   %t1:u64 = bit.and(%x, 255)
@@ -7870,7 +7870,7 @@
   }
   wave.return_void
 }
-@fn e_load(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn e_load(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(832)
   %x:u64 = call.direct(nx, Work, id)
   %t1:u64 = call.direct(ny, Work, id)
@@ -7884,7 +7884,7 @@
   call.direct(e_op_16, Work, Out, %t8)
   wave.return_void
 }
-@fn e_store(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn e_store(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(832)
   %x:u64 = call.direct(nx, Work, id)
   %b:u64 = call.direct(fb, %x)
@@ -7977,7 +7977,7 @@
   }
   wave.return_void
 }
-@fn e_table(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn e_table(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(704)
   %x:u64 = call.direct(nx, Work, id)
   %a:u64 = call.direct(fa, %x)
@@ -8062,7 +8062,7 @@
   }
   wave.return_void
 }
-@fn e_result(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn e_result(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(704)
   %t1:u64 = call.direct(vreg_at, Work, id)
   %c:u64 = isub(%t1, 1)
@@ -8104,7 +8104,7 @@
   }
   wave.return_void
 }
-@fn e_call(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn e_call(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(1216)
   %x:u64 = call.direct(nx, Work, id)
   wave.for %k = 0 to 4 step 1 unroll(1) {
@@ -8159,7 +8159,7 @@
   call.direct(e_result, Work, Out, id)
   wave.return_void
 }
-@fn e_xarg(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn e_xarg(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(1088)
   %x:u64 = call.direct(nx, Work, id)
   %y:u64 = call.direct(ny, Work, id)
@@ -8228,7 +8228,7 @@
   }
   wave.return_void
 }
-@fn e_cap(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn e_cap(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(832)
   %x:u64 = call.direct(nx, Work, id)
   wave.for %k = 0 to 4 step 1 unroll(1) {
@@ -8283,7 +8283,7 @@
   call.direct(e_result, Work, Out, id)
   wave.return_void
 }
-@fn e_value(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn e_value(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(1344)
   %x:u64 = call.direct(nx, Work, id)
   %op:u64 = bit.and(%x, 255)
@@ -8404,7 +8404,7 @@
   }
   wave.return_void
 }
-@fn e_copies(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> u64 {
+@fn e_copies(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> u64 {
   proof.stack_bound(1216)
   %t1:u64 = load.scalar<u64>(Work, 156)
   %t2:u64 = bit.shr(%t1, 5)
@@ -8437,7 +8437,7 @@
   store.scalar(Work, 128, 0)
   wave.return(%id_5)
 }
-@fn e_bump(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, k:u64, id:u64) -> void {
+@fn e_bump(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, k:u64, id:u64) -> void {
   proof.stack_bound(704)
   %r:u64 = call.direct(loc_of, Work, id)
   %c:bool = cmp.gt(%r, 15)
@@ -8455,7 +8455,7 @@
   call.direct(e_alui, Work, Out, %t6, %t7)
   wave.return_void
 }
-@fn first_value(Work:region_mut<u64, 524288>, loop:u64, var:u64) -> u64 {
+@fn first_value(Work:region_mut<u64, 1048576>, loop:u64, var:u64) -> u64 {
   proof.stack_bound(320)
   %t1:u64 = call.direct(nl, Work, loop)
   %t2:u64 = bit.shr(%t1, 12)
@@ -8478,7 +8478,7 @@
   }
   wave.return(%r_2)
 }
-@fn e_nops(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, left:u64) -> void {
+@fn e_nops(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, left:u64) -> void {
   proof.stack_bound(320)
   wave.while iter(%left_1 = left) -> (%left_end) {
     proof.terminates(max_steps = 4194304)
@@ -8498,7 +8498,7 @@
   }
   wave.return_void
 }
-@fn e_align(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, loop:u64) -> void {
+@fn e_align(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, loop:u64) -> void {
   proof.stack_bound(448)
   %t1:u64 = call.direct(nl, Work, loop)
   %id:u64 = bit.and(%t1, 4095)
@@ -8538,7 +8538,7 @@
   call.direct(e_nops, Work, Out, %t21)
   wave.return_void
 }
-@fn e_pair(Work:region_mut<u64, 524288>, id:u64) -> u64 {
+@fn e_pair(Work:region_mut<u64, 1048576>, id:u64) -> u64 {
   proof.stack_bound(320)
   %lab:u64 = call.direct(label_new, Work)
   %unused:u64 = call.direct(label_new, Work)
@@ -8549,7 +8549,7 @@
   call.direct(set_x, Work, id, %t4)
   wave.return(%lab)
 }
-@fn e_head(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn e_head(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(1088)
   %x:u64 = call.direct(nx, Work, id)
   %a:u64 = call.direct(fa, %x)
@@ -8589,7 +8589,7 @@
   call.direct(label_here, Work, Out, %lab)
   wave.return_void
 }
-@fn e_tail(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn e_tail(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(1088)
   %loop:u64 = call.direct(ny, Work, id)
   %x:u64 = call.direct(nx, Work, %loop)
@@ -8644,7 +8644,7 @@
   call.direct(label_here, Work, Out, %t16)
   wave.return_void
 }
-@fn e_case(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn e_case(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(1088)
   %x:u64 = call.direct(nx, Work, id)
   %op:u64 = bit.and(%x, 255)
@@ -8699,7 +8699,7 @@
   }
   wave.return_void
 }
-@fn e_enter(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64, lab:u64) -> void {
+@fn e_enter(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64, lab:u64) -> void {
   proof.stack_bound(448)
   %t1:u64 = call.direct(op_at, Work, id)
   %t2:bool = cmp.eq(%t1, 35)
@@ -8755,7 +8755,7 @@
   }
   wave.return_void
 }
-@fn e_control(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn e_control(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(1344)
   %x:u64 = call.direct(nx, Work, id)
   %op:u64 = bit.and(%x, 255)
@@ -8899,7 +8899,7 @@
   }
   wave.return_void
 }
-@fn e_frame(Work:region_mut<u64, 524288>) -> u64 {
+@fn e_frame(Work:region_mut<u64, 1048576>) -> u64 {
   proof.stack_bound(192)
   %flags:u64 = load.scalar<u64>(Work, 156)
   %t1:u64 = load.scalar<u64>(Work, 161)
@@ -8952,7 +8952,7 @@
   call.direct(need_7, Work, %t33)
   wave.return(%r_2)
 }
-@fn e_saves(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, store:u64) -> void {
+@fn e_saves(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, store:u64) -> void {
   proof.stack_bound(576)
   %save:u64 = load.scalar<u64>(Work, 161)
   wave.while iter(%save_1 = %save) -> (%save_end) {
@@ -8985,7 +8985,7 @@
   }
   wave.return_void
 }
-@fn e_return(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn e_return(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(1088)
   %t1:u64 = call.direct(nx, Work, id)
   %a:u64 = call.direct(fa, %t1)
@@ -9079,7 +9079,7 @@
   call.direct(put_1, Work, Out, %k195)
   wave.return_void
 }
-@fn e_params(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, base:u64, late:u64) -> void {
+@fn e_params(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, base:u64, late:u64) -> void {
   proof.stack_bound(832)
   %t1:u64 = load.scalar<u64>(Work, 21)
   %entry:bool = cmp.eq(%t1, 0)
@@ -9205,7 +9205,7 @@
   }
   wave.return_void
 }
-@fn e_prologue(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn e_prologue(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(1216)
   %t1:u64 = load.scalar<u64>(Work, 21)
   %entry:bool = cmp.eq(%t1, 0)
@@ -9318,7 +9318,7 @@
   store.scalar(Work, 128, 0)
   wave.return_void
 }
-@fn cg_pass(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, pass_:u64) -> void {
+@fn cg_pass(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, pass_:u64) -> void {
   proof.stack_bound(1472)
   store.scalar(Work, 162, pass_)
   call.direct(jb_open, Work, pass_)
@@ -9429,7 +9429,7 @@
   }
   wave.return_void
 }
-@fn cg_scan(Work:region_mut<u64, 524288>) -> u64 {
+@fn cg_scan(Work:region_mut<u64, 1048576>) -> u64 {
   proof.stack_bound(320)
   %k1:u64 = const.u64(1)
   %t1:u64 = call.direct(nl_1, Work)
@@ -9501,7 +9501,7 @@
   }
   wave.return(%r_4)
 }
-@fn cg_emit(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn cg_emit(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(1600)
   %start:u64 = load.scalar<u64>(Work, 6)
   %t1:u64 = load.scalar<u64>(Work, 144)
@@ -9545,7 +9545,7 @@
   }
   wave.return_void
 }
-@fn cg_function(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn cg_function(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(1728)
   %fmt:u64 = load.scalar<u64>(Work, 33)
   store.scalar(Work, 180, 0)

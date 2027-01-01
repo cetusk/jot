@@ -17,8 +17,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CXX="${CXX:-g++}"
-FIXED_PE=6c5bdd2fd8aaa02c00570457460dfd2d5a905012be905f607788a6bc1dca3b41
-FIXED_ELF=b3b1a5675e2012b19c7f1c1851b997fa2145e451db294537a70b9d301366feb6
+FIXED_PE=a8ebe5230a4cd7e9e76ed4d2d8d029fdeefd818bc507c3a4caad94c5e638c669
+FIXED_ELF=071ab648dbbc34fc681c2865dca62e978d08c4efd5198239886e17d1d694a05f
 OUT=""
 TESTS=1
 usage() { echo "usage: bootstrap_pure.sh [--out-dir <dir>] [--skip-tests]" >&2; exit 2; }

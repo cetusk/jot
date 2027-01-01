@@ -28,7 +28,7 @@
 @const bytes DISPATCH_EXT2_WIN_FIX = hex(29000100000000008400060030000000960000000000000022020200b000000019030200b8000000a0040200b0000000b9040200b8000000a508000040010000b508000028010000d909010000000000340a060000000000460a000000000000c9120200b0000000ed120200b80000006914020098000000d9140200980000003e160000400100004e1600002801000018170200b000000031170200b80000004e170200b000000073170200b8000000b2170200b0000000cb170200b8000000e91801000000000044190600100000005619000000000000f21b000000000000721c020020000000091d000000000000891d0200180000003b1e000000000000bb1e0200200000006d1f000000000000ed1f02001800000068210200300000003123000040010000412300002801000064240200b000000086240200b80000006925010000000000c425060020000000d6250000000000003c28020028000000a928020030000000ef2802003000000026290200300000004629020030000000f0290000000000006c2a020030000000442c000040010000542c000028010000442d0200b0000000662d0200b80000000000000000000000)
 @const bytes DISPATCH_EXT2_LINUX = hex(9a1000000000000022488d41998bc04881f8070000000f87ed0200005355565741544155415641574881eca8401802488d1d400508008be8483bd30f85e24211028380014006053b43480f85d1411b018330420f0183404042020f85be40120a31c9488b44cb70483b84cb412b020f85a9413805ffc14881f918416d0582ddffffff4c435a07490fa36b000f8378400a441103488b8348404a06493b43100f837e423902c04889421303488b4350410a011504410a0058400a0050430a0060400a0058430a0068400a0060420a018368419802898368430d0070430d0070400d01e94541a504c031c9e961415f00b94176401d0200e94b460e406d0200e93c460e0003410e002d460e0006410e001e460e000d410e000f460e000e410e42ca01c7c040e90aff48898b18b201004881c481540112415f415e415d415c5f5e5d5bc34885f60f84b641fc078bc74c03c60f82b0834001013b8b824f01018344821801054c49004e8d8c824d01094d8b5100493bfa0f82224019094d0351084d3bc20f8715400c0485d20f846c815201088b41104885c00f855f83760101e9af4082401c018524424b41ab404103f90f8214420f413a4048074a004d3bc10f862b82e3010284242882d40103f80f82204110023bbb7840f1020f82134131023b8370410c008781040100b88136010bc331c0c3488bc74881e0ffff413d0548ff4881f91081e901018336413d16c1e105488db3400304004803f1488b4e004885c90f841b82eb01014e088118020bc1e110480bc8483bcf0f8504421600c65253004049530006415300056d5300cc450003488d41b8820003411c020f872d40cd8c000300888e0003007f402b8a0003006e40108c0003005b40128e0003004641389a000300154021910003001b42398c00030110018600030018430a8100030020430a8100030028420a8500030030430d8400030038410d0181fd4169020f8439416f0181fd81c601010f84422e0181fd81fa02020f8404416e0181fd81f802020f844f430c822b0101848a400c01e9654018024c8ba34189024c8bab4185024c8bb34181024c8bbb417d0049406141fa018787402809498bfc498bf531d2e8ab400c0485c00f84544007004d81fa020069420803ff0f846041260381fe001041330053420c00ff430c0046400c0731c9488db380fe0340c601460081dc0201841c42b801c680865904429b0682dcffffffe9e7822a010afe488be931c9493bcd0f8381e3020a410fb6440c0088840b080240ff03ffc1e9e2402a0131c0441040ca82260101c747820804074c8977104c897f18400f002883c803014730440700384407818c0241070048440700504407005882d5010181cc4346056720488b470881c1010bc1e010488d4d01480bc1e922429f00bb813c0101e86140dd42d000504014024c8bf84088834d0100ab814d01814601050000010f87418111020f8b4710498b4f1848f7e14c3be80f822d4013064d8bf549c1e60282610104f631d2e84a4013414d00f381cb010bb825232284e49cf2cb48beb3418e400384110181c8030a418b7c8c004833c748f7e6810f0107e4ffffff498947304065002840af400a0228e979403144900141bd81090483c90100ba414c01e8df4005416a0088416a44cd009341d941140082423901f831404702442400410400084104001041040218e91f483200604532004f43320049845b014007825b01400783530101c7474106810601815001409f0208e9d7822e03434700184547000743479049010410000f87f881ed048235010001863501001544c981bb06405e03384903c5405e03384d85ed85510504472048f7c0831803005b421002c5b9e881b90104f7e1b980bb410703f1b9881381050404c1480f47c14286003381c80500d2442604f1488983f882860304c2b940420f413840110500020400b82382660400bb411d0331f60f05405a00e94168b99d06810b03889d0682ac06a19d0681f104ff9d06a09d060008bd9d06822d048549060007855c04ab9d06028d41a2884009013d11a0400601a90e8c4006009840108c4006008540128e4006007041389a4006003f4021914006004542398c40060028824a058240060030430a8140060038430a8140060040420a8540060048430d8440060050410d8540060060894006006b81ec0285400601440588400601600b88400601e70c420c401f400c41f4400c81af01020f84f34006400c825201078409090000e9680d82820441b0054d85e40f84a3400f024981fc820908018796400c0731c94c8dbb80f50381a503871a06024981c78124038e1a0600374031411402898ba0409900b981a4080249c744811c03417801c108420600f982b9060182e381200605c948c784cba842c5454e82d9080082822f05048bfc488db3411d01b8a941320005417f01883f82800403e88b83bc40180248f7c0831c0181f304018b83412b0648c1e0028b8be841090403c18b93ac421204e2048b8b0c8284020bd1483bc2480f42c24c8bf031406101f6ba417b0341ba0180815e0305c54531c9b80941500d0548c7c100f0ffff483bc10f87c241c7078947204d8977288b42900848c1e6064c8bf631ff4b3e004181020400105041007143410030404107384d896f188b83d0404506418947408b83d4430903448b83d8430902488b8341be4009034c8b83f8430903508b83fc430903548b830040c9400902588b8341d34009045c49c7471081090181c60582cc040031820c04077f20498b7728b80b428f03498bfdb8822f02000540250018819b0441354111453584fc05824c07010b8381c30101e940815a02018bbb81210201e80881de01810302006e401483030681df02024c8bab81db0282cf05006340198655070056410c88d20601000c83080600204017064d8b77604981fe811202020f8300422800c640770304498dbf8274081103f84c8967004c896f08498d460149894760819f07024881f882ef01008581b30640100068428e81c50440eb0118be411b0631d24531d2b8ab82300241140431f6498d974152034d8b57604417822105810b0540f88184030100e94187410c83020703c6e9490a47f6001181500341670077401440f6401741f6426d01e848401c054c8bf04c8bab81d403024c8ba3810b0149f4000b40db413c002b413c864104818e0808488bc84903cd0f8202401907493b4b180f87f809810204008b411c4aed00dd42950a7720418b4f44448b440e0040081648448b4c0e00458bd04d23d1498bfa48c1e70649037f30816209842a0941d34107815103410781db04410781d5054107927a0901b8164004068847004489770481e9048134030a8947084c89671044896f1841ba4312418c0e4c4803ce46895491000faef049ffc0429e0089409e410e8a9001024531c0815a0300aa87c603004940ea82400601e9de40a70a498b4f78488bc1492b477040f483db0c00eb421709fe498bf4498bd54c8b93418a01b811835a034041008981c604846307433e03d14881e282870701c1e281470281d202054803fa488bb343b1007742c80648ffc149894f78437a0063406285e60181a00182e6010091401488e601816e0501e86282fa0192e6010331d2e82840cb41390048413992e301001f41cb82e30100154172fce3010017e3e30101660785e30101fb0693e301000840218ee3010012cae301008081f30684e30181a00182e30100ae40148dc903007f82f70185e30102488b8b82e301053b4f600f838e414302898b18411701c1e187a30403f94c8b674029014708812f0c01874a415492fe01002141fe82fe01001743498efe0100024006e4fe01863605412d00b881bc0701884741b041dd006681950c4155e5060401430585230200d8408991230200e54217da0604005d810310842302002581a101811e01008b8130108c0604005c823702922302006b41439e230200278a8510892302403784230200f481e509ff230287230281480a912302e4460401200385230200b58213018f230200c24217da4604003a835210822302000281eb01811e0100688652108d0609005d41910181fd83460b83ca0100c582dd08048bfc488bf083180800f3844a100013424500b3815202064d3bf54d0f47f58af701811e0e82ca1182770b83d008028bd64142438a2d01824b01821f020050851f020054821f0240080358448b548128020c5f5c4c03de31d2493bd50f83494158033bc10f8441a505418bc84923ca82ba02028b440b40ea814c020a044989443c004963440b088e48014019080849ffc048ffc2e9ae400f407c427881d40104488bc2e90a810b1108d24d8b47704d8b4f78426f811216426f81570f05498bc84881e1838401812e0300b783840100f14478818612427c400881d810466b00b2406b034d894770416300a6839d10829401006e859d1000d4824d0f00f88a430181d70fa22c0a0430498b7738862d0b8c3c0b017f18873d0b832911845603400781a60d883f0a874111410f826a1000ea8b6a1041a6886a1000c58b6a1081f401886a1000a78b6a1000988b6a100089833310022bc84142aa0141b984650d4167054d0f44c141b982b8010181f941694310000a4310412e4310443281120b431081c10c401081680543108105044010812f044a43006e44100649c1e020490bc8fff310fff31081d302000981f31000f5adf310475204ffc84881f8838e1781e812813c0419488d8c03c01600008b510c48ffc24c8bc749c1e810493bd00f8581a601078b51084885f20f8482a801068b4100c34881c481d60104e9c3fdffff85901700b382501182181002872d07a0501100be8d901700ad8f9017009a91901741d59b50110054949017005a8a90170f4c8b63504c8b6b584c8b73604c8b7b6886181181610486181100dc83e41083181100f5895817007d8332118318118113068618110067811d0100cf823c1703c54881e08224038144020016417f02c7c0f741b081b30700d94122058d7508498bfc83b80500af402081490400c04018034b8d7c2c40be81b701464000d5425308c6f0480fc14700e9664f6100b44193486100774d61004d4461005e546100734461064c0fb17f00e90482e21703ed0f845c82d51700fd83d517004f89161800fc841618000d400781a7170524004881f82f83051282210101f85c420c01fc02830a1802bb50e581d80803cd0f835586d917823d0500db825c0101f83a422d00ce430c002e826405823603028d510182eb0582fe16070fb6540c014881fa421f0184a1402c0288440f829f0300a2831918410d068db300dc0300ba413d01e8678558070057826d0704e848c7c79c814c04018db3418e00ba812b0581ae050001831b080181f8815c11020f877582260203f0498bfe412801e40383b00848200093826c0401bb80401a820919005481700403ff498bf7826d010141ba821705018bc688f91145390059423900e0405a84fa050248c74584be180565104c897d18400f82480900e981b5044f2640078477090045847709442e8182044a5804498bc4e9ac82b4170045888011002840b201e92582f709810813872a0100f485ee06005a4233034018e9ff438045d501e80a845d08001b503d00b6453d001c423d00e882160100bc828803074d184c3be90f83af414d082bcd493bcf490f47cf8bb10a0c498b5318482bd0483bca0f87ae82e30a00c181b41482b30107c1488b75104903f5408904fcf3a4e96a83d1184a7c0039457c009f425205e8488b7d10484180818d06403e0018847007814401843401924401852a0101894588650700f98b650700e38b6507877407826507877407826507877407814002ff7407ff7407ff74079c7407033bca0f8381c60482ac1eaa690740fb401b85eb1c4170024881c6816f0741530082406100ff416d01898b8182034132814007000000000000)
 @const bytes DISPATCH_EXT2_LINUX_FIX = hex(290001000000000084000600300000009600000000000000fa010000400100000a020000280100002903010000000000840306000000000096030000000000009708000040010000a7080000280100006909010000000000c409060010000000d609000000000000170e000000000000fa0f000000000000f8110000000000001b140000000000008a190000400100009a19000028010000b91a010000000000141b060020000000261b000000000000cc1e000000000000fe200000400100000e210000280100000000000000000000)
-@fn emit_parallel(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn emit_parallel(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(576)
   %ext:u64 = load.scalar<u64>(Work, 120799)
   %n:u64 = load.scalar<u64>(Work, 120832)
@@ -66,7 +66,7 @@
   }
   wave.return_void
 }
-@fn emit_cfmt(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, off:u64, n:u64) -> void {
+@fn emit_cfmt(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, off:u64, n:u64) -> void {
   proof.stack_bound(256)
   %k0:u64 = const.u64(0)
   wave.while iter(%i = %k0) -> (%i_end) {
@@ -84,7 +84,7 @@
   }
   wave.return_void
 }
-@fn emit_text(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn emit_text(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(320)
   %clz_1:u64 = const.u64(0)
   %clo_1:bool = cmp.lt(id, 64)
@@ -113,7 +113,7 @@
   }
   wave.return_void
 }
-@fn emit_decimal(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, v:u64) -> void {
+@fn emit_decimal(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, v:u64) -> void {
   proof.stack_bound(320)
   %k0:u64 = const.u64(0)
   %k01:u64 = const.u64(1000000000000)
@@ -136,7 +136,7 @@
   }
   wave.return_void
 }
-@fn emit_digest(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn emit_digest(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(320)
   wave.for %i = 0 to 64 step 1 unroll(1) {
     proof.terminates(steps = 64)
@@ -158,7 +158,7 @@
   }
   wave.return_void
 }
-@fn emit_path(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, f:u64) -> void {
+@fn emit_path(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, f:u64) -> void {
   proof.stack_bound(320)
   %t1:u64 = bit.shl(f, 3)
   %at:u64 = iadd(86272, %t1)
@@ -182,7 +182,7 @@
   }
   wave.return_void
 }
-@fn use_digest(Work:region_mut<u64, 524288>, at:u64) -> void {
+@fn use_digest(Work:region_mut<u64, 1048576>, at:u64) -> void {
   proof.stack_bound(192)
   wave.for %i = 0 to 8 step 1 unroll(1) {
     proof.terminates(steps = 8)
@@ -194,7 +194,7 @@
   }
   wave.return_void
 }
-@fn emit_sources(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, n:u64) -> void {
+@fn emit_sources(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, n:u64) -> void {
   proof.stack_bound(448)
   wave.for %i = 0 to n step 1 unroll(1) {
     proof.terminates(steps = n)
@@ -213,7 +213,7 @@
   }
   wave.return_void
 }
-@fn emit_symbol(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, span:u64) -> void {
+@fn emit_symbol(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, span:u64) -> void {
   proof.stack_bound(320)
   %from:u64 = bit.and(span, 4294967295)
   %n:u64 = bit.shr(span, 32)
@@ -230,7 +230,7 @@
   }
   wave.return_void
 }
-@fn emit_record(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, fmt:u64) -> void {
+@fn emit_record(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, fmt:u64) -> void {
   proof.stack_bound(832)
   %lib:bool = cmp.gt(fmt, 1)
   %from_:u64 = load.scalar<u64>(Work, 6)
@@ -600,7 +600,7 @@
   %r:u64 = bit.and(%t2, 255)
   wave.return(%r)
 }
-@fn emit_raw(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn emit_raw(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(320)
   %n:u64 = call.direct(blob_len, id)
   %k0:u64 = const.u64(0)
@@ -615,7 +615,7 @@
   }
   wave.return_void
 }
-@fn emit_lz(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn emit_lz(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(320)
   %k0:u64 = const.u64(0)
   %len:u64 = call.direct(blob_word, id, %k0)
@@ -676,7 +676,7 @@
   }
   wave.return_void
 }
-@fn emit_blob(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn emit_blob(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(448)
   %packed:bool = cmp.gt(id, 3)
   wave.if (%packed) {
@@ -692,7 +692,7 @@
   call.direct(pad_to, Work, Out, %t_e, %k204)
   wave.return_void
 }
-@fn begin_lib(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn begin_lib(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(448)
   %t1:u64 = load.scalar<u64>(Work, 33)
   %dll:bool = cmp.eq(%t1, 2)
@@ -725,7 +725,7 @@
   store.scalar(Work, 52, %v_1)
   wave.return_void
 }
-@fn begin_text(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn begin_text(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(704)
   call.direct(hold_pool, Work, Out)
   %fmt:u64 = load.scalar<u64>(Work, 33)
@@ -867,7 +867,7 @@
   %ret:u64 = call.direct(or_28, %t30, %rex)
   wave.return(%ret)
 }
-@fn cert_facts(Work:region_mut<u64, 524288>, h:u64, sig:u64, used:u64) -> bool {
+@fn cert_facts(Work:region_mut<u64, 1048576>, h:u64, sig:u64, used:u64) -> bool {
   proof.stack_bound(128)
   %key:u64 = bit.and(h, 2047)
   %clz_0:u64 = const.u64(0)
@@ -1012,7 +1012,7 @@
   %ret:bool = cmp.eq(%t100, 0)
   wave.return(%ret)
 }
-@fn cert_decode(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, pos:u64) -> u64 {
+@fn cert_decode(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, pos:u64) -> u64 {
   proof.stack_bound(384)
   %raw:u64 = call.direct(word_at, Out, pos)
   %t1:u64 = bit.and(%raw, 254)
@@ -1190,7 +1190,7 @@
   %ret:u64 = iadd(%t4, %t5)
   wave.return(%ret)
 }
-@fn cert_mark(Work:region_mut<u64, 524288>, map:u64, pos:u64) -> void {
+@fn cert_mark(Work:region_mut<u64, 1048576>, map:u64, pos:u64) -> void {
   proof.stack_bound(192)
   %t1:u64 = bit.shr(pos, 6)
   %t2:u64 = bit.and(%t1, 8191)
@@ -1203,7 +1203,7 @@
   call.direct(st, Work, %at, %v)
   wave.return_void
 }
-@fn frame_at(Work:region_mut<u64, 524288>, sig:u64) -> u64 {
+@fn frame_at(Work:region_mut<u64, 1048576>, sig:u64) -> u64 {
   proof.stack_bound(64)
   %disp:u64 = bit.sar(sig, 32)
   %t1:u64 = bit.shr(sig, 25)
@@ -1219,7 +1219,7 @@
   %ret:u64 = select.scalar(%t3, %t8, %t10)
   wave.return(%ret)
 }
-@fn nonvolatile(Work:region_mut<u64, 524288>) -> u64 {
+@fn nonvolatile(Work:region_mut<u64, 1048576>) -> u64 {
   proof.stack_bound(64)
   %t1:u64 = load.scalar<u64>(Work, 33)
   %t2:bool = cmp.eq(%t1, 3)
@@ -1228,7 +1228,7 @@
   %ret:u64 = select.scalar(%t2, %k61496, %k01)
   wave.return(%ret)
 }
-@fn cert_open(Work:region_mut<u64, 524288>) -> bool {
+@fn cert_open(Work:region_mut<u64, 1048576>) -> bool {
   proof.stack_bound(192)
   %sig:u64 = load.scalar<u64>(Work, 61440)
   %low:u64 = bit.and(%sig, 4294967295)
@@ -1336,7 +1336,7 @@
   }
   wave.return(%r)
 }
-@fn cert_memory(Work:region_mut<u64, 524288>, sig:u64) -> bool {
+@fn cert_memory(Work:region_mut<u64, 1048576>, sig:u64) -> bool {
   proof.stack_bound(192)
   %key:u64 = bit.and(sig, 2047)
   %t1:u64 = bit.shr(sig, 25)
@@ -1421,7 +1421,7 @@
   %ret:bool = bit.or(%t50, %t57)
   wave.return(%ret)
 }
-@fn cert_call(Work:region_mut<u64, 524288>) -> bool {
+@fn cert_call(Work:region_mut<u64, 1048576>) -> bool {
   proof.stack_bound(192)
   %to:u64 = load.scalar<u64>(Work, 61443)
   %gate:u64 = load.scalar<u64>(Work, 51)
@@ -1541,7 +1541,7 @@
   }
   wave.return(%good_5)
 }
-@fn cert_divide(Work:region_mut<u64, 524288>, sig:u64) -> bool {
+@fn cert_divide(Work:region_mut<u64, 1048576>, sig:u64) -> bool {
   proof.stack_bound(192)
   %t1:u64 = bit.shr(sig, 20)
   %r:u64 = bit.and(%t1, 31)
@@ -1587,7 +1587,7 @@
   %ret:bool = bit.and(%good, %t34)
   wave.return(%ret)
 }
-@fn cert_body(Work:region_mut<u64, 524288>, at:u64) -> bool {
+@fn cert_body(Work:region_mut<u64, 1048576>, at:u64) -> bool {
   proof.stack_bound(320)
   %sig:u64 = load.scalar<u64>(Work, 61440)
   %key:u64 = bit.and(%sig, 2047)
@@ -1710,7 +1710,7 @@
   store.scalar(Work, 61457, at)
   wave.return(%good_7)
 }
-@fn cert_step(Work:region_mut<u64, 524288>, at:u64, mode:u64) -> u64 {
+@fn cert_step(Work:region_mut<u64, 1048576>, at:u64, mode:u64) -> u64 {
   proof.stack_bound(448)
   %sig:u64 = load.scalar<u64>(Work, 61440)
   %c:bool = cmp.eq(mode, 0)
@@ -1790,7 +1790,7 @@
   }
   wave.return(%r_7)
 }
-@fn cert_function(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, from_:u64) -> u64 {
+@fn cert_function(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, from_:u64) -> u64 {
   proof.stack_bound(576)
   wave.for %i = 0 to 14 step 1 unroll(1) {
     proof.terminates(steps = 14)
@@ -1914,7 +1914,7 @@
   %ret:u64 = select.scalar(%ok, %pos_1, %k0_1)
   wave.return(%ret)
 }
-@fn cert_spans(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> u64 {
+@fn cert_spans(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> u64 {
   proof.stack_bound(704)
   %at:u64 = load.scalar<u64>(Work, 52)
   %end:u64 = load.scalar<u64>(Work, 53)
@@ -1962,7 +1962,7 @@
   %ret:u64 = select.scalar(%t11, %n_3, %k0)
   wave.return(%ret)
 }
-@fn cert_merge(Work:region_mut<u64, 524288>, f:u64, callee:u64) -> void {
+@fn cert_merge(Work:region_mut<u64, 1048576>, f:u64, callee:u64) -> void {
   proof.stack_bound(192)
   %t1:u64 = bit.shl(f, 3)
   %a:u64 = iadd(45056, %t1)
@@ -2021,7 +2021,7 @@
   call.direct(st, Work, %at_3, %v_3)
   wave.return_void
 }
-@fn cert_visit(Work:region_mut<u64, 524288>, sp:u64) -> u64 {
+@fn cert_visit(Work:region_mut<u64, 1048576>, sp:u64) -> u64 {
   proof.stack_bound(320)
   %t1:u64 = iadd(61568, sp)
   %t2:u64 = isub(%t1, 1)
@@ -2080,7 +2080,7 @@
   }
   wave.return(%r_4)
 }
-@fn cert_limit(Work:region_mut<u64, 524288>, f:u64) -> bool {
+@fn cert_limit(Work:region_mut<u64, 1048576>, f:u64) -> bool {
   proof.stack_bound(192)
   %t1:u64 = bit.and(f, 2047)
   %t2:u64 = bit.shl(%t1, 3)
@@ -2089,11 +2089,11 @@
   %t3:u64 = iadd(%s, 4)
   %t4:u64 = call.direct(ld, Work, %t3)
   %t5:u64 = bit.shr(%t4, 40)
-  %d:u64 = bit.and(%t5, 255)
-  %b:u64 = bit.shr(%t4, 48)
+  %d:u64 = bit.and(%t5, 127)
+  %b:u64 = bit.shr(%t4, 47)
   %ed_w:u64 = call.direct(ld, Work, 65540)
   %ed_s:u64 = bit.shr(%ed_w, 40)
-  %ed:u64 = bit.and(%ed_s, 255)
+  %ed:u64 = bit.and(%ed_s, 127)
   %t7:bool = cmp.eq(f, 0)
   %t8:bool = cmp.ne(%d, 0)
   %t9:bool = bit.and(%t7, %t8)
@@ -2112,7 +2112,7 @@
   %t15:u64 = iadd(%row, 3)
   %t16:u64 = call.direct(ld, Work, %t15)
   %t17:bool = cmp.le(%t16, %top)
-  %t18:bool = cmp.lt(%use, 16385)
+  %t18:bool = cmp.lt(%use, 65537)
   %t19:bool = bit.and(%t17, %t18)
   %t21:u64 = iadd(%s, 6)
   %t22:u64 = call.direct(ld, Work, %t21)
@@ -2123,15 +2123,24 @@
   %t27:bool = cmp.le(%t26, %most)
   %ret:bool = bit.and(%t19, %t27)
   %cfail:bool = bit.xor(%ret, 1)
+  %cd_bad:bool = bit.xor(%t17, 1)
+  %cd0:u64 = load.scalar<u64>(Work, 121174)
+  %cd_emp:bool = cmp.eq(%cd0, 0)
+  %cd_st:bool = bit.and(%cd_bad, %cd_emp)
+  wave.if (%cd_st) {
+    store.scalar(Work, 121174, %t16)
+    store.scalar(Work, 121175, %top)
+  }
+  %st_bad:bool = bit.and(%cfail, %t17)
   %clatch0:u64 = load.scalar<u64>(Work, 121170)
   %cempty:bool = cmp.eq(%clatch0, 0)
-  %cstore:bool = bit.and(%cfail, %cempty)
+  %cstore:bool = bit.and(%st_bad, %cempty)
   wave.if (%cstore) {
     %k1_c:u64 = const.u64(1)
-    %k16384:u64 = const.u64(16384)
-    %c_hi:bool = cmp.ge(%use, 16385)
+    %k65536:u64 = const.u64(65536)
+    %c_hi:bool = cmp.ge(%use, 65537)
     %c_act:u64 = select.scalar(%c_hi, %use, %t26)
-    %c_lim:u64 = select.scalar(%c_hi, %k16384, %most)
+    %c_lim:u64 = select.scalar(%c_hi, %k65536, %most)
     store.scalar(Work, 121170, %k1_c)
     store.scalar(Work, 121171, %c_act)
     store.scalar(Work, 121172, %c_lim)
@@ -2139,7 +2148,7 @@
   }
   wave.return(%ret)
 }
-@fn cert_graph(Work:region_mut<u64, 524288>) -> bool {
+@fn cert_graph(Work:region_mut<u64, 1048576>) -> bool {
   proof.stack_bound(448)
   %is1:bool = const.bool(true)
   %k0:u64 = const.u64(0)
@@ -2196,7 +2205,7 @@
   %ret:bool = bit.and(%t15, %good_6)
   wave.return(%ret)
 }
-@fn cert_gate(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> bool {
+@fn cert_gate(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> bool {
   proof.stack_bound(192)
   %gate:u64 = load.scalar<u64>(Work, 51)
   %t1:u64 = load.scalar<u64>(Work, 32)
@@ -2239,7 +2248,7 @@
   }
   wave.return(%good_5)
 }
-@fn local_window(Work:region_mut<u64, 524288>) -> void {
+@fn local_window(Work:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(64)
   %t1:u64 = load.scalar<u64>(Work, 121122)
   %t2:bool = cmp.ne(%t1, 0)
@@ -2260,7 +2269,7 @@
   }
   wave.return_void
 }
-@fn cert_latch(Work:region_mut<u64, 524288>, sub:u64, w:u64) -> void {
+@fn cert_latch(Work:region_mut<u64, 1048576>, sub:u64, w:u64) -> void {
   proof.stack_bound(192)
   %c:bool = cmp.eq(sub, 0)
   wave.if (%c) {
@@ -2275,6 +2284,7 @@
       store.scalar(Work, 121169, 0)
     }
     store.scalar(Work, 121170, 0)
+    store.scalar(Work, 121174, 0)
   }
   wave.else {
     %t3:u64 = load.scalar<u64>(Work, 121168)
@@ -2324,7 +2334,7 @@
   }
   wave.return_void
 }
-@fn cert_hex(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, v:u64) -> void {
+@fn cert_hex(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, v:u64) -> void {
   proof.stack_bound(320)
   %k4:u64 = const.u64(4)
   wave.for %i = 0 to 12 step 1 unroll(1) iter(%d = %k4) -> (%d_2) {
@@ -2357,7 +2367,7 @@
   }
   wave.return_void
 }
-@fn tcb_certify(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn tcb_certify(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(832)
   wave.for %i = 0 to 32 step 1 unroll(1) {
     proof.terminates(steps = 32)
@@ -2561,7 +2571,7 @@
   }
   wave.return_void
 }
-@fn cert_digest(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn cert_digest(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(832)
   %t1:u64 = load.scalar<u64>(Work, 136)
   %c:bool = cmp.ne(%t1, 0)
@@ -2584,7 +2594,7 @@
   }
   wave.return_void
 }
-@fn cert_cost(Work:region_mut<u64, 524288>) -> u64 {
+@fn cert_cost(Work:region_mut<u64, 1048576>) -> u64 {
   proof.stack_bound(192)
   %sig:u64 = load.scalar<u64>(Work, 61440)
   %key:u64 = bit.and(%sig, 2047)
@@ -2697,7 +2707,7 @@
   }
   wave.return(%r_12)
 }
-@fn cert_way(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, range_:u64) -> u64 {
+@fn cert_way(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, range_:u64) -> u64 {
   proof.stack_bound(576)
   %from_:u64 = bit.and(range_, 4294967295)
   %to:u64 = bit.shr(range_, 32)
@@ -2802,7 +2812,7 @@
   }
   wave.return(%r_2)
 }
-@fn cert_loop(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, range_:u64) -> u64 {
+@fn cert_loop(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, range_:u64) -> u64 {
   proof.stack_bound(704)
   %k0:u64 = const.u64(0)
   wave.while iter(%h = %k0, %k = %k0) -> (%h_2, %k_end) {
@@ -2856,7 +2866,7 @@
   }
   wave.return(%r_1)
 }
-@fn cert_cycles(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, s:u64) -> u64 {
+@fn cert_cycles(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, s:u64) -> u64 {
   proof.stack_bound(832)
   store.scalar(Work, 509, s)
   %k0:u64 = const.u64(0)
@@ -2952,7 +2962,7 @@
   %ret:u64 = select.scalar(%t31, %r_5, %t34)
   wave.return(%ret)
 }
-@fn cert_wcet(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn cert_wcet(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(960)
   %t1:u64 = load.scalar<u64>(Work, 504)
   %t2:bool = cmp.ne(%t1, 0)
@@ -3011,7 +3021,7 @@
   }
   wave.return_void
 }
-@fn call_depth(Work:region_mut<u64, 524288>, n:u64) -> u64 {
+@fn call_depth(Work:region_mut<u64, 1048576>, n:u64) -> u64 {
   proof.stack_bound(320)
   %k0:u64 = const.u64(0)
   wave.while iter(%deepest = %k0, %f = %k0) -> (%deepest_2, %f_end) {
@@ -3050,7 +3060,7 @@
   }
   wave.return(%deepest_2)
 }
-@fn link_calls(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn link_calls(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(448)
   %n:u64 = load.scalar<u64>(Work, 31)
   %k0:u64 = const.u64(0)
@@ -3089,7 +3099,7 @@
   call.direct(par_paths, Work)
   wave.return_void
 }
-@fn word_at(Out:region_mut<u64, 524288>, pos:u64) -> u64 {
+@fn word_at(Out:region_mut<u64, 1048576>, pos:u64) -> u64 {
   proof.stack_bound(192)
   %t1:u64 = bit.and(pos, 7)
   %shift:u64 = bit.shl(%t1, 3)
@@ -3106,7 +3116,7 @@
   %ret:u64 = select.scalar(%t8, %low, %t9)
   wave.return(%ret)
 }
-@fn plan_rodata(Work:region_mut<u64, 524288>) -> void {
+@fn plan_rodata(Work:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(320)
   wave.for %i = 0 to 40 step 1 unroll(1) {
     proof.terminates(steps = 40)
@@ -3214,7 +3224,7 @@
   %ret:u64 = select.scalar(%t1, %low, %t4)
   wave.return(%ret)
 }
-@fn emit_hex(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, bytes:u64) -> void {
+@fn emit_hex(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, bytes:u64) -> void {
   proof.stack_bound(320)
   %from:u64 = load.scalar<u64>(Work, 71)
   wave.for %j = 0 to bytes step 1 unroll(1) {
@@ -3238,7 +3248,7 @@
   wave.return_void
 }
 @const bytes EXP_LANES = hex(4facaec21872b1423baab83f0000404b0000fe42007231bf8ebebfb52831083c32952b3dd8ab2a3efefeff3e0000803f)
-@fn hold_pool(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn hold_pool(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(448)
   %t1:u64 = load.scalar<u64>(Work, 76)
   %c:bool = cmp.ne(%t1, 0)
@@ -3305,7 +3315,7 @@
   }
   wave.return_void
 }
-@fn emit_pool(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn emit_pool(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(320)
   %t1:u64 = load.scalar<u64>(Work, 30)
   %n:u64 = bit.shr(%t1, 3)
@@ -3331,7 +3341,7 @@
   call.direct(put_8, Work, Out, %k0_1)
   wave.return_void
 }
-@fn emit_rodata(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, unit:u64) -> void {
+@fn emit_rodata(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, unit:u64) -> void {
   proof.stack_bound(704)
   %end:u64 = load.scalar<u64>(Work, 6)
   %at:u64 = call.direct(align_up, %end, unit)
@@ -3505,7 +3515,7 @@
   }
   wave.return(%r_24)
 }
-@fn emit_fields(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64) -> void {
+@fn emit_fields(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64) -> void {
   proof.stack_bound(320)
   %k0:u64 = const.u64(0)
   %row:u64 = call.direct(field_row, id, %k0)
@@ -3532,14 +3542,14 @@
   }
   wave.return_void
 }
-@fn align_out(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, unit:u64) -> u64 {
+@fn align_out(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, unit:u64) -> u64 {
   proof.stack_bound(448)
   %at:u64 = load.scalar<u64>(Work, 6)
   %next:u64 = call.direct(align_up, %at, unit)
   call.direct(pad_to_0, Work, Out, %next)
   wave.return(%next)
 }
-@fn ext2_dsize(Work:region_mut<u64, 524288>, cur:u64, min_sz:u64) -> u64 {
+@fn ext2_dsize(Work:region_mut<u64, 1048576>, cur:u64, min_sz:u64) -> u64 {
   proof.stack_bound(64)
   %f:u64 = load.scalar<u64>(Work, 200060)
   %b_1:bool = cmp.ne(%f, 0)
@@ -3548,7 +3558,7 @@
   %ret:u64 = select.scalar(%b_3, min_sz, cur)
   wave.return(%ret)
 }
-@fn layout_pe(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn layout_pe(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(960)
   %text:u64 = load.scalar<u64>(Work, 53)
   %text_1:u64 = isub(%text, 1024)
@@ -3638,7 +3648,7 @@
   store.scalar(Work, 3396, %v_7)
   wave.return_void
 }
-@fn layout_elf(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn layout_elf(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(960)
   %ro:u64 = load.scalar<u64>(Work, 54)
   %text:u64 = load.scalar<u64>(Work, 53)
@@ -3690,7 +3700,7 @@
   call.direct(emit_fields, Work, Out, %k4)
   wave.return_void
 }
-@fn link_sym_place(Work:region_mut<u64, 524288>, rova:u64, jbro:u64, sym:u64, place_0:u64) -> u64 {
+@fn link_sym_place(Work:region_mut<u64, 1048576>, rova:u64, jbro:u64, sym:u64, place_0:u64) -> u64 {
   proof.stack_bound(64)
   %jb5:bool = cmp.eq(sym, 5)
   %jbpl:u64 = iadd(rova, jbro)
@@ -3701,7 +3711,7 @@
   %place:u64 = select.scalar(%b_1, %p_2, %p_1)
   wave.return(%place)
 }
-@fn link_blob(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, id:u64, base:u64) -> void {
+@fn link_blob(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, id:u64, base:u64) -> void {
   proof.stack_bound(320)
   %fmt:u64 = load.scalar<u64>(Work, 33)
   %win:bool = cmp.eq(%fmt, 0)
@@ -3747,7 +3757,7 @@
   }
   wave.return_void
 }
-@fn pe_checksum(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, size:u64) -> void {
+@fn pe_checksum(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, size:u64) -> void {
   proof.stack_bound(320)
   %k0:u64 = const.u64(0)
   %limit:u64 = bit.shr(size, 3)
@@ -3783,7 +3793,7 @@
   call.direct(poke32, Out, %k216, %t16)
   wave.return_void
 }
-@fn seal_gate(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, win:bool) -> void {
+@fn seal_gate(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, win:bool) -> void {
   proof.stack_bound(320)
   %gate:u64 = load.scalar<u64>(Work, 51)
   %c:bool = cmp.ne(%gate, 0)
@@ -3801,7 +3811,7 @@
   }
   wave.return_void
 }
-@fn find_end(Src:region_mut<u64, 524288>, at:u64, to:u64, name:u64) -> u64 {
+@fn find_end(Src:region_mut<u64, 1048576>, at:u64, to:u64, name:u64) -> u64 {
   proof.stack_bound(320)
   %go:bool = cmp.lt(at, to)
   wave.while iter(%at_1 = at, %go_1 = %go) -> (%at_3, %go_end) {
@@ -3841,7 +3851,7 @@
   %ret:u64 = call.direct(or_24, %t8, %t9)
   wave.return(%ret)
 }
-@fn node_byte(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, v:u64) -> void {
+@fn node_byte(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, v:u64) -> void {
   proof.stack_bound(704)
   call.direct(put_1, Work, Out, v)
   %full:u64 = load.scalar<u64>(Work, 135)
@@ -3855,7 +3865,7 @@
   }
   wave.return_void
 }
-@fn put_span(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, span:u64) -> void {
+@fn put_span(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, span:u64) -> void {
   proof.stack_bound(832)
   %from_:u64 = bit.and(span, 4294967295)
   %to:u64 = bit.shr(span, 32)
@@ -3879,7 +3889,7 @@
   }
   wave.return_void
 }
-@fn canon_x(Src:region_mut<u64, 524288>, at:u64) -> u64 {
+@fn canon_x(Src:region_mut<u64, 1048576>, at:u64) -> u64 {
   proof.stack_bound(320)
   %t1:u64 = iadd(at, 2)
   %t2:u64 = call.direct(byte_at, Src, %t1)
@@ -3940,7 +3950,7 @@
   %ret:u64 = select.scalar(%t2, %t1, %t4)
   wave.return(%ret)
 }
-@fn canon_pass(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, span:u64) -> u64 {
+@fn canon_pass(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, span:u64) -> u64 {
   proof.stack_bound(832)
   %put_:u64 = bit.shr(span, 63)
   %t1:u64 = bit.shr(span, 32)
@@ -3998,7 +4008,7 @@
   }
   wave.return(%n_2)
 }
-@fn put_canon(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, span:u64) -> void {
+@fn put_canon(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, span:u64) -> void {
   proof.stack_bound(960)
   %n:u64 = call.direct(canon_pass, Work, Src, Out, span)
   wave.for %k = 0 to 4 step 1 unroll(1) {
@@ -4014,7 +4024,7 @@
   %unused:u64 = call.direct(canon_pass, Work, Src, Out, %t4)
   wave.return_void
 }
-@fn node_open(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, start:u64, block:u64) -> void {
+@fn node_open(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, start:u64, block:u64) -> void {
   proof.stack_bound(320)
   %d:u64 = load.scalar<u64>(Work, 3449)
   call.direct(put_1, Work, Out, block)
@@ -4038,7 +4048,7 @@
   store.scalar(Work, 3449, %v_1)
   wave.return_void
 }
-@fn node_close(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn node_close(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(832)
   %t1:u64 = load.scalar<u64>(Work, 3449)
   %d:u64 = isub(%t1, 1)
@@ -4072,7 +4082,7 @@
   }
   wave.return_void
 }
-@fn root_line(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, at:u64) -> u64 {
+@fn root_line(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, at:u64) -> u64 {
   proof.stack_bound(1088)
   %t1:u64 = load.scalar<u64>(Work, 71)
   %k0:u64 = const.u64(0)
@@ -4164,7 +4174,7 @@
   %ret:u64 = iadd(%e, 1)
   wave.return(%ret)
 }
-@fn root_lines(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, range_:u64) -> void {
+@fn root_lines(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, range_:u64) -> void {
   proof.stack_bound(1344)
   %at:u64 = bit.and(range_, 4294967295)
   %end:u64 = bit.shr(range_, 32)
@@ -4181,7 +4191,7 @@
   }
   wave.return_void
 }
-@fn root_step(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn root_step(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(1472)
   %back:u64 = load.scalar<u64>(Work, 6)
   %i:u64 = load.scalar<u64>(Work, 37)
@@ -4277,7 +4287,7 @@
   store.scalar(Work, 6, %back)
   wave.return_void
 }
-@fn emit_names(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, plan:u64) -> void {
+@fn emit_names(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, plan:u64) -> void {
   proof.stack_bound(448)
   wave.while iter(%plan_1 = plan) -> (%plan_end) {
     proof.terminates(max_steps = 4194304)
@@ -4297,7 +4307,7 @@
   }
   wave.return_void
 }
-@fn emit_note(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, fmt:u64) -> void {
+@fn emit_note(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, fmt:u64) -> void {
   proof.stack_bound(960)
   %k4:u64 = const.u64(4)
   %note:u64 = call.direct(align_out, Work, Out, %k4)
@@ -4316,7 +4326,7 @@
   store.scalar(Work, 3412, %v)
   wave.return_void
 }
-@fn layout_dll(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn layout_dll(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(960)
   %ro:u64 = load.scalar<u64>(Work, 54)
   %rova:u64 = load.scalar<u64>(Work, 3395)
@@ -4374,7 +4384,7 @@
   store.scalar(Work, 3403, %v_9)
   wave.return_void
 }
-@fn layout_so(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn layout_so(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(1088)
   %t1:u64 = load.scalar<u64>(Work, 187)
   %u:u64 = bit.shr(%t1, 32)
@@ -4401,7 +4411,7 @@
   store.scalar(Work, 3396, %v_3)
   wave.return_void
 }
-@fn layout_tail(Work:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn layout_tail(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(576)
   %k4096:u64 = const.u64(4096)
   %v:u64 = call.direct(align_out, Work, Out, %k4096)
@@ -4416,7 +4426,7 @@
   call.direct(emit_fields, Work, Out, %k11)
   wave.return_void
 }
-@fn lib_data(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>, ro:u64) -> void {
+@fn lib_data(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, ro:u64) -> void {
   proof.stack_bound(1216)
   %t1:u64 = load.scalar<u64>(Work, 33)
   %dll:bool = cmp.eq(%t1, 2)
@@ -4480,7 +4490,7 @@
   }
   wave.return_void
 }
-@fn link_lib(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn link_lib(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(1344)
   %t1:u64 = load.scalar<u64>(Work, 33)
   %dll:bool = cmp.eq(%t1, 2)
@@ -4538,7 +4548,7 @@
   }
   wave.return_void
 }
-@fn link_code(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn link_code(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(1088)
   %t1:u64 = load.scalar<u64>(Work, 0)
   %c:bool = cmp.eq(%t1, 0)
@@ -4547,7 +4557,7 @@
     %v:u64 = load.scalar<u64>(Work, 6)
     store.scalar(Work, 53, %v)
     %t2:u64 = load.scalar<u64>(Work, 43)
-    %t3:u64 = iadd(32768, %t2)
+    %t3:u64 = iadd(557056, %t2)
     %w:u64 = call.direct(ld, Work, %t3)
     %t4:u64 = bit.and(%w, 1048575)
     %t5:u64 = bit.or(%t4, 3145728)
@@ -4580,7 +4590,7 @@
   }
   wave.return_void
 }
-@fn diag_at(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, f:u64, pos:u64) -> void {
+@fn diag_at(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, f:u64, pos:u64) -> void {
   proof.stack_bound(320)
   %t1:u64 = load.scalar<u64>(Work, 0)
   %t2:bool = cmp.ne(%t1, 0)
@@ -4611,7 +4621,7 @@
   }
   wave.return_void
 }
-@fn diag_load(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, f:u64) -> void {
+@fn diag_load(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, f:u64) -> void {
   proof.stack_bound(448)
   %t1:u64 = bit.and(f, 511)
   %t2:u64 = bit.shl(%t1, 3)
@@ -4639,7 +4649,7 @@
   }
   wave.return_void
 }
-@fn diag_tail(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Path:region_mut<u8, 4096>, Out:region_mut<u64, 524288>) -> void {
+@fn diag_tail(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Path:region_mut<u8, 4096>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(448)
   %code:u64 = load.scalar<u64>(Work, 0)
   %t1:u64 = load.scalar<u64>(Work, 2064)
@@ -4685,6 +4695,22 @@
         call.direct(emit_cfmt, Work, Out, 18, 2)
         %sp7:u64 = const.u64(32)
         call.direct(put_1, Work, Out, %sp7)
+      }
+      %z_s7:bool = cmp.eq(%has_s7, 0)
+      %cd7:u64 = load.scalar<u64>(Work, 121174)
+      %hcd7:bool = cmp.ne(%cd7, 0)
+      %s7_cd1:bool = bit.and(%is_s7, %z_s7)
+      %show_cd7:bool = bit.and(%s7_cd1, %hcd7)
+      wave.if (%show_cd7) {
+        call.direct(emit_cfmt, Work, Out, 36, 13)
+        call.direct(emit_decimal, Work, Out, %cd7)
+        call.direct(emit_cfmt, Work, Out, 49, 3)
+        %cd7_lim:u64 = load.scalar<u64>(Work, 121175)
+        call.direct(emit_decimal, Work, Out, %cd7_lim)
+        %rp7c:u64 = const.u64(41)
+        call.direct(put_1, Work, Out, %rp7c)
+        %sp7c:u64 = const.u64(32)
+        call.direct(put_1, Work, Out, %sp7c)
       }
       %is_s9:bool = cmp.eq(%sub, 9)
       wave.if (%is_s9) {
@@ -4768,7 +4794,7 @@
   }
   wave.return_void
 }
-@fn lib_rel(Src:region_mut<u64, 524288>, off:u64) -> bool {
+@fn lib_rel(Src:region_mut<u64, 1048576>, off:u64) -> bool {
   proof.stack_bound(320)
   %k0:u64 = const.u64(0)
   wave.for %i = 0 to 4 step 1 unroll(1) iter(%w = %k0) -> (%w_2) {
@@ -4782,7 +4808,7 @@
   %ret:bool = cmp.eq(%w_2, 1818845743)
   wave.return(%ret)
 }
-@fn lib_path(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Path:region_mut<u8, 4096>, fk:u64) -> u64 {
+@fn lib_path(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Path:region_mut<u8, 4096>, fk:u64) -> u64 {
   proof.stack_bound(320)
   %f:u64 = bit.and(fk, 511)
   %t1:u64 = bit.shr(fk, 16)
@@ -4858,7 +4884,7 @@
   }
   wave.return(%n_2)
 }
-@fn link_image(Work:region_mut<u64, 524288>, Src:region_mut<u64, 524288>, Out:region_mut<u64, 524288>) -> void {
+@fn link_image(Work:region_mut<u64, 1048576>, Src:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>) -> void {
   proof.stack_bound(1472)
   %fmt:u64 = load.scalar<u64>(Work, 33)
   %library:bool = cmp.gt(%fmt, 1)
@@ -4932,7 +4958,7 @@
   }
   wave.return_void
 }
-@fn report(Work:region_mut<u64, 524288>, Path:region_mut<u8, 4096>, Out:region_mut<u64, 524288>, len:u64) -> void {
+@fn report(Work:region_mut<u64, 1048576>, Path:region_mut<u8, 4096>, Out:region_mut<u64, 1048576>, len:u64) -> void {
   proof.stack_bound(448)
   %code:u64 = load.scalar<u64>(Work, 0)
   %size:u64 = load.scalar<u64>(Work, 68)
