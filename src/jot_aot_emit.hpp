@@ -166,6 +166,8 @@ struct EmitInput {
     // Phase 4.4B (executables only): the certificate's cap.parallel_for worker table (worker id order), each row's span
     // offset taken from the certificate's fn_spans; becomes kParallelTable in .rodata
     std::vector<exe::ParallelRow> parallel{};
+    // v0.5.0 (P-3, executables only): user @fn offsets (relative to verified body start) for cap.ffi_callback_addr(user_fn)
+    std::vector<uint32_t> ffi_cb_offsets{};
     // Phase 4.6R (executables only): the certificate's worst-case stack bytes below the unit's return address
     // (call_graph_max_stack); the stack window of cap.* buffers in a unit that uses local.buf
     uint32_t max_stack_bytes = 0;
@@ -645,7 +647,7 @@ inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in, bo
                         cfg.ext_ops_v033 |= uint64_t(1) << (o->id - kOpIoRingOpen);
                         continue;
                     }
-                    if (o->id >= kOpFfiOpen && o->id <= kOpFfiCallPtr) {
+                    if (o->id >= kOpFfiOpen && o->id <= kOpSelfExePath) {
                         cfg.ext_ops_v048 |= uint64_t(1) << (o->id - kOpFfiOpen);
                         continue;
                     }
@@ -678,6 +680,15 @@ inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in, bo
         return err("aot.parallel_table", "'{}' uses cap.parallel_for but the certificate has no worker table", in.unit_name);
     }
     cfg.parallel = in.parallel;
+    if (in.ffi_cb_offsets.size() > kFfiUserCbMax) {
+        return err("aot.ffi_callbacks", "{} user FFI callbacks (max {})", in.ffi_cb_offsets.size(), kFfiUserCbMax);
+    }
+    for (uint32_t off : in.ffi_cb_offsets) {
+        if (off == 0 || off >= in.code.size()) {
+            return err("aot.ffi_callbacks", "user FFI callback offset {} is not a verified helper span", off);
+        }
+    }
+    cfg.ffi_cb_offsets = in.ffi_cb_offsets;
     cfg.max_io_ops = in.exe_max_io_ops;
     cfg.max_io_bytes = in.exe_max_io_bytes;
     cfg.max_alloc_bytes = in.exe_max_alloc_bytes;
@@ -1735,11 +1746,11 @@ inline std::vector<uint8_t> exe_ro_bytes(const EmitInput& in, const RoLayout& L,
         ro.u64(cfg.ext_ops_hi & exe::allowed_hi_ops(cfg.granted_caps));
         ro.u64(cfg.policy.any() ? 1 : 0);
     }
-    if (cfg.ext_ops_v016 != 0) {  // v0.1.6: exe::ExeConstV016 (standalone cap.mmap_* + cap.atomic_*)
+    if (cfg.ext_ops_v016 != 0) {  // v0.1.6 / v0.5.0: exe::ExeConstV016 (standalone cap.mmap_* + cap.atomic_*)
         ro.align(8);
         cfg.ro_v016 = uint32_t(ro.size());
         ro.u64(cfg.ext_ops_v016 & exe::allowed_v016_ops(cfg.granted_caps));
-        ro.u64(0);
+        ro.u64(cfg.policy.sandbox_root.empty() ? 0ull : 1ull);
     }
     if (cfg.ext_ops_v033 != 0) {  // v0.3.3: exe::ExeConstV033 (standalone cap.io_ring_*)
         ro.align(8);
@@ -1753,11 +1764,13 @@ inline std::vector<uint8_t> exe_ro_bytes(const EmitInput& in, const RoLayout& L,
         ro.u64(cfg.ext_ops_v038 & exe::allowed_v038_ops(cfg.granted_caps));
         ro.u64(0);
     }
-    if (cfg.ext_ops_v048 != 0) {  // v0.4.8: exe::ExeConstV048 (standalone dynamic FFI)
+    if (cfg.ext_ops_v048 != 0) {  // v0.4.8 / v0.5.0: exe::ExeConstV048 (standalone dynamic FFI + self_exe_path)
         ro.align(8);
         cfg.ro_v048 = uint32_t(ro.size());
         ro.u64(cfg.ext_ops_v048 & exe::allowed_v048_ops(cfg.granted_caps));
-        ro.u64(0);
+        const uint64_t cb_meta = cfg.ffi_cb_offsets.empty() ? 0ull : ((uint64_t(cfg.ffi_cb_offsets.size()) << 32) | 16ull);
+        ro.u64(cb_meta);
+        for (uint32_t off : cfg.ffi_cb_offsets) ro.u64(off);
     }
     return std::move(ro.v);
 }

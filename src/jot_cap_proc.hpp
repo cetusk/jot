@@ -550,19 +550,50 @@ inline void ChildProc::close() noexcept {
 
 #ifdef _WIN32
 inline const char* ChildProc::spawn(const std::string& exe, const std::vector<std::string>& args, const std::optional<std::vector<std::string>>& env) {
-    if (is_batch_name(exe) || exe.find('"') != std::string::npos) return "cap.proc_args";
+    if (exe.empty() || exe.find('"') != std::string::npos) return "cap.proc_args";
+    auto to_wide = [](std::string_view s) -> std::optional<std::wstring> {
+        if (s.empty()) return std::wstring{};
+        const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
+        if (n <= 0) return std::nullopt;
+        std::wstring out(size_t(n), L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), out.data(), n);
+        return out;
+    };
+    // v0.5.0 (P-2): support .cmd/.bat launch via COMSPEC / cmd.exe /c with CreateProcessW (UTF-8 -> UTF-16)
+    std::string launch_exe = exe;
     std::string line;
-    quote_arg(line, exe);
-    for (const std::string& a : args) {
-        line += ' ';
-        quote_arg(line, a);
+    if (is_batch_name(exe)) {
+        char comspec[512]{};
+        const DWORD cn = GetEnvironmentVariableA("COMSPEC", comspec, sizeof(comspec));
+        launch_exe = (cn > 0 && cn < sizeof(comspec)) ? std::string(comspec, cn) : std::string("C:\\Windows\\System32\\cmd.exe");
+        line = "cmd.exe /c \"";
+        quote_arg(line, exe);
+        for (const std::string& a : args) {
+            line += ' ';
+            quote_arg(line, a);
+        }
+        line += '"';
+    } else {
+        quote_arg(line, exe);
+        for (const std::string& a : args) {
+            line += ' ';
+            quote_arg(line, a);
+        }
     }
     if (line.size() >= kProcCmdMax) return "cap.proc_args";
-    std::string block;
+    const auto wexe = to_wide(launch_exe);
+    auto wline = to_wide(line);
+    if (!wexe || !wline) return "cap.proc_args";
+    std::wstring wblock;
     if (env) {
-        for (const std::string& e : *env) block.append(e.c_str(), e.size() + 1);
-        if (block.empty()) block += '\0';
-        block += '\0';
+        for (const std::string& e : *env) {
+            auto we = to_wide(e);
+            if (!we) return "cap.proc_args";
+            wblock.append(*we);
+            wblock.push_back(L'\0');
+        }
+        if (wblock.empty()) wblock.push_back(L'\0');
+        wblock.push_back(L'\0');
     }
     Pipe theirs[3] = {}, ours[3] = {};
     const auto undo = [&](const char* why) {
@@ -590,7 +621,7 @@ inline const char* ChildProc::spawn(const std::string& exe, const std::vector<st
     std::vector<uint8_t> store(n);
     auto* list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(store.data());
     if (!InitializeProcThreadAttributeList(list, 1, 0, &n)) return undo("cap.io_error");
-    STARTUPINFOEXA si{};
+    STARTUPINFOEXW si{};
     si.StartupInfo.cb = sizeof(si);
     si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
     si.StartupInfo.hStdInput = theirs[0];
@@ -598,9 +629,10 @@ inline const char* ChildProc::spawn(const std::string& exe, const std::vector<st
     si.StartupInfo.hStdError = theirs[2];
     si.lpAttributeList = list;
     PROCESS_INFORMATION pi{};
+    const DWORD cflags = EXTENDED_STARTUPINFO_PRESENT | (env ? CREATE_UNICODE_ENVIRONMENT : 0u);
     const BOOL ok = UpdateProcThreadAttribute(list, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, theirs, sizeof(theirs), nullptr, nullptr) &&
-                    CreateProcessA(exe.c_str(), line.data(), nullptr, nullptr, TRUE, EXTENDED_STARTUPINFO_PRESENT, env ? block.data() : nullptr, nullptr,
-                                   &si.StartupInfo, &pi);
+                    CreateProcessW(wexe->c_str(), wline->data(), nullptr, nullptr, TRUE, cflags,
+                                   env ? static_cast<LPVOID>(wblock.data()) : nullptr, nullptr, &si.StartupInfo, &pi);
     const DWORD e = GetLastError();
     DeleteProcThreadAttributeList(list);
     SetLastError(e);
@@ -639,7 +671,17 @@ inline int64_t ChildProc::readable(int s, int wait_ms) noexcept {
         SetLastError(0);
         return kEof;
     }
-    if (n == 0 && wait_ms > 0) Sleep(1);
+    if (n == 0 && wait_ms > 0) {
+        for (int spin = 0; spin < 64 && n == 0; ++spin) {
+            SwitchToThread();
+            if (!PeekNamedPipe(p, nullptr, 0, nullptr, &n, nullptr)) {
+                if (GetLastError() != ERROR_BROKEN_PIPE) return kError;
+                SetLastError(0);
+                return kEof;
+            }
+        }
+        if (n == 0) Sleep(1);
+    }
     return int64_t(n);
 }
 inline int64_t ChildProc::read(int s, uint8_t* to, uint64_t len) noexcept {

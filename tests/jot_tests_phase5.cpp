@@ -1031,11 +1031,10 @@ void test_phase_6_5_v012() {
         pol.max_io_ops = 1024;
         pol.max_io_bytes = 4ull << 20;
         SupervisoryWatchdog wd{};
-        const GenericArg args[] = {GenericArg::region(tok_in.data(), tok_in.size(), 32),
+        const GenericArg args[] = {GenericArg::region_mut(tok_in.data(), tok_in.size(), 32),
                                    GenericArg::region_mut(pack.data(), pack.size(), 8),
                                    GenericArg::region_mut(work.data(), work.size(), 32),
-                                   GenericArg::region_mut(logits.data(), logits.size(), 32),
-                                   GenericArg::u64(3)};
+                                   GenericArg::region_mut(logits.data(), logits.size(), 32)};
         auto r = ffi_call_wave_supervised(*unit, irv.contract, args, pol, wd);
         fs::remove_all(sb, ec);
         check(r.has_value() && r->value.gpr_bits != kCapFailure && r->io.failures == 0,
@@ -1071,11 +1070,12 @@ void test_phase_6_5_v012() {
         pol.win_force_headless = true;
         pol.win_seed_events = {{3, 0, 120, 80}, {4, 1, 200, 110}};
         SupervisoryWatchdog wd{};
+        state[5] = 4;
+        state[6] = 1;
         const GenericArg args[] = {GenericArg::region_mut(state.data(), state.size(), 8),
                                    GenericArg::region_mut(pixels.data(), pixels.size(), 4),
                                    GenericArg::region_mut(ev.data(), ev.size(), 8),
-                                   GenericArg::region_mut(audio.data(), audio.size(), 2),
-                                   GenericArg::u64(4), GenericArg::u64(1)};
+                                   GenericArg::region_mut(audio.data(), audio.size(), 2)};
         auto r = ffi_call_wave_supervised(*unit, irv.contract, args, pol, wd);
         check(r.has_value() && r->value.gpr_bits != kCapFailure && r->io.failures == 0,
               "exec app_native_desktop.jots: " + (r ? r->io.last_error : r.error()));

@@ -115,19 +115,18 @@
   wave.return(%ok)
 }
 
-@axiom spec(TokIn:region<f32,16>, Pack:region_mut<u8,4096>, Work:region_mut<f32,16>, Logits:region_mut<f32,16>, token_id:u64) -> u64 {
+@axiom spec(TokIn:region_mut<f32,16>, Pack:region_mut<u8,4096>, Work:region_mut<f32,16>, Logits:region_mut<f32,16>) -> u64 {
   fp.mode(strict_ieee, ftz_daz=off)
-  axiom.grounding(dim: TokIn -> Logits, oracle: spec(TokIn,Pack,Work,Logits,0) >= 0)
+  axiom.grounding(dim: TokIn -> Logits, oracle: spec(TokIn,Pack,Work,Logits) >= 0)
   req region.disjoint_all(TokIn, Pack, Work, Logits)
   req proof.align(TokIn, 32)
   req proof.align(Pack, 8)
   req proof.align(Work, 32)
   req proof.align(Logits, 32)
-  req proof.size(token_id < 16)
-  ensures writes(Pack, Work, Logits)
+  ensures writes(TokIn, Pack, Work, Logits)
 }
 
-@topology topo(TokIn, Pack, Work, Logits, token_id) {
+@topology topo(TokIn, Pack, Work, Logits) {
   tier.residency(TokIn, l1_cache)
   tier.residency(Pack, l2_stream)
   tier.residency(Work, l1_cache)
@@ -139,7 +138,7 @@
   core.pin(pcore, efficiency_class > 0)
 }
 
-@wave pipe<W=1>(TokIn, Pack, Work, Logits, token_id) verifies_algebraic(spec) {
+@wave pipe<W=1>(TokIn, Pack, Work, Logits) verifies_algebraic(spec) {
   %plen:u64 = const.len(MODEL_PATH)
   %mm:u64 = cap.mmap_open_ro(MODEL_PATH, %plen)
   %bad:u64 = const.u64(18446744073709551615)

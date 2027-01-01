@@ -2916,12 +2916,18 @@ inline std::expected<SupervisedResult, std::string> ffi_call_wave_supervised(con
     cap.policy = &policy;
     cap.effective_caps = contract.granted_caps & policy.allowed_caps;
     cap.watchdog = &wd;
+    const auto& spans = unit.fn_spans();
     for (const ParallelSlot& w : unit.parallel_workers()) {  // Phase 4.4B: worker id -> verified helper entry
-        const auto& spans = unit.fn_spans();
         const uint64_t entry = w.span < spans.size() && spans[w.span].offset < unit.size()
                                    ? uint64_t(reinterpret_cast<uintptr_t>(unit.address())) + spans[w.span].offset
                                    : 0;
         cap.parallel.push_back(CapContext::ParallelEntry{entry, w.in_bytes, w.out_bytes});
+    }
+    for (uint32_t sp : contract.ffi_cb_spans) {
+        const uint64_t entry = sp < spans.size() && spans[sp].offset < unit.size()
+                                   ? uint64_t(reinterpret_cast<uintptr_t>(unit.address())) + spans[sp].offset
+                                   : 0;
+        cap.ffi_callbacks.push_back(entry);
     }
     auto r = ffi_detail::wave_generic_call<true>(unit, contract, args, &cap, wd.raw_flag());
     const WatchdogReport report = wd.finish();

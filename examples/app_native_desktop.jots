@@ -76,19 +76,18 @@
   wave.return(%ret_v)
 }
 
-@axiom spec(State:region_mut<u64,8>, Pixels:region_mut<u32,64000>, Ev:region_mut<u64,4>, Audio:region_mut<i16,256>, frames:u64, flags:u64) -> u64 {
+@axiom spec(State:region_mut<u64,8>, Pixels:region_mut<u32,64000>, Ev:region_mut<u64,4>, Audio:region_mut<i16,256>) -> u64 {
   fp.mode(strict_ieee, ftz_daz=off)
-  axiom.grounding(dim: State -> Pixels, oracle: spec(State,Pixels,Ev,Audio,0,1) >= 0)
+  axiom.grounding(dim: State -> Pixels, oracle: spec(State,Pixels,Ev,Audio) >= 0)
   req region.disjoint_all(State, Pixels, Ev, Audio)
   req proof.align(State, 8)
   req proof.align(Pixels, 4)
   req proof.align(Ev, 8)
   req proof.align(Audio, 2)
-  req proof.size(frames <= 32)
   ensures writes(State, Pixels, Ev, Audio)
 }
 
-@topology topo(State, Pixels, Ev, Audio, frames, flags) {
+@topology topo(State, Pixels, Ev, Audio) {
   tier.residency(State, l1_cache)
   tier.residency(Pixels, l2_stream)
   tier.residency(Ev, l1_cache)
@@ -100,14 +99,19 @@
   core.pin(pcore, efficiency_class > 0)
 }
 
-@wave pipe<W=1>(State, Pixels, Ev, Audio, frames, flags) verifies_algebraic(spec) {
+@fn desk_main(State:region_mut<u64, 8>, Pixels:region_mut<u32, 64000>, Ev:region_mut<u64, 4>, Audio:region_mut<i16, 256>) -> u64 {
+  proof.stack_bound(1024)
+  %fl_raw:u64 = load.scalar<u64>(State, 6)
+  %fl_zero:bool = cmp.eq(%fl_raw, 0)
+  %k1_d:u64 = const.u64(1)
+  %flags:u64 = select.scalar(%fl_zero, %k1_d, %fl_raw)
   store.scalar(State, 0, 160)
   store.scalar(State, 1, 100)
   store.scalar(State, 2, 0)
   store.scalar(State, 3, 0)
   store.scalar(State, 4, 0)
   %tlen:u64 = const.len(DESK_TITLE)
-  %win:u64 = cap.win_open(DESK_TITLE, %tlen, 320, 200, flags)
+  %win:u64 = cap.win_open(DESK_TITLE, %tlen, 320, 200, %flags)
   %bad:u64 = const.u64(18446744073709551615)
   %ok:bool = cmp.ne(%win, %bad)
   wave.if (%ok) -> (%res:u64) {
@@ -125,55 +129,64 @@
     }
     %aw:u64 = cap.win_audio_write(%win, Audio, 256)
     %ev_cnt0:u64 = const.u64(0)
-    wave.for %f = 0 to frames step 1 unroll(1) iter(%ev_cnt = %ev_cnt0) -> (%ev_total) {
-      proof.terminates(steps = 32)
-      proof.affine_bounds(%f < frames)
+    wave.while iter(%f = %ev_cnt0, %ev_cnt = %ev_cnt0) -> (%f_end, %ev_total) {
+      proof.terminates(max_steps = 4)
+      %f_go:bool = cmp.lt(%f, 4)
+      wave.cond(%f_go)
       %got:u64 = cap.win_poll_event(%win, Ev)
       %is_ev:bool = cmp.eq(%got, 1)
-      wave.if (%is_ev) -> (%ne:u64) {
-        %et:u64 = load.scalar<u64>(Ev, 0)
-        %ex:u64 = load.scalar<u64>(Ev, 2)
-        %ey:u64 = load.scalar<u64>(Ev, 3)
-        %m3:bool = cmp.eq(%et, 3)
-        %m4:bool = cmp.eq(%et, 4)
-        %is_m:bool = bit.or(%m3, %m4)
-        %cx0:u64 = load.scalar<u64>(State, 0)
-        %cy0:u64 = load.scalar<u64>(State, 1)
-        %ncx:u64 = select.scalar(%is_m, %ex, %cx0)
-        %ncy:u64 = select.scalar(%is_m, %ey, %cy0)
-        store.scalar(State, 0, %ncx)
-        store.scalar(State, 1, %ncy)
-        %prev_e:u64 = cap.atomic_add(State, 16, 1)
-        %pe0:u64 = bit.and(%prev_e, 0)
-        %inc1:u64 = iadd(1, %pe0)
-        %ne_v:u64 = iadd(%ev_cnt, %inc1)
-        wave.yield(%ne_v)
-      }
-      wave.else {
-        wave.yield(%ev_cnt)
-      }
+      %et:u64 = load.scalar<u64>(Ev, 0)
+      %ex:u64 = load.scalar<u64>(Ev, 2)
+      %ey:u64 = load.scalar<u64>(Ev, 3)
+      %m3:bool = cmp.eq(%et, 3)
+      %m4:bool = cmp.eq(%et, 4)
+      %m34:bool = bit.or(%m3, %m4)
+      %is_m:bool = bit.and(%is_ev, %m34)
+      %cx0:u64 = load.scalar<u64>(State, 0)
+      %cy0:u64 = load.scalar<u64>(State, 1)
+      %ncx:u64 = select.scalar(%is_m, %ex, %cx0)
+      %ncy:u64 = select.scalar(%is_m, %ey, %cy0)
+      store.scalar(State, 0, %ncx)
+      store.scalar(State, 1, %ncy)
+      %z_ev:u64 = const.u64(0)
+      %o_ev:u64 = const.u64(1)
+      %ev_inc:u64 = select.scalar(%is_ev, %o_ev, %z_ev)
+      %prev_e:u64 = cap.atomic_add(State, 16, %ev_inc)
+      %pe0:u64 = bit.and(%prev_e, 0)
+      %inc_ev:u64 = iadd(%ev_inc, %pe0)
+      %ne:u64 = iadd(%ev_cnt, %inc_ev)
       %psum:u64 = cap.parallel_for(render_desk_pixels, 64000, 4, State, Pixels, %f)
+      %z_p:u64 = bit.and(%psum, 0)
       %fc:u64 = cap.win_present(%win, Pixels, 64000)
+      %z_fc:u64 = bit.and(%fc, 0)
       %prev_f:u64 = cap.atomic_add(State, 24, 1)
+      %z_pf:u64 = bit.and(%prev_f, 0)
       %fp1:u64 = iadd(%f, 1)
       %cas_ok:u64 = cap.atomic_cas(State, 32, %f, %fp1)
-      %k1:u64 = iadd(%psum, %fc)
-      %k2:u64 = iadd(%k1, %prev_f)
-      %k3:u64 = iadd(%k2, %cas_ok)
-      %keep:u64 = bit.and(%k3, 0)
+      %z_c:u64 = bit.and(%cas_ok, 0)
+      %k1:u64 = bit.or(%z_p, %z_fc)
+      %k2:u64 = bit.or(%z_pf, %z_c)
+      %keep:u64 = bit.or(%k1, %k2)
       %next_ev:u64 = iadd(%ne, %keep)
-      wave.yield(%next_ev)
+      wave.yield(%fp1, %next_ev)
     }
+    %zf:u64 = bit.and(%f_end, 0)
     %cl:u64 = cap.win_close(%win)
     %hi_ev:u64 = bit.shl(%ev_total, 16)
     %r0:u64 = iadd(%aw, %cl)
-    %ret:u64 = iadd(%hi_ev, %r0)
+    %r1:u64 = iadd(%hi_ev, %r0)
+    %ret:u64 = iadd(%r1, %zf)
     wave.yield(%ret)
   }
   wave.else {
     wave.yield(%bad)
   }
   wave.return(%res)
+}
+
+@wave pipe<W=1>(State, Pixels, Ev, Audio) verifies_algebraic(spec) {
+  %rc:u64 = call.direct(desk_main, State, Pixels, Ev, Audio)
+  wave.return(%rc)
 }
 
 @silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {

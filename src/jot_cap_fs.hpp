@@ -25,6 +25,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -184,7 +185,7 @@ public:
     template <class T>
     using Result = std::expected<T, const char*>;
     struct Open {
-        bool read = false, write = false, create = false, truncate = false, append = false;
+        bool read = false, write = false, create = false, truncate = false, append = false, exclusive = false;
         unsigned mode = 0666;  // POSIX permissions of a created file, before the umask
     };
 
@@ -201,7 +202,8 @@ public:
         if (const char* e = walk()) return std::unexpected(e);
 #ifdef _WIN32
         const DWORD access = (how.read ? GENERIC_READ : 0u) | (how.write ? GENERIC_WRITE : 0u);
-        auto f = open_checked(path_, access, FILE_SHARE_READ | FILE_SHARE_WRITE, how.create ? OPEN_ALWAYS : OPEN_EXISTING, 0);
+        const DWORD share = how.exclusive ? 0u : DWORD(FILE_SHARE_READ | FILE_SHARE_WRITE);
+        auto f = open_checked(path_, access, share, how.create ? OPEN_ALWAYS : OPEN_EXISTING, 0);
         if (!f) return f;
         BY_HANDLE_FILE_INFORMATION info{};
         if (GetFileType(f->get()) != FILE_TYPE_DISK || !GetFileInformationByHandle(f->get(), &info) ||
@@ -217,6 +219,7 @@ public:
         if (!f) return std::unexpected(link_or_io(errno));
         struct stat st{};
         if (::fstat(f.get(), &st) != 0 || !S_ISREG(st.st_mode)) return std::unexpected("cap.io_error");
+        if (how.exclusive && ::flock(f.get(), LOCK_EX | LOCK_NB) != 0) return std::unexpected("cap.io_error");
         if (how.truncate && ::ftruncate(f.get(), 0) != 0) return std::unexpected("cap.io_error");
         return f;
 #endif
@@ -444,6 +447,35 @@ private:
     }
 #endif
 };
+
+// v0.5.0 (P-2): policy-aware unconfined read-only open for cap.mmap_open_ro when no fs_sandbox_root is configured.
+// Uses UTF-8 -> UTF-16 CreateFileW on Windows and open(..., O_RDONLY | O_CLOEXEC) on Linux; rejects NUL bytes and directories.
+inline SandboxFs::Result<OsFd> open_unconfined_ro(std::string_view utf8_path) {
+    if (utf8_path.empty() || utf8_path.find('\0') != std::string_view::npos) return std::unexpected("cap.bad_path");
+#ifdef _WIN32
+    const int wn = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8_path.data(), int(utf8_path.size()), nullptr, 0);
+    if (wn <= 0) return std::unexpected("cap.bad_path");
+    std::wstring wpath(size_t(wn), L'\0');
+    if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8_path.data(), int(utf8_path.size()), wpath.data(), wn) <= 0) {
+        return std::unexpected("cap.bad_path");
+    }
+    OsFd f(CreateFileW(wpath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
+    if (!f) return std::unexpected("cap.io_error");
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (GetFileType(f.get()) != FILE_TYPE_DISK || !GetFileInformationByHandle(f.get(), &info) ||
+        (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return std::unexpected("cap.io_error");
+    }
+    return f;
+#else
+    std::string p(utf8_path);
+    OsFd f(::open(p.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY));
+    if (!f) return std::unexpected("cap.io_error");
+    struct stat st{};
+    if (::fstat(f.get(), &st) != 0 || !S_ISREG(st.st_mode)) return std::unexpected("cap.io_error");
+    return f;
+#endif
+}
 
 }  // namespace cap_detail
 }  // namespace jot

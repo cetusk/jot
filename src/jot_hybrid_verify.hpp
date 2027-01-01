@@ -1031,6 +1031,7 @@ struct UnitModel {
     CapOpSet ir_io_ops_mask;            // CapOpId k appears in some body (Phase 4.10C: ids up to 71, a 128-bit pair)
     bool wide_caps = false;             // Phase 4.4: a cap.* operation with more than 4 arguments (384-byte context)
     std::vector<std::string> parallel_workers{};  // Phase 4.4B: worker id -> @fn name (tcb_detail::parallel_worker_fns order)
+    std::vector<std::string> ffi_callbacks{};     // v0.5.0 (P-3): user @fn callback slot -> @fn name (tcb_detail::ffi_callback_fns order)
     size_t n_cap_io = 0, n_polls = 0;   // cap.<io op>(...) / cap.watchdog_poll() statements
     // certificate side (bound by preconditions()): the gate span is split off the listing the generic tiers reason about
     uint32_t cert_granted = 0, cert_used = 0;
@@ -1448,6 +1449,9 @@ inline UnitModel build_model(const UnitIR& source) {
         }
         for (uint32_t k : tcb_detail::parallel_worker_fns(ir)) {
             if (k >= 1 && k <= names.size()) M.parallel_workers.push_back(names[k - 1]);
+        }
+        for (uint32_t k : tcb_detail::ffi_callback_fns(ir)) {
+            if (k >= 1 && k <= names.size()) M.ffi_callbacks.push_back(names[k - 1]);
         }
     }
     // Phase 2.4: @cap.grant(...) (the TCB's own lattice parser; verify_ir already rejected malformed grants) and every
@@ -12349,7 +12353,7 @@ private:
             case kOpFsOpen: {
                 if (!in_bounds(b[0], w[1], false)) return fail("cap.buffer_bounds");
                 const uint64_t fl = w[2];
-                if ((fl & ~uint64_t(31)) != 0 || (fl & 3) == 0 || ((fl & 28) != 0 && (fl & 2) == 0)) return fail("cap.bad_flags");
+                if ((fl & ~uint64_t(63)) != 0 || (fl & 3) == 0 || ((fl & 28) != 0 && (fl & 2) == 0)) return fail("cap.bad_flags");
                 if (((fl & 1) && !(granted_ & kCapFsRead)) || ((fl & 30) && !(granted_ & kCapFsWrite))) return fail("cap.permission_denied");
                 std::string path;
                 if (const char* e = path_of(0, w[1], path)) return fail(e);
@@ -13251,9 +13255,16 @@ private:
                 if (b[0].off > n || w[1] + w[2] > n - b[0].off) return fail("cap.buffer_bounds");
                 return (uint64_t(b[0].region) << 32) | (b[0].off + w[1]);
             }
-            case kOpFfiCallbackAddr: {  // (mode) -> deterministic non-zero callback token
-                if (w[0] >= kFfiCallbackModes) return fail("cap.invalid_arg");
+            case kOpFfiCallbackAddr: {  // (mode: 0..3 built-in, 4..19 user @fn) -> deterministic non-zero callback token
+                if (w[0] >= kFfiCallbackModes + kFfiUserCbMax) return fail("cap.invalid_arg");
                 return 0x4A4F544342000000ULL | w[0];
+            }
+            case kOpSelfExePath: {  // (Out:region_mut<u8>, cap:u64) -> full UTF-8 byte length
+                if (!in_bounds(b[0], w[1], true)) return fail("cap.buffer_bounds");
+                static constexpr std::string_view kMockExe = "/mock/jot_unit";
+                const uint64_t take = std::min<uint64_t>(kMockExe.size(), w[1]);
+                if (take != 0) std::memcpy(b[0].bytes->data() + b[0].off, kMockExe.data(), size_t(take));
+                return uint64_t(kMockExe.size());
             }
             case kOpFfiCallPtr: {  // (fn_ptr, Args:region<u64, N>, argc, fp_mask) -> u64
                 if (w[0] == 0 || w[2] > kFfiMaxArgs) return fail("cap.invalid_arg");
@@ -14457,6 +14468,13 @@ private:
                 }
                 w[k] = uint64_t(it - M_.parallel_workers.begin());
                 continue;
+            }
+            if (op == kOpFfiCallbackAddr && k == 0) {  // v0.5.0 (P-3): user @fn callback target
+                if (const auto it = std::find(M_.ffi_callbacks.begin(), M_.ffi_callbacks.end(), std::string(trim(a[k])));
+                    it != M_.ffi_callbacks.end()) {
+                    w[k] = kFfiCallbackModes + uint64_t(it - M_.ffi_callbacks.begin());
+                    continue;
+                }
             }
             bool is_region = false;
             if (sig[k] == 'X') {  // Phase 4.4 cap.ffi_call: a u64 or any region
@@ -22920,6 +22938,10 @@ inline void ir_cap_ops(const UnitModel& M, const std::vector<Param>& params, con
                         continue;
                     }
                     if (k[q] == 'u' || (k[q] == 'X' && !buffer(a[q]))) {
+                        if (u.name == "ffi_callback_addr" && q == 0 &&
+                            std::find(M.ffi_callbacks.begin(), M.ffi_callbacks.end(), std::string(trim(a[q]))) != M.ffi_callbacks.end()) {
+                            continue;
+                        }
                         if (!u64_operand(a[q])) {
                             fail(R, "tier1.p24_cap_args", where, std::format("'{}': argument {} ('{}') is not a u64 operand", s.head, q, trim(a[q])));
                         }

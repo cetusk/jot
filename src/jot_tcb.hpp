@@ -238,6 +238,8 @@ struct IrContract {
         friend bool operator==(const ParallelWorker&, const ParallelWorker&) = default;
     };
     std::vector<ParallelWorker> parallel_workers{};
+    // ---- v0.5.0 (P-3): user @fn C ABI callbacks registered by cap.ffi_callback_addr(fn_name) (1-based @fn indices) ----
+    std::vector<uint32_t> ffi_cb_spans{};
     // ---- Phase 4.1A: hard real-time requirements ---------------------------------------------------------
     bool zero_alloc = false;         // req proof.zero_alloc()
     uint64_t wcet_budget = 0;        // req proof.wcet_cycles(N); 0: not declared
@@ -404,6 +406,11 @@ inline void absorb_contract(Sha256& h, const IrContract& c) {
     // Phase S2: the @const table pool.
     str("JOT-CONTRACT/S2");
     h.update_u64(c.const_pool ? c.const_pool->tables.size() : 0);
+    if (!c.ffi_cb_spans.empty()) {
+        str("JOT-CONTRACT/0.5.0-FFICB");
+        h.update_u64(c.ffi_cb_spans.size());
+        for (uint32_t sp : c.ffi_cb_spans) h.update_u32(sp);
+    }
     if (c.const_pool) {
         for (const ConstTable& t : c.const_pool->tables) {
             str(t.name);
@@ -476,7 +483,7 @@ inline bool same_authenticated_fields(const IrContract& a, const IrContract& b) 
     // Phase 2.3 / 2.4 fields (absorb_contract order).
     return a.arena_reqs == b.arena_reqs && a.borrow_reqs == b.borrow_reqs && a.pow2_params == b.pow2_params &&
            a.granted_caps == b.granted_caps && a.zero_alloc == b.zero_alloc && a.wcet_budget == b.wcet_budget &&
-           a.parallel_workers == b.parallel_workers && same_const_pool(a, b);
+           a.parallel_workers == b.parallel_workers && a.ffi_cb_spans == b.ffi_cb_spans && same_const_pool(a, b);
 }
 
 // Phase 2.2 naming alias (PHASE_2_2_SPEC): field-wise equality of the authenticated contract fields.
@@ -1243,6 +1250,39 @@ inline std::vector<uint32_t> parallel_worker_fns(const UnitIR& ir) {
         for (const Stmt& s : body) {
             for (const auto& a : parallel_for_args(s.head)) {
                 if (a && !a->empty()) named.insert(std::string(trim((*a)[0])));
+            }
+            self(self, s.body);
+        }
+    };
+    for (const Directive& d : ir.directives) {
+        if (d.name == "wave" || d.name == "fn") walk(walk, d.body);
+    }
+    std::vector<uint32_t> out;
+    uint32_t k = 0;
+    for (const Directive& d : ir.directives) {
+        if (d.name != "fn") continue;
+        ++k;
+        if (named.count(fn_directive_name(d))) out.push_back(k);
+    }
+    return out;
+}
+
+// v0.5.0 (P-3): @fn names passed to cap.ffi_callback_addr(<fn>) anywhere in the unit, in @fn declaration order (1-based indices).
+inline std::vector<uint32_t> ffi_callback_fns(const UnitIR& ir) {
+    std::set<std::string> named;
+    const auto walk = [&](const auto& self, const std::vector<Stmt>& body) -> void {
+        for (const Stmt& s : body) {
+            const std::string_view h = s.head;
+            for (size_t pos = 0; (pos = h.find("cap.ffi_callback_addr(", pos)) != std::string_view::npos;) {
+                const size_t open = pos + 21;
+                const size_t close = h.find(')', open + 1);
+                if (close != std::string_view::npos) {
+                    const std::string_view a = trim(h.substr(open + 1, close - open - 1));
+                    if (!a.empty() && is_ident(a, false)) named.insert(std::string(a));
+                    pos = close + 1;
+                } else {
+                    break;
+                }
             }
             self(self, s.body);
         }
@@ -5628,6 +5668,28 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
             if (c.parallel_workers.size() > kParallelMaxWorkers) {
                 add("ir.parallel_worker", "@wave", std::format("more than {} distinct cap.parallel_for workers", kParallelMaxWorkers));
             }
+        }
+    }
+    // v0.5.0 (P-3): user @fn C ABI callbacks registered by cap.ffi_callback_addr(fn_name)
+    {
+        auto& c = res.contract;
+        const std::vector<uint32_t> cbs = tcb_detail::ffi_callback_fns(ir);
+        for (uint32_t k : cbs) {
+            if (k == 0 || k > c.fns.size()) continue;
+            const IrContract::IrFnSpec& f = c.fns[k - 1];
+            bool ok = f.params.size() <= 4 && f.ret_type != "f32" && f.ret_type != "f64";
+            for (const auto& p : f.params) {
+                if (p.is_region || scalar_is_float(p.scalar)) ok = false;
+            }
+            if (!ok) {
+                add("ir.ffi_callback", "@fn " + f.name,
+                    "cap.ffi_callback_addr user @fn must take 0..4 scalar integer parameters and return void or an integer");
+            } else {
+                c.ffi_cb_spans.push_back(k);
+            }
+        }
+        if (c.ffi_cb_spans.size() > kFfiUserCbMax) {
+            add("ir.ffi_callback", "@wave", std::format("more than {} distinct cap.ffi_callback_addr user @fns", kFfiUserCbMax));
         }
     }
     tcb_detail::check_ensures_contracts(ir, res.contract, D);

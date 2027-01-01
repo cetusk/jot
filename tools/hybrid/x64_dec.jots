@@ -1007,7 +1007,7 @@
         call.direct(hf_20, W, %t18, %t25)
         %c28_0:bool = cmp.gt(%r21, 82)
         %c28_f1:bool = cmp.ge(%r21, 103)
-        %c28_f2:bool = cmp.le(%r21, 110)
+        %c28_f2:bool = cmp.le(%r21, 111)
         %c28_ff:bool = bit.and(%c28_f1, %c28_f2)
         %c28_nf:bool = bit.xor(%c28_ff, 1)
         %c28:bool = bit.and(%c28_0, %c28_nf)

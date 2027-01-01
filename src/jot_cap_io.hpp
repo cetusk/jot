@@ -674,6 +674,8 @@ struct CapContext {
         uint64_t in_bytes = 0, out_bytes = 0;
     };
     std::vector<ParallelEntry> parallel{};
+    // v0.5.0 (P-3): user @fn C ABI callback addresses registered for cap.ffi_callback_addr(fn_name)
+    std::vector<uint64_t> ffi_callbacks{};
     // Phase 4.5: the persistent worker pool and the per-call scratch it reuses (created by the first cap.parallel_for;
     // its destructor joins every worker thread)
     struct ParallelScratch {
@@ -975,12 +977,12 @@ inline constexpr uint64_t kSleepMaxNs = 60'000'000'000ull;     // one cap.sleep_
 inline constexpr uint64_t kNetTimeoutMaxMs = 60'000;           // one blocking net call waits at most 60 s
 inline constexpr uint64_t kArenaMaxBytes = uint64_t(1) << 32;  // 4 GiB per arena
 inline constexpr uint64_t kNetTimeout = kCapFailure - 1;       // cap.net_recv / net_udp_recv_from: no data within the timeout
-inline constexpr uint64_t kFsOpenRead = 1, kFsOpenWrite = 2, kFsOpenCreate = 4, kFsOpenTrunc = 8, kFsOpenAppend = 16;
+inline constexpr uint64_t kFsOpenRead = 1, kFsOpenWrite = 2, kFsOpenCreate = 4, kFsOpenTrunc = 8, kFsOpenAppend = 16, kFsOpenExclLock = 32;
 inline constexpr uint64_t kIpLoopback = 0x7F000001u;
 
-// The flags cap.fs_open accepts: known bits only, READ or WRITE, and CREATE / TRUNC / APPEND only together with WRITE.
+// The flags cap.fs_open accepts: known bits only, READ or WRITE, CREATE / TRUNC / APPEND only together with WRITE, and optional EXCL_LOCK (32).
 inline constexpr bool fs_open_flags_ok(uint64_t f) noexcept {
-    return (f & ~uint64_t(31)) == 0 && (f & 3) != 0 && ((f & 28) == 0 || (f & kFsOpenWrite) != 0);
+    return (f & ~uint64_t(63)) == 0 && (f & 3) != 0 && ((f & 28) == 0 || (f & kFsOpenWrite) != 0);
 }
 
 #ifdef _WIN32
@@ -1296,7 +1298,7 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                 const uint64_t fl = a[2];
                 if (!in_bounds(c, a[0], a[1], false)) return fail(c, "cap.buffer_bounds");
                 if (!fs_open_flags_ok(fl)) return fail(c, "cap.bad_flags");
-                if (((fl & kFsOpenRead) && !(c.effective_caps & kCapFsRead)) || ((fl & ~kFsOpenRead) && !(c.effective_caps & kCapFsWrite))) {
+                if (((fl & kFsOpenRead) && !(c.effective_caps & kCapFsRead)) || ((fl & 30u) && !(c.effective_caps & kCapFsWrite))) {
                     return fail(c, "cap.permission_denied");
                 }
                 auto path = path_arg(a[0], a[1]);
@@ -1312,6 +1314,7 @@ inline uint64_t dispatch44(CapContext& c, uint32_t op_id, const std::array<uint6
                                      .create = (fl & kFsOpenCreate) != 0,
                                      .truncate = (fl & kFsOpenTrunc) != 0,
                                      .append = (fl & kFsOpenAppend) != 0,
+                                     .exclusive = (fl & kFsOpenExclLock) != 0,
                                      .mode = 0644});
                 if (!h) return fail(c, h.error());
                 R.files[slot].h = h->release();
@@ -2018,6 +2021,29 @@ inline uint64_t exec_call(CapContext& c, uint64_t handle, uint64_t frame, uint64
     return 0;
 }
 
+// v0.5.0 (P-3): 16 C ABI trampolines for arbitrary user @fn callbacks under @cap.grant(ffi)
+struct FfiUserCbTable {
+    static inline uint64_t targets[kFfiUserCbMax]{};
+#ifdef _WIN32
+    using JotFn = uint64_t (*)(uint64_t, uint64_t, uint64_t, uint64_t);
+#else
+    using JotFn = uint64_t(__attribute__((ms_abi)) *)(uint64_t, uint64_t, uint64_t, uint64_t);
+#endif
+    template <size_t K>
+    static uint64_t tramp(uint64_t x0, uint64_t x1, uint64_t x2, uint64_t x3) noexcept {
+        const uint64_t addr = targets[K];
+        if (!addr) return 0;
+        return reinterpret_cast<JotFn>(uintptr_t(addr))(x0, x1, x2, x3);
+    }
+    static uintptr_t entry(size_t k) noexcept {
+        static constexpr uint64_t (*kTramps[16])(uint64_t, uint64_t, uint64_t, uint64_t) = {
+            &tramp<0>,  &tramp<1>,  &tramp<2>,  &tramp<3>,  &tramp<4>,  &tramp<5>,  &tramp<6>,  &tramp<7>,
+            &tramp<8>,  &tramp<9>,  &tramp<10>, &tramp<11>, &tramp<12>, &tramp<13>, &tramp<14>, &tramp<15>,
+        };
+        return k < 16 ? reinterpret_cast<uintptr_t>(kTramps[k]) : 0;
+    }
+};
+
 inline uint64_t dispatch_hi(CapContext& c, uint32_t op_id, const std::array<uint64_t, abi::kCapArgsMax>& a) noexcept {
     using Deadline = std::chrono::steady_clock::time_point;
     const CapPolicy& P = *c.policy;
@@ -2033,10 +2059,16 @@ inline uint64_t dispatch_hi(CapContext& c, uint32_t op_id, const std::array<uint
     const auto deadline_in = [](uint64_t ms) -> Deadline {
         return std::chrono::steady_clock::now() + std::chrono::milliseconds(std::min(ms, kProcTimeoutMaxMs));
     };
-    // Between two looks at a child: false once the deadline has passed.
-    const auto pause = [](Deadline until) {
+    // Between two looks at a child: micro-spin yield first for sub-ms IPC latency, then 1 ms sleep until deadline.
+    uint32_t pause_spins = 0;
+    const auto pause = [&](Deadline until) {
         if (std::chrono::steady_clock::now() >= until) return false;
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        if (pause_spins < 64) {
+            ++pause_spins;
+            std::this_thread::yield();
+        } else {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
         return true;
     };
     try {
@@ -2217,13 +2249,17 @@ inline uint64_t dispatch_hi(CapContext& c, uint32_t op_id, const std::array<uint
                 c.telemetry.win_audio_samples += written;
                 return written;
             }
-            case kOpMmapOpenRo: {  // (path, path_len) -> handle (sandbox-confined read-only mmap)
+            case kOpMmapOpenRo: {  // (path, path_len) -> handle (policy-aware read-only mmap)
                 if (!in_bounds(c, a[0], a[1], false)) return fail(c, "cap.buffer_bounds");
                 if (a[1] == 0 || a[1] > 4096) return fail(c, "cap.bad_path");
-                if (P.fs_sandbox_root.empty()) return fail(c, "cap.sandbox_denied: no sandbox root");
                 const std::string_view rel(reinterpret_cast<const char*>(ptr(a[0])), size_t(a[1]));
-                SandboxFs sf(P.fs_sandbox_root, rel);
-                auto fd = sf.open(SandboxFs::Open{.read = true});  // read-only regular file inside sandbox root
+                SandboxFs::Result<OsFd> fd = [&]() {
+                    if (!P.fs_sandbox_root.empty()) {
+                        SandboxFs sf(P.fs_sandbox_root, rel);
+                        return sf.open(SandboxFs::Open{.read = true});
+                    }
+                    return open_unconfined_ro(rel);
+                }();
                 if (!fd) return fail(c, fd.error());
                 auto& T = res().mmaps;
                 const auto it = std::ranges::find_if(T, [](const MmapView& m) { return !m.used; });
@@ -2473,14 +2509,6 @@ inline uint64_t dispatch_hi(CapContext& c, uint32_t op_id, const std::array<uint
                 if (lib == nullptr || lib->h == nullptr || a[0] != cap_handle(lib->gen, lslot)) return fail(c, "cap.bad_handle");
                 std::string name(reinterpret_cast<const char*>(uintptr_t(a[1])), size_t(a[2]));
                 if (name.find('\0') != std::string::npos) return fail(c, "cap.invalid_arg");
-                size_t free_i = kFfiSymSlots;
-                for (size_t i = 0; i < kFfiSymSlots; ++i) {
-                    if (c.res->ffi_syms[i].fn == nullptr) {
-                        free_i = i;
-                        break;
-                    }
-                }
-                if (free_i == kFfiSymSlots) return fail(c, "cap.handles_exhausted");
                 FfiFn fn = nullptr;
 #ifdef _WIN32
                 FARPROC p = GetProcAddress(static_cast<HMODULE>(lib->h), name.c_str());
@@ -2490,6 +2518,21 @@ inline uint64_t dispatch_hi(CapContext& c, uint32_t op_id, const std::array<uint
                 std::memcpy(&fn, &p, sizeof(fn));
 #endif
                 if (fn == nullptr) return fail(c, "cap.ffi_denied");
+                // v0.5.0 (P-3): deduplicate existing live (lib_slot, lib_gen, fn) entries so repeated lookups consume 0 extra slots
+                for (size_t i = 0; i < kFfiSymSlots; ++i) {
+                    const auto& e = c.res->ffi_syms[i];
+                    if (e.fn == fn && e.lib_slot == uint32_t(lslot) && e.lib_gen == lib->gen) {
+                        return cap_handle(e.gen, uint64_t(i + 1));
+                    }
+                }
+                size_t free_i = kFfiSymSlots;
+                for (size_t i = 0; i < kFfiSymSlots; ++i) {
+                    if (c.res->ffi_syms[i].fn == nullptr) {
+                        free_i = i;
+                        break;
+                    }
+                }
+                if (free_i == kFfiSymSlots) return fail(c, "cap.handles_exhausted");
                 auto& s = c.res->ffi_syms[free_i];
                 s.fn = fn;
                 s.lib_slot = uint32_t(lslot);
@@ -2640,7 +2683,7 @@ inline uint64_t dispatch_hi(CapContext& c, uint32_t op_id, const std::array<uint
                 if (a[0] > std::numeric_limits<uint64_t>::max() - a[1]) return fail(c, "cap.buffer_bounds");
                 return a[0] + a[1];
             }
-            case kOpFfiCallbackAddr: {  // (mode) -> certified C ABI trampoline fn ptr
+            case kOpFfiCallbackAddr: {  // (mode: 0..3 built-in, 4..19 user @fn) -> certified C ABI trampoline fn ptr
                 static const auto cmp_i64_asc = +[](const void* pa, const void* pb) noexcept -> int32_t {
                     int64_t va = 0, vb = 0;
                     std::memcpy(&va, pa, sizeof(va));
@@ -2660,14 +2703,44 @@ inline uint64_t dispatch_hi(CapContext& c, uint32_t op_id, const std::array<uint
                     return *ctx;
                 };
                 uintptr_t addr = 0;
-                switch (a[0]) {
-                    case 0: addr = reinterpret_cast<uintptr_t>(cmp_i64_asc); break;
-                    case 1: addr = reinterpret_cast<uintptr_t>(cmp_i64_desc); break;
-                    case 2: addr = reinterpret_cast<uintptr_t>(cb_add2); break;
-                    case 3: addr = reinterpret_cast<uintptr_t>(cb_store_ctx); break;
-                    default: return fail(c, "cap.invalid_arg");
+                if (a[0] < kFfiCallbackModes) {
+                    switch (a[0]) {
+                        case 0: addr = reinterpret_cast<uintptr_t>(cmp_i64_asc); break;
+                        case 1: addr = reinterpret_cast<uintptr_t>(cmp_i64_desc); break;
+                        case 2: addr = reinterpret_cast<uintptr_t>(cb_add2); break;
+                        case 3: addr = reinterpret_cast<uintptr_t>(cb_store_ctx); break;
+                        default: return fail(c, "cap.invalid_arg");
+                    }
+                    return uint64_t(addr);
                 }
-                return uint64_t(addr);
+                const uint64_t uidx = a[0] - kFfiCallbackModes;
+                if (uidx >= kFfiUserCbMax || uidx >= c.ffi_callbacks.size() || c.ffi_callbacks[size_t(uidx)] == 0) {
+                    return fail(c, "cap.invalid_arg");
+                }
+                FfiUserCbTable::targets[size_t(uidx)] = c.ffi_callbacks[size_t(uidx)];
+                return uint64_t(FfiUserCbTable::entry(size_t(uidx)));
+            }
+            case kOpSelfExePath: {  // (Out:region_mut<u8>, cap:u64) -> full UTF-8 byte length
+                if (!in_bounds(c, a[0], a[1], true)) return fail(c, "cap.buffer_bounds");
+                std::string path_u8;
+#ifdef _WIN32
+                std::wstring wbuf(32768, L'\0');
+                const DWORD wn = GetModuleFileNameW(nullptr, wbuf.data(), DWORD(wbuf.size()));
+                if (wn == 0 || wn >= wbuf.size()) return fail(c, "cap.io_error");
+                const int u8n = WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), int(wn), nullptr, 0, nullptr, nullptr);
+                if (u8n <= 0) return fail(c, "cap.io_error");
+                path_u8.resize(size_t(u8n));
+                WideCharToMultiByte(CP_UTF8, 0, wbuf.data(), int(wn), path_u8.data(), u8n, nullptr, nullptr);
+#else
+                char buf[4096];
+                const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+                if (n <= 0) return fail(c, "cap.io_error");
+                path_u8.assign(buf, size_t(n));
+#endif
+                const uint64_t take = std::min<uint64_t>(path_u8.size(), a[1]);
+                if (take != 0) std::memcpy(ptr(a[0]), path_u8.data(), size_t(take));
+                c.telemetry.io_bytes += take;
+                return uint64_t(path_u8.size());
             }
             default: return fail(c, "cap.permission_denied");
         }
@@ -2684,7 +2757,7 @@ inline uint64_t dispatch_hi(CapContext& c, uint32_t op_id, const std::array<uint
 // min(length, capacity) of it.
 inline bool trace_counted(uint32_t op, size_t k) noexcept {
     switch (op) {
-        case kOpStdioRead: return k == 0;
+        case kOpStdioRead: case kOpSelfExePath: return k == 0;
         case kOpArgsCopy: case kOpFsFdRead: case kOpFsFdReadAt: case kOpNetRecv: case kOpNetRecvAt: case kOpNetUdpRecvFrom: return k == 1;
         case kOpFsRead: case kOpEnvGet: case kOpFsReaddir: case kOpNetResolve: case kOpProcIo: case kOpMmapRead: case kOpGpuDownload: return k == 2;
         default: return false;
@@ -2856,20 +2929,37 @@ inline uint64_t dispatch(uint32_t op_id, abi::KernelCtx* ctx, uint64_t caller_rs
         open_stack_window(*c, caller_rsp);
         return replay_one(*c, *t, op_id, ctx, caller_rsp);
     }
+    const bool is_ffi_call = op_id == kOpFfiCallU64 || op_id == kOpFfiCallEx || op_id == kOpFfiCallPtr;
+    if (!is_ffi_call) {
 #ifdef _WIN32
-    SetLastError(0);
+        SetLastError(0);
 #else
-    errno = 0;
+        errno = 0;
 #endif
+    }
     if (t != nullptr) trace_watchdog(*c, *t, t->seq);
     const uint64_t failures = c != nullptr ? c->telemetry.failures : 0;
     if (c != nullptr) c->telemetry.timed_out = false;
     const uint64_t r = dispatch_live(op_id, ctx, caller_rsp);
+    uint32_t ffi_os_err = 0;
+    if (is_ffi_call) {
+#ifdef _WIN32
+        ffi_os_err = uint32_t(GetLastError());
+#else
+        ffi_os_err = uint32_t(errno);
+#endif
+    }
     if (c == nullptr) return r;
     // Phase 4.7.5: UINT64_MAX - 1 is a timeout only for the operations whose contract says so (a receive or a key read); any
     // other operation (cap.parallel_for's worker sum, cap.ffi_call's result) may return that value as an ordinary success
     const bool timed = op_id == kOpNetRecv || op_id == kOpNetRecvAt || op_id == kOpNetUdpRecvFrom || op_id == kOpTtyReadKey;
-    if (c->telemetry.failures == failures && op_id != kOpLastError) c->telemetry.last_error_code = (timed && r == kNetTimeout) || c->telemetry.timed_out ? cap_err_pack(kErrTimeout, 0) : 0;
+    if (c->telemetry.failures == failures && op_id != kOpLastError) {
+        if (is_ffi_call) {
+            c->telemetry.last_error_code = cap_err_pack(0, ffi_os_err);
+        } else {
+            c->telemetry.last_error_code = (timed && r == kNetTimeout) || c->telemetry.timed_out ? cap_err_pack(kErrTimeout, 0) : 0;
+        }
+    }
     if (t != nullptr && !t->replay) {
         try {
             CapTraceEntry e;
@@ -2894,6 +2984,13 @@ inline uint64_t dispatch(uint32_t op_id, abi::KernelCtx* ctx, uint64_t caller_rs
         } catch (...) {
         }
         trace_watchdog(*c, *t, t->seq);
+    }
+    if (is_ffi_call) {
+#ifdef _WIN32
+        SetLastError(DWORD(ffi_os_err));
+#else
+        errno = int(ffi_os_err);
+#endif
     }
     return r;
 }

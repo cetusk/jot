@@ -947,12 +947,44 @@
     %z:u64 = call.direct(jb_ext2_v33, %s)
     call.direct(jb_ext2_put2, Work, Out, %z)
     %v16:u64 = call.direct(jb_ext2_v16, %s)
-    call.direct(jb_ext2_put2, Work, Out, %v16)
+    %sb_f:u64 = load.scalar<u64>(Work, 200008)
+    %sb_b:u64 = bit.and(%sb_f, 1)
+    call.direct(put_8, Work, Out, %v16)
+    call.direct(put_8, Work, Out, %sb_b)
     %ff:u64 = bit.and(%s, 1024)
     %bf:bool = cmp.ne(%ff, 0)
-    %k15_f:u64 = const.u64(255)
-    %v48:u64 = select.scalar(%bf, %k15_f, %k0)
-    call.direct(jb_ext2_put2, Work, Out, %v48)
+    %k255_f:u64 = const.u64(255)
+    %v48_0:u64 = select.scalar(%bf, %k255_f, %k0)
+    %se:u64 = bit.and(%s, 2)
+    %bse:bool = cmp.ne(%se, 0)
+    %k256_f:u64 = const.u64(256)
+    %v48_1:u64 = select.scalar(%bse, %k256_f, %k0)
+    %v48:u64 = bit.or(%v48_0, %v48_1)
+    call.direct(put_8, Work, Out, %v48)
+    %ncb:u64 = load.scalar<u64>(Work, 121180)
+    %has_cb:bool = cmp.ne(%ncb, 0)
+    %cb_hi:u64 = bit.shl(%ncb, 32)
+    %cb_meta0:u64 = bit.or(%cb_hi, 16)
+    %cb_meta:u64 = select.scalar(%has_cb, %cb_meta0, %k0)
+    call.direct(put_8, Work, Out, %cb_meta)
+    wave.if (%has_cb) {
+      %cb_entry:u64 = load.scalar<u64>(Work, 4096)
+      wave.for %jcb = 0 to 16 step 1 unroll(1) {
+        proof.terminates(steps = 16)
+        proof.affine_bounds(%jcb < 16)
+        %cblive:bool = cmp.lt(%jcb, %ncb)
+        wave.if (%cblive) {
+          %cbat:u64 = iadd(121181, %jcb)
+          %cbf:u64 = call.direct(ld, Work, %cbat)
+          %cbfs:u64 = bit.shl(%cbf, 3)
+          %cbft:u64 = bit.and(%cbfs, 16376)
+          %cbfa:u64 = iadd(%cbft, 4096)
+          %cbcode:u64 = call.direct(ld, Work, %cbfa)
+          %cbrel:u64 = isub(%cbcode, %cb_entry)
+          call.direct(put_8, Work, Out, %cbrel)
+        }
+      }
+    }
   }
   wave.return_void
 }
@@ -1071,7 +1103,7 @@
     %t3:u64 = load.scalar<u64>(Work, 33)
     %t4:u64 = iadd(14, %t3)
     call.direct(emit_blob, Work, Out, %t4)
-    store.scalar(Work, 200059, 141496)
+    store.scalar(Work, 200059, 144576)
   }
   call.direct(jb_ext2_hi, Work, Out)
   %v:u64 = load.scalar<u64>(Work, 6)

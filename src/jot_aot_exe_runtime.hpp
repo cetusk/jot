@@ -178,6 +178,7 @@ struct ExeConfig {
     uint32_t ro_v033 = 0;                  // v0.3.3: .rodata offset of its ExeConstV033 (ext_ops_v033 != 0)
     uint32_t ro_v038 = 0;                  // v0.3.8: .rodata offset of its ExeConstV038 (ext_ops_v038 != 0)
     uint32_t ro_v048 = 0;                  // v0.4.8: .rodata offset of its ExeConstV048 (ext_ops_v048 != 0)
+    std::vector<uint32_t> ffi_cb_offsets{}; // v0.5.0 (P-3): code offsets of user @fn callbacks for cap.ffi_callback_addr
     // Phase 4.5 §3: cap.parallel_for runs on a persistent worker pool (PoolState after ExtState, kWinImportsPool). Phase 4.5B:
     // the Stage 1 DISPATCH_EXT_* blobs carry the same pool (stage1_ext_config), so every extended Stage 1 image has it too.
     bool persistent_pool = true;
@@ -420,6 +421,7 @@ struct HiState {
     uint64_t arg4, arg5;              // cap_args[4..5]
     uint64_t slot;                    // the 1-based slot being filled
     uint64_t ts[2], deadline;         // monotonic milliseconds
+    uint64_t spin_cnt;                // v0.5.0 (P-2): short micro-spin count before Sleep(1) in tick()
     uint64_t tmp[4];
     uint64_t pipe[2 * 4];             // {read end, write end} of each pipe: Windows HANDLE[4][2] | Linux int[4][2]
     uint64_t sec[3][4];               // cap.exec_load: the code, read-only and record sections = {va, offset, bytes, how many}
@@ -468,15 +470,24 @@ struct V016Mmap {
     uint64_t pad[3];
 };
 static_assert(sizeof(V016Mmap) == 64);
-enum V016Fn : uint32_t { kV16GetFileSizeEx, kV16CreateFileMappingA, kV16MapViewOfFile, kV16UnmapViewOfFile, kV16FnCount };
+enum V016Fn : uint32_t {
+    kV16GetFileSizeEx,
+    kV16CreateFileMappingA,
+    kV16MapViewOfFile,
+    kV16UnmapViewOfFile,
+    kV16MultiByteToWideChar,
+    kV16CreateFileW,
+    kV16FnCount
+};
 inline constexpr std::array<std::string_view, kV16FnCount> kV016FnNames = {
-    "GetFileSizeEx", "CreateFileMappingA", "MapViewOfFile", "UnmapViewOfFile"};
+    "GetFileSizeEx", "CreateFileMappingA", "MapViewOfFile", "UnmapViewOfFile", "MultiByteToWideChar", "CreateFileW"};
 struct V016State {
     V016Mmap mmaps[kMmapSlots];
     uint64_t fn[kV16FnCount];
     uint64_t ready, slot, tmp[4];
     uint8_t stat[256];
     uint8_t path[4104];
+    uint16_t wpath[4104];  // v0.5.0 (P-2): UTF-16LE converted path for CreateFileW
 };
 static_assert(std::is_standard_layout_v<V016State> && sizeof(V016State) % 8 == 0);
 struct ExeConstV016 {
@@ -548,31 +559,54 @@ inline constexpr uint64_t allowed_v033_ops(uint32_t granted_caps) noexcept {
 }
 static_assert(allowed_v033_ops(kCapFsRead | kCapFsWrite) == 0xFFu && allowed_v033_ops(kCapFsRead) == 0x7Bu);
 
-// ---- v0.3.8: standalone zero-libc cap.win_* (72..76: Win32 GDI / Linux zero-libc framebuffer & PCM audio), emit_dispatch_v038
+// ---- v0.3.8 / v0.5.0 (P-2): standalone zero-libc cap.win_* (72..76: Unicode Win32 WndClass + IME + ring-buffered stereo/mono PCM audio)
 inline constexpr uint32_t kV038WinSlots = 4;
+inline constexpr uint32_t kV038EvRingCap = 32;
+inline constexpr uint32_t kV038AudioSlots = 8;
+struct V038AudioSlot {
+    uint8_t whdr[48];  // +0..+47   WAVEHDR
+    uint64_t buf_ptr;  // +48       VirtualAlloc PCM buffer
+    uint64_t buf_cap;  // +56       allocated bytes
+    uint64_t active;   // +64       1 = submitted to waveOut
+    uint64_t pad;      // +72
+};
+static_assert(sizeof(V038AudioSlot) == 80);
 struct V038Win {
-    uint64_t live;           // +0   0 = free, 1 = occupied
-    uint64_t closes;         // +8   generation = closes + 1
+    uint64_t live;           // +0    0 = free, 1 = occupied
+    uint64_t closes;         // +8    generation = closes + 1
     uint64_t width;          // +16
     uint64_t height;         // +24
-    uint64_t flags;          // +32  bit 0 = headless, bit 1 = pace_audio
-    uint64_t frames;         // +40  presented frame count
-    uint64_t last_hash;      // +48  FNV-1a 64-bit hash of last presented frame
-    uint64_t audio_samples;  // +56  total PCM i16 samples written
-    uint64_t hwnd;           // +64  Windows live HWND (0 when headless or Linux)
-    uint64_t hdc;            // +72  Windows live HDC (0 when headless or Linux)
-    uint64_t closed_flag;    // +80  1 if closed by user
-    uint64_t hwo;            // +88  Windows HWAVEOUT handle (0 when unopened)
-    uint64_t pad[4];         // +96..+127
+    uint64_t flags;          // +32   bit 0 = headless, bit 1 = pace_audio, bit 2 = stereo
+    uint64_t frames;         // +40   presented frame count
+    uint64_t last_hash;      // +48   FNV-1a 64-bit hash of last presented frame
+    uint64_t audio_samples;  // +56   total PCM i16 samples written
+    uint64_t hwnd;           // +64   Windows live HWND (0 when headless or Linux)
+    uint64_t hdc;            // +72   Windows live HDC (0 when headless or Linux)
+    uint64_t closed_flag;    // +80   1 if closed by user
+    uint64_t hwo;            // +88   Windows HWAVEOUT handle (0 when unopened)
+    uint64_t ev_head;        // +96   event ring head (consumer)
+    uint64_t ev_tail;        // +104  event ring tail (producer)
+    uint64_t aring_next;     // +112  next audio ring slot hint
+    uint64_t pad0;           // +120
+    uint64_t ev_buf[kV038EvRingCap][4];       // +128..+1151  (1024 B)
+    V038AudioSlot aring[kV038AudioSlots];     // +1152..+1791 (640 B)
+    uint64_t pad1[32];                        // +1792..+2047 (256 B)
 };
-static_assert(sizeof(V038Win) == 128);
+static_assert(sizeof(V038Win) == 2048 && offsetof(V038Win, ev_buf) == 128 && offsetof(V038Win, aring) == 1152);
 enum V038Fn : uint32_t {
     kV38GetEnvA,
-    kV38CreateWinExA,
+    kV38MultiByteToWideChar,
+    kV38GetModHandleW,
+    kV38RegClassExW,
+    kV38CreateWinExW,
+    kV38DefWndProcW,
+    kV38SetWinLongPtrW,
+    kV38GetWinLongPtrW,
+    kV38AdjWinRect,
     kV38ShowWin,
-    kV38PeekMsgA,
+    kV38PeekMsgW,
     kV38TransMsg,
-    kV38DispMsgA,
+    kV38DispMsgW,
     kV38GetDC,
     kV38ReleaseDC,
     kV38DestroyWin,
@@ -582,21 +616,26 @@ enum V038Fn : uint32_t {
     kV38WaveOutPrep,
     kV38WaveOutWrite,
     kV38WaveOutUnprep,
+    kV38WaveOutReset,
     kV38WaveOutClose,
     kV38FnCount
 };
 struct V038State {
-    V038Win wins[kV038WinSlots];  // 512 B
-    uint64_t fn[kV38FnCount];     // 128 B
+    V038Win wins[kV038WinSlots];  // 8192 B
+    uint64_t fn[kV38FnCount];     // 192 B
     uint64_t ready;               // 0 = init, 2 = gui resolved
     uint64_t audio_ready;         // 0 = init, 1 = failed, 2 = winmm resolved
+    uint64_t wndclass_reg;        // 1 once RegisterClassExW succeeded
     uint64_t args[6];             // 48 B
     uint32_t bmi[12];             // 48 B BITMAPINFOHEADER
     uint64_t msg[8];              // 64 B Win32 MSG
+    uint8_t wc[80];               // 80 B WNDCLASSEXW
+    uint32_t rect[4];             // 16 B RECT
     uint8_t wfex[24];             // 24 B WAVEFORMATEX
-    uint8_t whdr[48];             // 48 B WAVEHDR
+    uint8_t whdr[48];             // 48 B scratch WAVEHDR
     uint64_t ts[2];               // 16 B Linux timespec for nanosleep
-    uint8_t title[264];           // NUL-terminated ASCII title (<= 256 B)
+    uint8_t title[264];           // NUL-terminated UTF-8 title (<= 256 B)
+    uint16_t wtitle[264];         // UTF-16LE converted title
     uint8_t env_buf[16];          // JOT_HEADLESS buffer
 };
 static_assert(std::is_standard_layout_v<V038State> && sizeof(V038State) % 8 == 0);
@@ -614,9 +653,9 @@ inline constexpr uint64_t allowed_v038_ops(uint32_t granted_caps) noexcept {
 }
 static_assert(allowed_v038_ops(kCapWin) == 0x1Fu && allowed_v038_ops(kCapStdio) == 0u);
 
-// ---- v0.4.8: standalone zero-libc dynamic FFI cap.ffi_{open,sym,call_u64,close} (103..106), emit_dispatch_v048 -------------
-inline constexpr uint32_t kV048LibSlots = 16;
-inline constexpr uint32_t kV048SymSlots = 64;
+// ---- v0.4.8 / v0.5.0 (P-2/P-3): standalone zero-libc dynamic FFI (103..110) + cap.self_exe_path (111), emit_dispatch_v048 --
+inline constexpr uint32_t kV048LibSlots = 64;
+inline constexpr uint32_t kV048SymSlots = 512;
 struct V048Lib {
     uint64_t live;    // +0   0 = free, 1 = occupied
     uint64_t closes;  // +8   generation = closes + 1
@@ -634,27 +673,33 @@ struct V048Sym {
 };
 static_assert(sizeof(V048Sym) == 64);
 struct V048State {
-    V048Lib libs[kV048LibSlots];  // 512 B
-    V048Sym syms[kV048SymSlots];  // 4096 B
-    uint64_t free_lib_fn;         // cached kernel32!FreeLibrary
-    uint64_t args[6];             // 48 B
-    uint8_t path[4104];           // NUL-terminated library path (<= 4095 B)
-    uint8_t sym[264];             // NUL-terminated symbol name (<= 256 B)
+    V048Lib libs[kV048LibSlots];       // 2048 B
+    V048Sym syms[kV048SymSlots];       // 32768 B
+    uint64_t free_lib_fn;              // cached kernel32!FreeLibrary
+    uint64_t fn_get_mod_w;             // cached kernel32!GetModuleFileNameW
+    uint64_t fn_wc2mb;                 // cached kernel32!WideCharToMultiByte
+    uint64_t saved_ctx;                // &KernelCtx for user @fn C ABI callbacks
+    uint64_t cb_targets[kFfiUserCbMax];// resolved code addresses for user @fn callbacks 0..15
+    uint64_t args[6];                  // 48 B
+    uint8_t path[4104];                // NUL-terminated library / self-exe UTF-8 path (<= 4095 B)
+    uint16_t wpath[4104];              // UTF-16LE self-exe path scratch
+    uint8_t sym[264];                  // NUL-terminated symbol name (<= 256 B)
 };
 static_assert(std::is_standard_layout_v<V048State> && sizeof(V048State) % 8 == 0);
 struct ExeConstV048 {
-    uint64_t allowed_ops = 0;  // bit k - 103 set: image uses CapOpId k (103..110) and kCapFfi granted
-    uint64_t reserved = 0;
+    uint64_t allowed_ops = 0;  // bit k - 103 set: CapOpId k (103..111)
+    uint64_t reserved = 0;     // v0.5.0 (P-3): (cb_count << 32) | rel_off_from_ro_v048 to uint64_t cb_offsets[cb_count]
 };
 static_assert(sizeof(ExeConstV048) == 16);
 inline constexpr uint64_t allowed_v048_ops(uint32_t granted_caps) noexcept {
     uint64_t m = 0;
-    for (uint32_t op = kOpFfiOpen; op <= kOpFfiCallPtr; ++op) {
+    for (uint32_t op = kOpFfiOpen; op <= kOpSelfExePath; ++op) {
         if ((required_cap_bit(op) & granted_caps) != 0) m |= uint64_t(1) << (op - kOpFfiOpen);
     }
     return m;
 }
-static_assert(allowed_v048_ops(kCapFfi) == 0xFFu && allowed_v048_ops(kCapStdio) == 0u);
+static_assert(allowed_v048_ops(kCapFfi) == 0xFFu && allowed_v048_ops(kCapFsRead) == 0x100u &&
+              allowed_v048_ops(kCapFfi | kCapFsRead) == 0x1FFu && allowed_v048_ops(kCapStdio) == 0u);
 
 // ---- Phase 4.5 §3: the persistent cap.parallel_for pool (an extended image with cfg.persistent_pool) ----------------------
 // PoolState follows ExtState (64-byte aligned). The workspace (kParallelMaxThreads blocks of kParallelBlockBytes, mapped once)
@@ -1502,9 +1547,9 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, [[maybe_unused]] 
     a.jcc(CC::AE, fail);
     a.inc(rax);
     a.store(st(offsetof(CapRuntimeState, io_ops)), rax);
+    if (ext && win) a.clear_teb_last_error();
     if (exempt) a.bind(quota_done);
     stage(kErrIoError);  // from here on a failure is the operation's own: the OS error decides its kind, unless a check says otherwise
-    if (ext && win) a.clear_teb_last_error();
 
     a.load(r12, M{rbx, kCapArgsAt + 0});
     a.load(r13, M{rbx, kCapArgsAt + 8});
@@ -2288,7 +2333,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, [[maybe_unused]] 
             a.bind(xh[kOpFsOpen]);
             check_buffer(r12, r13, false);
             a.mov(rax, r14);
-            a.alu(Alu::And, rax, -32);
+            a.alu(Alu::And, rax, -64);  // v0.5.0 (P-2): bits 0..5 (bit 5 = 32 exclusive lock)
             a.jcc(CC::NE, fail);
             a.test_imm(r14, 3);
             a.jcc(CC::E, fail);
@@ -2308,7 +2353,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, [[maybe_unused]] 
                 a.bind(can_read);
                 a.test_imm(rax, int32_t(kCapFsWrite));
                 a.jcc(CC::NE, can_write);
-                a.test_imm(r14, -2);
+                a.test_imm(r14, 30);
                 a.jcc(CC::NE, fail);
                 a.bind(can_write);
             }
@@ -2317,7 +2362,7 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, [[maybe_unused]] 
             a.store(M{rsp, kL3}, rsi);
             fs_path();
             if (win) {
-                // CreateFileA dispositions, or with --sandbox NtCreateFile's
+                // CreateFileW dispositions, or with --sandbox NtCreateFile's
                 const uint32_t open_always = sandbox ? 3 : 4, create_always = sandbox ? 5 : 2, open_existing = sandbox ? 1 : 3,
                                truncate_existing = sandbox ? 4 : 5;
                 a.imm(rdx, 0);
@@ -2348,18 +2393,82 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, [[maybe_unused]] 
                     a.alu(Alu::Or, rdx, 0x100000);           // SYNCHRONIZE
                     a.mov(rcx, rdx);
                     a.imm(rdx, 3);
+                    a.imm(r11, 0);
+                    a.test_imm(r14, 32);                     // exclusive lock: ShareAccess = 0
+                    a.cmov(CC::NE, rdx, r11);
                     a.mov(r8, rax);
                     a.imm(r9, 0x60);
                     a.call(nt_open);
                     a.test(rax, rax);
                 } else {
+                    // v0.5.0 (P-2): UTF-8 -> UTF-16LE via MultiByteToWideChar + CreateFileW (fallback CreateFileA)
+                    const Asm::Label use_ansi = a.label(), cf_done = a.label(), s_k32 = a.label(), s_mb = a.label(), s_cfw = a.label();
+                    a.mov(r12, rdx);                         // save dwDesiredAccess
+                    a.mov(r13, rax);                         // save dwCreationDisposition
+                    a.lea(rcx, s_k32);
+                    a.call_iat(kLoadLibraryA);
+                    a.test(rax, rax);
+                    a.jcc(CC::E, use_ansi);
+                    a.mov(r15, rax);                         // hKernel32
+                    a.mov(rcx, r15);
+                    a.lea(rdx, s_mb);
+                    a.call_iat(kGetProcAddress);
+                    a.test(rax, rax);
+                    a.jcc(CC::E, use_ansi);
+                    a.mov(rdi, rax);                         // pMultiByteToWideChar
+                    a.mov(rcx, r15);
+                    a.lea(rdx, s_cfw);
+                    a.call_iat(kGetProcAddress);
+                    a.test(rax, rax);
+                    a.jcc(CC::E, use_ansi);
+                    a.mov(rsi, rax);                         // pCreateFileW
+                    // MultiByteToWideChar(CP_UTF8=65001, 0, path_buf, -1, ExtState::dents, 8192)
+                    a.imm(rcx, 65001);
+                    a.imm(rdx, 0);
+                    a.lea(r8, st(offsetof(CapRuntimeState, path_buf)));
+                    a.imm(r9, uint64_t(int64_t(-1)));
+                    a.lea(rax, ex(offsetof(ExtState, dents)));
                     a.store(M{rsp, 32}, rax);
-                    a.lea(rcx, st(offsetof(CapRuntimeState, path_buf)));
-                    a.imm(r8, 3);                            // FILE_SHARE_READ | FILE_SHARE_WRITE
+                    a.store_imm(M{rsp, 40}, 8192);
+                    a.call_reg(rdi);
+                    a.test32(rax, rax);
+                    a.jcc(CC::E, use_ansi);
+                    // CreateFileW(wpath, access=r12, share=(r14&32)?0:3, 0, disp=r13, 0x80, 0)
+                    a.lea(rcx, ex(offsetof(ExtState, dents)));
+                    a.mov(rdx, r12);
+                    a.imm(r8, 3);
+                    a.imm(r11, 0);
+                    a.test_imm(r14, 32);
+                    a.cmov(CC::NE, r8, r11);
                     a.imm(r9, 0);
+                    a.store(M{rsp, 32}, r13);
+                    a.store_imm(M{rsp, 40}, 0x80);
+                    a.store_imm(M{rsp, 48}, 0);
+                    a.call_reg(rsi);
+                    a.jmp(cf_done);
+
+                    a.bind(use_ansi);
+                    a.lea(rcx, st(offsetof(CapRuntimeState, path_buf)));
+                    a.mov(rdx, r12);
+                    a.imm(r8, 3);
+                    a.imm(r11, 0);
+                    a.test_imm(r14, 32);
+                    a.cmov(CC::NE, r8, r11);
+                    a.imm(r9, 0);
+                    a.store(M{rsp, 32}, r13);
                     a.store_imm(M{rsp, 40}, 0x80);
                     a.store_imm(M{rsp, 48}, 0);
                     a.call_iat(kCreateFileA);
+                    a.jmp(cf_done);
+
+                    a.bind(s_k32);
+                    a.bytes(std::string_view("kernel32.dll\0", 13));
+                    a.bind(s_mb);
+                    a.bytes(std::string_view("MultiByteToWideChar\0", 20));
+                    a.bind(s_cfw);
+                    a.bytes(std::string_view("CreateFileW\0", 12));
+
+                    a.bind(cf_done);
                     a.alu(Alu::Cmp, rax, -1);
                 }
                 a.jcc(CC::E, fail);
@@ -2386,6 +2495,23 @@ inline void emit_dispatch(Asm& a, Os os, const ExeConfig& cfg, [[maybe_unused]] 
                 drop_parent();
                 a.test(rax, rax);
                 a.jcc(CC::S, fail);
+                // v0.5.0 (P-2): exclusive non-blocking advisory lock when bit 32 is set
+                const Asm::Label no_lock = a.label();
+                a.test_imm(r14, 32);
+                a.jcc(CC::E, no_lock);
+                a.mov(rbp, rax);
+                a.mov(rdi, rbp);
+                a.imm(rsi, 6);  // LOCK_EX | LOCK_NB
+                sys(73);        // flock
+                a.test(rax, rax);
+                const Asm::Label lock_ok = a.label();
+                a.jcc(CC::NS, lock_ok);
+                a.mov(rdi, rbp);
+                sys(3);         // close
+                a.jmp(fail);
+                a.bind(lock_ok);
+                a.mov(rax, rbp);
+                a.bind(no_lock);
             }
             a.mov(rbp, rax);
             regular_file();
@@ -7082,6 +7208,7 @@ inline void emit_dispatch_hi(Asm& a, Os os, const ExeConfig& cfg, Asm::Label bas
             a.cmov(CC::A, ms, rdx);
             a.alu(Alu::Add, rax, ms);
             a.store(hs(offsetof(H, deadline)), rax);
+            a.store_imm(hs(offsetof(H, spin_cnt)), 0);
         };
         // ================================================================ cap.proc_spawn(exe, n, argv, n, env, n) -> handle
         if (has(kOpProcSpawn)) {
@@ -7153,9 +7280,11 @@ inline void emit_dispatch_hi(Asm& a, Os os, const ExeConfig& cfg, Asm::Label bas
             constexpr size_t kPipe = offsetof(H, pipe), kTmp = offsetof(H, tmp);
             if (win) {
                 constexpr size_t kStd = offsetof(H, startup) + 80;  // hStdInput, hStdOutput, hStdError
-                const Asm::Label trim = a.label(), cut = a.label(), trimmed = a.label(), not_batch = a.label(), clean = a.label(), arg = a.label(),
-                                 args_done = a.label(), have_job = a.label(), each = a.label(), scan = a.label();
-                // CreateProcess hands a .bat / .cmd file to cmd.exe: such a program would be a shell
+                const Asm::Label trim = a.label(), cut = a.label(), trimmed = a.label(), is_bat = a.label(), not_batch = a.label(),
+                                 clean = a.label(), no_pref = a.label(), arg = a.label(), args_done = a.label(),
+                                 have_job = a.label(), each = a.label(), scan = a.label();
+                // v0.5.0 (P-2): detect .bat / .cmd and launch via cmd.exe /c (lpApplicationName = NULL)
+                a.imm(r15, 0);  // r15 = 1 if batch script
                 a.lea(rsi, hs(offsetof(H, exe)));
                 a.mov(rcx, r13);
                 a.bind(trim);
@@ -7170,8 +7299,10 @@ inline void emit_dispatch_hi(Asm& a, Os os, const ExeConfig& cfg, Asm::Label bas
                 a.load32(rax, M{rsi, -4, rcx, 1});
                 a.imm(rdx, 0x20202000);
                 a.alu(Alu::Or, rax, rdx);
-                cmp_j(rax, 0x7461622E, CC::E, invalid);  // ".bat"
-                cmp_j(rax, 0x646D632E, CC::E, invalid);  // ".cmd"
+                cmp_j(rax, 0x7461622E, CC::E, is_bat);  // ".bat"
+                cmp_j(rax, 0x646D632E, CC::NE, not_batch);  // ".cmd"
+                a.bind(is_bat);
+                a.imm(r15, 1);
                 a.bind(not_batch);
                 a.bind(scan);  // no quote in the program name
                 a.load8(rax, M{rsi, 0});
@@ -7181,6 +7312,17 @@ inline void emit_dispatch_hi(Asm& a, Os os, const ExeConfig& cfg, Asm::Label bas
                 a.jmp(invalid);
                 a.bind(clean);
                 a.lea(rdi, hs(offsetof(H, cmd)));
+                zero_j(r15, no_pref);
+                // Prepend "cmd.exe /c \"" (12 bytes) before quoted args, closing '"' after args
+                {
+                    static constexpr std::string_view kCmdPre = "cmd.exe /c \"";
+                    for (size_t i = 0; i < kCmdPre.size(); ++i) {
+                        a.imm(rax, uint8_t(kCmdPre[i]));
+                        a.store8(M{rdi, 0}, rax);
+                        a.inc(rdi);
+                    }
+                }
+                a.bind(no_pref);
                 a.lea(r12, hs(kArgv));
                 a.bind(arg);
                 a.load(rsi, M{r12, 0});
@@ -7189,8 +7331,22 @@ inline void emit_dispatch_hi(Asm& a, Os os, const ExeConfig& cfg, Asm::Label bas
                 a.alu(Alu::Add, r12, 8);
                 a.jmp(arg);
                 a.bind(args_done);
-                a.imm(rax, 0);
-                a.store8(M{rdi, -1}, rax);  // the blank behind the last argument
+                {
+                    const Asm::Label no_closeq = a.label();
+                    zero_j(r15, no_closeq);
+                    a.imm(rax, '"');
+                    a.store8(M{rdi, -1}, rax);
+                    a.imm(rax, 0);
+                    a.store8(M{rdi, 0}, rax);
+                    a.inc(rdi);
+                    const Asm::Label after_nul = a.label();
+                    a.jmp(after_nul);
+                    a.bind(no_closeq);
+                    a.imm(rax, 0);
+                    a.store8(M{rdi, -1}, rax);  // the blank behind the last argument
+                    a.bind(after_nul);
+                }
+                a.store(hs(offsetof(H, tmp) + 24), r15);  // save is_batch across job/pipe setup
                 a.lea(rax, hs(offsetof(H, cmd)));
                 a.alu(Alu::Sub, rdi, rax);
                 cmp_j(rdi, int32_t(kProcCmdMax), CC::A, invalid);  // with its NUL
@@ -7276,6 +7432,10 @@ inline void emit_dispatch_hi(Asm& a, Os os, const ExeConfig& cfg, Asm::Label bas
                 a.cmov(CC::E, rax, rcx);  // no environment block: NULL
                 a.store(M{rsp, 48}, rax);
                 a.lea(rcx, hs(offsetof(H, exe)));
+                a.load(rax, hs(offsetof(H, tmp) + 24));
+                a.imm(rdx, 0);
+                a.test(rax, rax);
+                a.cmov(CC::NE, rcx, rdx);  // .bat/.cmd: lpApplicationName = NULL so CreateProcess runs cmd.exe /c
                 a.lea(rdx, hs(offsetof(H, cmd)));
                 a.imm(r8, 0);
                 a.imm(r9, 0);
@@ -7851,7 +8011,15 @@ inline void emit_dispatch_hi(Asm& a, Os os, const ExeConfig& cfg, Asm::Label bas
             a.alu(Alu::Cmp, rcx, hs(offsetof(H, deadline)));
             a.jcc(CC::AE, over);
             if (win) {
+                // v0.5.0 (P-2): 64 fast Sleep(0) yields before Sleep(1) for sub-ms cap.proc_io latency
+                const Asm::Label do_slp = a.label();
+                a.load(rax, hs(offsetof(H, spin_cnt)));
                 a.imm(rcx, 1);
+                cmp_j(rax, 64, CC::AE, do_slp);
+                a.inc(rax);
+                a.store(hs(offsetof(H, spin_cnt)), rax);
+                a.imm(rcx, 0);
+                a.bind(do_slp);
                 a.call_iat(kSleep);
             } else {
                 a.lea(rdi, hs(offsetof(H, ts)));
@@ -9338,12 +9506,18 @@ inline void emit_dispatch_v016(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         cmp_j(r13, 4096, CC::A, invalid);
         check_buf(r12, r13, false);
 
-        // Validate relative path (no NUL, no ':', no leading '/' or '\\', no "..") and copy to V016State::path
+        // v0.5.0 (P-2): policy-aware path validation:
+        // Always reject embedded NUL; only reject leading '/', '\', ':', '..' when --sandbox is active (ExeConstV016::reserved & 1).
         const Asm::Label sb_denied = fail_as(kErrSandboxDenied);
-        const Asm::Label cp_loop = a.label(), cp_done = a.label(), dot_ok = a.label();
+        const Asm::Label cp_loop = a.label(), cp_done = a.label(), dot_ok = a.label(), no_sb_pre = a.label();
+        a.lea(r11, Sym::Ro, cfg.ro_v016);
+        a.load(r14, at(r11, offsetof(ExeConstV016, reserved)));  // r14 bit 0 = sandboxed
+        a.test_imm(r14, 1);
+        a.jcc(CC::E, no_sb_pre);
         a.load8(rax, M{r12, 0});
         cmp_j(rax, '/', CC::E, sb_denied);
         cmp_j(rax, '\\', CC::E, sb_denied);
+        a.bind(no_sb_pre);
         a.imm(rcx, 0);
         a.lea(rdi, vs(offsetof(V, path)));
         a.bind(cp_loop);
@@ -9351,6 +9525,8 @@ inline void emit_dispatch_v016(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         a.jcc(CC::AE, cp_done);
         a.load8(rax, M{r12, 0, rcx, 1});
         zero_j(rax, sb_denied);
+        a.test_imm(r14, 1);
+        a.jcc(CC::E, dot_ok);
         cmp_j(rax, ':', CC::E, sb_denied);
         cmp_j(rax, '.', CC::NE, dot_ok);
         a.lea(rdx, M{rcx, 1});
@@ -9377,10 +9553,20 @@ inline void emit_dispatch_v016(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
             const Asm::Label close_fail = a.label(), unmap_close_fail = a.label(), zero_sz = a.label(), map_ok = a.label();
             a.call(need_fn);
             false_j(fail_os);
-            // CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0)
-            a.lea(rcx, vs(offsetof(V, path)));
+            // v0.5.0 (P-2): UTF-8 -> UTF-16LE MultiByteToWideChar + CreateFileW
+            a.imm(rcx, 65001);
+            a.imm(rdx, 0);
+            a.lea(r8, vs(offsetof(V, path)));
+            a.imm(r9, uint64_t(int64_t(-1)));
+            a.lea(rax, vs(offsetof(V, wpath)));
+            a.store(M{rsp, 32}, rax);
+            a.store_imm(M{rsp, 40}, 4104);
+            fn(kV16MultiByteToWideChar);
+            false_j(fail_os);
+            // CreateFileW(wpath, GENERIC_READ, FILE_SHARE_READ|FILE_SHARE_WRITE, 0, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, 0)
+            a.lea(rcx, vs(offsetof(V, wpath)));
             a.imm(rdx, 0x80000000u);
-            a.imm(r8, 1);
+            a.imm(r8, 3);
             a.imm(r9, 0);
             a.imm(rax, 3);
             a.store(M{rsp, 32}, rax);
@@ -9388,7 +9574,7 @@ inline void emit_dispatch_v016(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
             a.store(M{rsp, 40}, rax);
             a.imm(rax, 0);
             a.store(M{rsp, 48}, rax);
-            a.call_iat(kCreateFileA);
+            fn(kV16CreateFileW);
             a.alu(Alu::Cmp, rax, -1);
             a.jcc(CC::E, fail_os);
             a.mov(r14, rax);  // r14 = hFile
@@ -10577,7 +10763,7 @@ inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         return fail_k[kind];
     };
     const Asm::Label done = a.label(), leave = a.label(), record = a.label(), out = a.label(),
-                     bounds = a.label(), find_win = a.label(), need_gui = a.label();
+                     bounds = a.label(), find_win = a.label(), need_gui = a.label(), aot_wnd_proc = a.label();
     const Asm::Label invalid = fail_as(kErrInvalidArg);
     const Asm::Label bad_handle = fail_as(kErrBadHandle);
 
@@ -10701,9 +10887,19 @@ inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         a.store_imm(at(rdi, offsetof(W, hdc)), 0);
         a.store_imm(at(rdi, offsetof(W, closed_flag)), 0);
         a.store_imm(at(rdi, offsetof(W, hwo)), 0);
+        a.store_imm(at(rdi, offsetof(W, ev_head)), 0);
+        a.store_imm(at(rdi, offsetof(W, ev_tail)), 0);
+        a.store_imm(at(rdi, offsetof(W, aring_next)), 0);
+        for (size_t sl = 0; sl < kV038AudioSlots; ++sl) {
+            const size_t base = offsetof(W, aring) + sl * sizeof(V038AudioSlot);
+            a.store_imm(at(rdi, base + offsetof(V038AudioSlot, buf_ptr)), 0);
+            a.store_imm(at(rdi, base + offsetof(V038AudioSlot, buf_cap)), 0);
+            a.store_imm(at(rdi, base + offsetof(V038AudioSlot, active)), 0);
+        }
 
         if (win) {
-            const Asm::Label headless_win = a.label(), opened = a.label(), s_env = a.label(), s_cls = a.label();
+            const Asm::Label headless_win = a.label(), opened = a.label(), class_ready = a.label(),
+                             s_env = a.label(), s_cls_w = a.label();
             a.imm(rax, 1);
             a.test(r12, rax);
             a.jcc(CC::NE, headless_win);
@@ -10720,27 +10916,85 @@ inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
             cmp_j(rax, int32_t('1'), CC::E, headless_win);
 
             a.bind(opened);
-            // CreateWindowExA(0, "STATIC", title, WS_OVERLAPPEDWINDOW|WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, w, h, 0,0,0,0)
+            // v0.5.0 (P-2): Register custom Unicode WNDCLASSEXW ("JotAotWinClass") with aot_wnd_proc
+            a.load(rax, ws(offsetof(S, wndclass_reg)));
+            set_j(rax, class_ready);
+            a.imm(rax, 0);
+            for (int off = 0; off < 80; off += 8) a.store(ws(offsetof(S, wc) + size_t(off)), rax);
+            a.imm(rax, 80);
+            a.store32(ws(offsetof(S, wc) + 0), rax);         // cbSize = 80
+            a.lea(rax, aot_wnd_proc);
+            a.store(ws(offsetof(S, wc) + 8), rax);           // lpfnWndProc = aot_wnd_proc
             a.imm(rcx, 0);
-            a.lea(rdx, s_cls);
+            fn(kV38GetModHandleW);
+            a.store(ws(offsetof(S, wc) + 24), rax);          // hInstance = GetModuleHandleW(NULL)
+            a.lea(rax, s_cls_w);
+            a.store(ws(offsetof(S, wc) + 64), rax);          // lpszClassName = L"JotAotWinClass"
+            a.lea(rcx, ws(offsetof(S, wc)));
+            fn(kV38RegClassExW);
+            a.store_imm(ws(offsetof(S, wndclass_reg)), 1);
+            a.bind(class_ready);
+
+            // Convert UTF-8 S::title -> UTF-16LE S::wtitle
+            a.imm(rax, 0);
+            a.store32(ws(offsetof(S, wtitle)), rax);
+            a.imm(rcx, 65001);
+            a.imm(rdx, 0);
             a.lea(r8, ws(offsetof(S, title)));
-            a.imm(r9, 0x10CF0000u);
+            a.imm(r9, uint64_t(int64_t(-1)));
+            a.lea(rax, ws(offsetof(S, wtitle)));
+            a.store(M{rsp, 32}, rax);
+            a.store_imm(M{rsp, 40}, 264);
+            fn(kV38MultiByteToWideChar);
+
+            // AdjustWindowRect(&rect{0, 0, w, h}, WS_OVERLAPPEDWINDOW, FALSE)
+            a.imm(rax, 0);
+            a.store32(ws(offsetof(S, rect) + 0), rax);
+            a.store32(ws(offsetof(S, rect) + 4), rax);
+            a.store32(ws(offsetof(S, rect) + 8), r14);
+            a.store32(ws(offsetof(S, rect) + 12), r15);
+            a.lea(rcx, ws(offsetof(S, rect)));
+            a.imm(rdx, 0x00CF0000u);  // WS_OVERLAPPEDWINDOW
+            a.imm(r8, 0);
+            fn(kV38AdjWinRect);
+
+            // CreateWindowExW(0, L"JotAotWinClass", wtitle, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, rw, rh, 0,0,hInst,0)
+            a.imm(rcx, 0);
+            a.lea(rdx, s_cls_w);
+            a.lea(r8, ws(offsetof(S, wtitle)));
+            a.imm(r9, 0x00CF0000u);  // WS_OVERLAPPEDWINDOW (resizable; shown after GWLP_USERDATA is set)
             a.imm(rax, 0x80000000u);
             a.store(M{rsp, 32}, rax);
             a.store(M{rsp, 40}, rax);
-            a.store(M{rsp, 48}, r14);
-            a.store(M{rsp, 56}, r15);
+            a.load32(rax, ws(offsetof(S, rect) + 8));
+            a.load32(rsi, ws(offsetof(S, rect) + 0));
+            a.alu(Alu::Sub, rax, rsi);
+            a.store(M{rsp, 48}, rax);
+            a.load32(rax, ws(offsetof(S, rect) + 12));
+            a.load32(rsi, ws(offsetof(S, rect) + 4));
+            a.alu(Alu::Sub, rax, rsi);
+            a.store(M{rsp, 56}, rax);
             a.imm(rax, 0);
             a.store(M{rsp, 64}, rax);
             a.store(M{rsp, 72}, rax);
+            a.load(rax, ws(offsetof(S, wc) + 24));
             a.store(M{rsp, 80}, rax);
+            a.imm(rax, 0);
             a.store(M{rsp, 88}, rax);
-            fn(kV38CreateWinExA);
+            fn(kV38CreateWinExW);
             zero_j(rax, headless_win);
             a.store(at(r13, offsetof(W, hwnd)), rax);
+            // SetWindowLongPtrW(hwnd, GWLP_USERDATA=-21, &V038Win)
             a.mov(rcx, rax);
+            a.imm(rdx, uint64_t(int64_t(-21)));
+            a.mov(r8, r13);
+            fn(kV38SetWinLongPtrW);
+            a.load(rcx, at(r13, offsetof(W, hwnd)));
             fn(kV38GetDC);
             a.store(at(r13, offsetof(W, hdc)), rax);
+            a.load(rcx, at(r13, offsetof(W, hwnd)));
+            a.imm(rdx, 5);  // SW_SHOW
+            fn(kV38ShowWin);
             a.mov(rdi, r13);
             a.store(at(rdi, offsetof(W, flags)), r12);
             const Asm::Label ret_h = a.label();
@@ -10759,8 +11013,9 @@ inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
 
             a.bind(s_env);
             a.bytes(std::string_view("JOT_HEADLESS\0", 13));
-            a.bind(s_cls);
-            a.bytes(std::string_view("STATIC\0", 7));
+            a.align(2);
+            a.bind(s_cls_w);
+            a.bytes(std::string_view("J\0o\0t\0A\0o\0t\0W\0i\0n\0C\0l\0a\0s\0s\0\0\0", 30));
         } else {
             a.alu(Alu::Or, r12, 1);  // Linux standalone zero-libc framebuffer mode
             a.store(at(rdi, offsetof(W, flags)), r12);
@@ -10871,136 +11126,64 @@ inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         a.imm(rax, 0);
         for (int off = 0; off < 32; off += 8) a.store(M{r12, off}, rax);
         if (win) {
-            const Asm::Label no_hwnd = a.label(), pump = a.label(), check_alive = a.label(),
-                             disp_def = a.label(), ret_ev1 = a.label(), ret_quit = a.label(),
-                             ev_kd = a.label(), ev_ku = a.label(), ev_ch = a.label(),
-                             ev_mm = a.label(), ev_ld = a.label(), ev_lu = a.label(),
-                             ev_rd = a.label(), ev_ru = a.label(), ev_md = a.label(), ev_mu = a.label(),
-                             ev_wh = a.label(), ev_sz = a.label(), ev_mouse_btn = a.label();
+            // v0.5.0 (P-2): Pump thread message queue with PeekMessageW(NULL) so IME windows receive messages,
+            // dispatching into aot_wnd_proc which populates V038Win::ev_buf[32][4].
+            const Asm::Label no_hwnd = a.label(), pump = a.label(), pump_done = a.label(),
+                             pop_ev = a.label(), check_alive = a.label(), ret_quit = a.label();
             a.load(r14, at(r15, offsetof(W, hwnd)));
             zero_j(r14, no_hwnd);
+            a.imm(rbp, 64);
             a.bind(pump);
+            zero_j(rbp, pump_done);
+            a.dec(rbp);
             a.lea(rcx, ws(offsetof(S, msg)));
-            a.mov(rdx, r14);
+            a.imm(rdx, 0);  // NULL hwnd: delivers IME candidate/composition messages too
             a.imm(r8, 0);
             a.imm(r9, 0);
             a.imm(rax, 1);  // PM_REMOVE
             a.store(M{rsp, 32}, rax);
-            fn(kV38PeekMsgA);
-            false_j(check_alive);
-            // Inspect MSG.message (offset +8, u32), MSG.wParam (+16), MSG.lParam (+24)
-            a.load32(rax, ws(offsetof(S, msg) + 8));
-            cmp_j(rax, 0x0010, CC::E, ret_quit);  // WM_CLOSE
-            cmp_j(rax, 0x0012, CC::E, ret_quit);  // WM_QUIT
-            cmp_j(rax, 0x0100, CC::E, ev_kd);     // WM_KEYDOWN
-            cmp_j(rax, 0x0101, CC::E, ev_ku);     // WM_KEYUP
-            cmp_j(rax, 0x0102, CC::E, ev_ch);     // WM_CHAR
-            cmp_j(rax, 0x0200, CC::E, ev_mm);     // WM_MOUSEMOVE
-            cmp_j(rax, 0x0201, CC::E, ev_ld);     // WM_LBUTTONDOWN
-            cmp_j(rax, 0x0202, CC::E, ev_lu);     // WM_LBUTTONUP
-            cmp_j(rax, 0x0204, CC::E, ev_rd);     // WM_RBUTTONDOWN
-            cmp_j(rax, 0x0205, CC::E, ev_ru);     // WM_RBUTTONUP
-            cmp_j(rax, 0x0207, CC::E, ev_md);     // WM_MBUTTONDOWN
-            cmp_j(rax, 0x0208, CC::E, ev_mu);     // WM_MBUTTONUP
-            cmp_j(rax, 0x020A, CC::E, ev_wh);     // WM_MOUSEWHEEL
-            cmp_j(rax, 0x0005, CC::E, ev_sz);     // WM_SIZE
-            a.bind(disp_def);
+            fn(kV38PeekMsgW);
+            false_j(pump_done);
             a.lea(rcx, ws(offsetof(S, msg)));
             fn(kV38TransMsg);
             a.lea(rcx, ws(offsetof(S, msg)));
-            fn(kV38DispMsgA);
+            fn(kV38DispMsgW);
             a.jmp(pump);
 
-            a.bind(ev_kd);
-            a.lea(rcx, ws(offsetof(S, msg)));
-            fn(kV38TransMsg);  // also enqueue WM_CHAR for text input
-            a.store_imm(M{r12, 0}, 1);
-            a.load(rax, ws(offsetof(S, msg) + 16));
-            a.store(M{r12, 8}, rax);
-            a.jmp(ret_ev1);
-
-            a.bind(ev_ku);
-            a.store_imm(M{r12, 0}, 2);
-            a.load(rax, ws(offsetof(S, msg) + 16));
-            a.store(M{r12, 8}, rax);
-            a.jmp(ret_ev1);
-
-            a.bind(ev_ch);
-            a.store_imm(M{r12, 0}, 7);
-            a.load(rax, ws(offsetof(S, msg) + 16));
-            a.store(M{r12, 8}, rax);
-            a.jmp(ret_ev1);
-
-            a.bind(ev_mm);
-            a.imm(rcx, 3);
-            a.load(rdx, ws(offsetof(S, msg) + 16));
-            a.jmp(ev_mouse_btn);
-            a.bind(ev_ld);
-            a.imm(rcx, 4); a.imm(rdx, 1); a.jmp(ev_mouse_btn);
-            a.bind(ev_lu);
-            a.imm(rcx, 5); a.imm(rdx, 1); a.jmp(ev_mouse_btn);
-            a.bind(ev_rd);
-            a.imm(rcx, 4); a.imm(rdx, 2); a.jmp(ev_mouse_btn);
-            a.bind(ev_ru);
-            a.imm(rcx, 5); a.imm(rdx, 2); a.jmp(ev_mouse_btn);
-            a.bind(ev_md);
-            a.imm(rcx, 4); a.imm(rdx, 3); a.jmp(ev_mouse_btn);
-            a.bind(ev_mu);
-            a.imm(rcx, 5); a.imm(rdx, 3);
-            a.bind(ev_mouse_btn);
-            a.store(M{r12, 0}, rcx);
-            a.store(M{r12, 8}, rdx);
-            a.load(rax, ws(offsetof(S, msg) + 24));  // lParam
-            a.movsx16(rcx, rax);
-            a.store(M{r12, 16}, rcx);
-            a.shr(rax, 16);
-            a.movsx16(rcx, rax);
-            a.store(M{r12, 24}, rcx);
-            a.jmp(ret_ev1);
-
-            a.bind(ev_wh);
-            a.store_imm(M{r12, 0}, 8);
-            a.load(rax, ws(offsetof(S, msg) + 16));  // wParam: hi16 = signed wheel delta
-            a.shr(rax, 16);
-            a.movsx16(rcx, rax);
-            a.store(M{r12, 8}, rcx);
-            a.load(rax, ws(offsetof(S, msg) + 24));
-            a.movsx16(rcx, rax);
-            a.store(M{r12, 16}, rcx);
-            a.shr(rax, 16);
-            a.movsx16(rcx, rax);
-            a.store(M{r12, 24}, rcx);
-            a.jmp(ret_ev1);
-
-            a.bind(ev_sz);
-            a.store_imm(M{r12, 0}, 9);
-            a.load(rax, ws(offsetof(S, msg) + 24));
-            a.mov(rcx, rax);
-            a.alu(Alu::And, rcx, 0xFFFF);
-            a.store(M{r12, 8}, rcx);
-            a.shr(rax, 16);
-            a.alu(Alu::And, rax, 0xFFFF);
-            a.store(M{r12, 16}, rax);
-            a.jmp(ret_ev1);
+            a.bind(pump_done);
+            a.load(rcx, at(r15, offsetof(W, ev_head)));
+            a.alu(Alu::Cmp, rcx, at(r15, offsetof(W, ev_tail)));
+            a.jcc(CC::E, check_alive);
+            // Pop event at slot (rcx & 31)
+            a.bind(pop_ev);
+            a.mov(rdx, rcx);
+            a.alu(Alu::And, rdx, 31);
+            a.shl(rdx, 5);  // * 32 bytes per event
+            a.lea(rsi, M{r15, int32_t(offsetof(W, ev_buf)), rdx, 1});
+            for (int off = 0; off < 32; off += 8) {
+                a.load(rax, M{rsi, off});
+                a.store(M{r12, off}, rax);
+            }
+            a.inc(rcx);
+            a.store(at(r15, offsetof(W, ev_head)), rcx);
+            a.load(rax, M{r12, 0});
+            cmp_j(rax, 6, CC::E, ret_quit);
+            a.imm(rax, 1);
+            a.jmp(leave);
 
             a.bind(ret_quit);
-            a.store_imm(M{r12, 0}, 6);
             a.store_imm(at(r15, offsetof(W, closed_flag)), 1);
             a.imm(rax, 2);
             a.jmp(leave);
 
-            a.bind(ret_ev1);
-            a.imm(rax, 1);
-            a.jmp(leave);
-
             a.bind(check_alive);
+            a.load(rax, at(r15, offsetof(W, closed_flag)));
+            set_j(rax, ret_quit);
             a.mov(rcx, r14);
             fn(kV38IsWindow);
             set_j(rax, done);
             a.store_imm(M{r12, 0}, 6);
-            a.store_imm(at(r15, offsetof(W, closed_flag)), 1);
-            a.imm(rax, 2);
-            a.jmp(leave);
+            a.jmp(ret_quit);
             a.bind(no_hwnd);
         }
         a.jmp(done);
@@ -11015,11 +11198,37 @@ inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         zero_j(rax, bad_handle);
         a.mov(r15, rax);
         if (win) {
-            const Asm::Label no_wo = a.label(), no_dc = a.label(), no_w = a.label();
+            const Asm::Label no_wo = a.label(), cl_loop = a.label(), cl_unprep_skip = a.label(),
+                             cl_free_skip = a.label(), no_dc = a.label(), no_w = a.label();
             a.load(rcx, at(r15, offsetof(W, hwo)));
             zero_j(rcx, no_wo);
-            a.load(rax, ws(offsetof(S, fn) + 8 * size_t(kV38WaveOutClose)));
+            a.load(rax, ws(offsetof(S, fn) + 8 * size_t(kV38WaveOutReset)));
             zero_j(rax, no_wo);
+            fn(kV38WaveOutReset);
+            // Unprepare and free all 8 audio ring slots
+            a.imm(r12, 0);
+            a.lea(r13, at(r15, offsetof(W, aring)));
+            a.bind(cl_loop);
+            a.load(rax, at(r13, offsetof(V038AudioSlot, active)));
+            zero_j(rax, cl_unprep_skip);
+            a.load(rcx, at(r15, offsetof(W, hwo)));
+            a.mov(rdx, r13);
+            a.imm(r8, 48);
+            fn(kV38WaveOutUnprep);
+            a.store_imm(at(r13, offsetof(V038AudioSlot, active)), 0);
+            a.bind(cl_unprep_skip);
+            a.load(rcx, at(r13, offsetof(V038AudioSlot, buf_ptr)));
+            zero_j(rcx, cl_free_skip);
+            a.imm(rdx, 0);
+            a.imm(r8, 0x8000);  // MEM_RELEASE
+            a.call_iat(kVirtualFree);
+            a.store_imm(at(r13, offsetof(V038AudioSlot, buf_ptr)), 0);
+            a.store_imm(at(r13, offsetof(V038AudioSlot, buf_cap)), 0);
+            a.bind(cl_free_skip);
+            a.alu(Alu::Add, r13, int32_t(sizeof(V038AudioSlot)));
+            a.inc(r12);
+            cmp_j(r12, int32_t(kV038AudioSlots), CC::B, cl_loop);
+            a.load(rcx, at(r15, offsetof(W, hwo)));
             fn(kV38WaveOutClose);
             a.bind(no_wo);
             a.load(r14, at(r15, offsetof(W, hwnd)));
@@ -11064,13 +11273,16 @@ inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         zero_j(r13, audio_done);
         if (win) {
             const Asm::Label try_pace = a.label(), have_winmm = a.label(), have_hwo = a.label(),
-                             wait_loop = a.label(), wait_done = a.label(),
+                             is_mono = a.label(), fmt_ready = a.label(),
+                             reclaim_top = a.label(), reclaim_loop = a.label(), reclaim_next = a.label(),
+                             pick_loop = a.label(), pick_found = a.label(),
+                             buf_ok = a.label(), cp_loop = a.label(), cp_done = a.label(),
                              wmm_loop = a.label(), wmm_ch = a.label(), wmm_fail = a.label(),
                              dll_wmm = a.label(), wmm_names = a.label();
             a.load(rax, at(r15, offsetof(W, flags)));
             a.test_imm(rax, 1);  // headless bit
             a.jcc(CC::NE, try_pace);
-            // Lazily load winmm.dll waveOut functions (indices 11..15)
+            // Lazily load winmm.dll waveOut functions (kV38WaveOutOpen..kV38WaveOutClose)
             a.load(rax, ws(offsetof(S, audio_ready)));
             cmp_j(rax, 2, CC::E, have_winmm);
             cmp_j(rax, 1, CC::E, try_pace);
@@ -11101,7 +11313,21 @@ inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
             a.bind(have_winmm);
             a.load(rcx, at(r15, offsetof(W, hwo)));
             set_j(rcx, have_hwo);
-            // WAVEFORMATEX: tag=1, ch=1 (0x00010001), rate=48000, avg=96000, align=2, bits=16 (0x00100002), cbSize=0
+            // v0.5.0 (P-2): Stereo (flags & 4) or Mono (default) 48 kHz 16-bit PCM
+            a.load(rax, at(r15, offsetof(W, flags)));
+            a.test_imm(rax, 4);
+            a.jcc(CC::E, is_mono);
+            // Stereo: tag=1, ch=2 (0x00020001), rate=48000, avg=192000, align=4, bits=16 (0x00100004)
+            a.imm(rax, 0x00020001u);
+            a.store32(ws(offsetof(S, wfex) + 0), rax);
+            a.imm(rax, 48000);
+            a.store32(ws(offsetof(S, wfex) + 4), rax);
+            a.imm(rax, 192000);
+            a.store32(ws(offsetof(S, wfex) + 8), rax);
+            a.imm(rax, 0x00100004u);
+            a.store32(ws(offsetof(S, wfex) + 12), rax);
+            a.jmp(fmt_ready);
+            a.bind(is_mono);
             a.imm(rax, 0x00010001u);
             a.store32(ws(offsetof(S, wfex) + 0), rax);
             a.imm(rax, 48000);
@@ -11110,6 +11336,7 @@ inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
             a.store32(ws(offsetof(S, wfex) + 8), rax);
             a.imm(rax, 0x00100002u);
             a.store32(ws(offsetof(S, wfex) + 12), rax);
+            a.bind(fmt_ready);
             a.imm(rax, 0);
             a.store(ws(offsetof(S, wfex) + 16), rax);
             a.lea(rcx, at(r15, offsetof(W, hwo)));
@@ -11122,43 +11349,105 @@ inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
             fn(kV38WaveOutOpen);
             set_j(rax, try_pace);  // MMSYSERR_NOERROR == 0
 
+            // Non-blocking 8-slot WAVEHDR ring: reclaim completed slots, pick a free slot, submit without blocking
             a.bind(have_hwo);
-            // Zero 48-byte WAVEHDR at S::whdr and set lpData=r12, dwBufferLength=r14
-            a.imm(rax, 0);
-            for (int off = 0; off < 48; off += 8) a.store(ws(offsetof(S, whdr) + size_t(off)), rax);
-            a.store(ws(offsetof(S, whdr) + 0), r12);
-            a.store32(ws(offsetof(S, whdr) + 8), r14);
+            a.imm(rdi, 250);  // max wait ms if all 8 slots simultaneously in flight
+            a.bind(reclaim_top);
+            a.imm(rbp, 0);
+            a.lea(rsi, at(r15, offsetof(W, aring)));
+            a.bind(reclaim_loop);
+            a.load(rax, at(rsi, offsetof(V038AudioSlot, active)));
+            zero_j(rax, reclaim_next);
+            a.load32(rax, M{rsi, 24});  // whdr.dwFlags bit 0 = WHDR_DONE
+            a.test_imm(rax, 1);
+            a.jcc(CC::E, reclaim_next);
             a.load(rcx, at(r15, offsetof(W, hwo)));
-            a.lea(rdx, ws(offsetof(S, whdr)));
+            a.mov(rdx, rsi);
+            a.imm(r8, 48);
+            fn(kV38WaveOutUnprep);
+            a.store_imm(at(rsi, offsetof(V038AudioSlot, active)), 0);
+            a.bind(reclaim_next);
+            a.alu(Alu::Add, rsi, int32_t(sizeof(V038AudioSlot)));
+            a.inc(rbp);
+            cmp_j(rbp, int32_t(kV038AudioSlots), CC::B, reclaim_loop);
+
+            // Pick first free slot
+            a.imm(rbp, 0);
+            a.lea(rsi, at(r15, offsetof(W, aring)));
+            a.bind(pick_loop);
+            a.load(rax, at(rsi, offsetof(V038AudioSlot, active)));
+            zero_j(rax, pick_found);
+            a.alu(Alu::Add, rsi, int32_t(sizeof(V038AudioSlot)));
+            a.inc(rbp);
+            cmp_j(rbp, int32_t(kV038AudioSlots), CC::B, pick_loop);
+            zero_j(rdi, audio_done);
+            a.dec(rdi);
+            a.imm(rcx, 1);
+            a.call_iat(kSleep);
+            a.jmp(reclaim_top);
+
+            a.bind(pick_found);
+            // Ensure slot buffer capacity >= r14 bytes
+            a.load(rax, at(rsi, offsetof(V038AudioSlot, buf_cap)));
+            a.alu(Alu::Cmp, rax, r14);
+            a.jcc(CC::AE, buf_ok);
+            {
+                const Asm::Label no_old = a.label();
+                a.load(rcx, at(rsi, offsetof(V038AudioSlot, buf_ptr)));
+                zero_j(rcx, no_old);
+                a.imm(rdx, 0);
+                a.imm(r8, 0x8000);
+                a.call_iat(kVirtualFree);
+                a.bind(no_old);
+            }
+            a.imm(rcx, 0);
+            a.mov(rdx, r14);
+            a.imm(r8, 0x3000);  // MEM_COMMIT | MEM_RESERVE
+            a.imm(r9, 4);       // PAGE_READWRITE
+            a.call_iat(kVirtualAlloc);
+            zero_j(rax, try_pace);
+            a.store(at(rsi, offsetof(V038AudioSlot, buf_ptr)), rax);
+            a.store(at(rsi, offsetof(V038AudioSlot, buf_cap)), r14);
+
+            a.bind(buf_ok);
+            // Copy r14 bytes from r12 -> slot.buf_ptr
+            a.load(rdi, at(rsi, offsetof(V038AudioSlot, buf_ptr)));
+            a.imm(rcx, 0);
+            a.bind(cp_loop);
+            a.alu(Alu::Cmp, rcx, r14);
+            a.jcc(CC::AE, cp_done);
+            a.load8(rax, M{r12, 0, rcx, 1});
+            a.store8(M{rdi, 0, rcx, 1}, rax);
+            a.inc(rcx);
+            a.jmp(cp_loop);
+            a.bind(cp_done);
+
+            // Prepare and submit WAVEHDR non-blocking
+            a.imm(rax, 0);
+            for (int off = 0; off < 48; off += 8) a.store(M{rsi, off}, rax);
+            a.load(rax, at(rsi, offsetof(V038AudioSlot, buf_ptr)));
+            a.store(M{rsi, 0}, rax);
+            a.store32(M{rsi, 8}, r14);
+            a.load(rcx, at(r15, offsetof(W, hwo)));
+            a.mov(rdx, rsi);
             a.imm(r8, 48);
             fn(kV38WaveOutPrep);
             set_j(rax, try_pace);
             a.load(rcx, at(r15, offsetof(W, hwo)));
-            a.lea(rdx, ws(offsetof(S, whdr)));
+            a.mov(rdx, rsi);
             a.imm(r8, 48);
             fn(kV38WaveOutWrite);
-            set_j(rax, wait_done);
-            // Wait for WHDR_DONE (bit 0 of dwFlags at offset +24) bounded by r13/48 + 500 ms
-            a.mov(rax, r13);
-            a.imm(rdx, 0);
-            a.imm(rcx, 48);
-            a.div(rcx);
-            a.alu(Alu::Add, rax, 500);
-            a.mov(rbp, rax);
-            a.bind(wait_loop);
-            a.load32(rax, ws(offsetof(S, whdr) + 24));
-            a.test_imm(rax, 1);
-            a.jcc(CC::NE, wait_done);
-            zero_j(rbp, wait_done);
-            a.dec(rbp);
-            a.imm(rcx, 1);
-            a.call_iat(kSleep);
-            a.jmp(wait_loop);
-            a.bind(wait_done);
-            a.load(rcx, at(r15, offsetof(W, hwo)));
-            a.lea(rdx, ws(offsetof(S, whdr)));
-            a.imm(r8, 48);
-            fn(kV38WaveOutUnprep);
+            {
+                const Asm::Label wr_ok = a.label();
+                zero_j(rax, wr_ok);
+                a.load(rcx, at(r15, offsetof(W, hwo)));
+                a.mov(rdx, rsi);
+                a.imm(r8, 48);
+                fn(kV38WaveOutUnprep);
+                a.jmp(audio_done);
+                a.bind(wr_ok);
+            }
+            a.store_imm(at(rsi, offsetof(V038AudioSlot, active)), 1);
             a.jmp(audio_done);
 
             // Real-time pacing when (flags & 2) != 0 OR live window with no audio device
@@ -11174,6 +11463,11 @@ inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
             a.imm(rcx, 1000);
             a.mul(rcx);
             a.imm(rcx, 48000);
+            a.imm(rdx, 96000);
+            a.load(rsi, at(r15, offsetof(W, flags)));
+            a.test_imm(rsi, 4);
+            a.cmov(CC::NE, rcx, rdx);
+            a.imm(rdx, 0);
             a.div(rcx);
             a.imm(rcx, 5000);
             a.alu(Alu::Cmp, rax, rcx);
@@ -11186,8 +11480,8 @@ inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
             a.bind(dll_wmm);
             a.bytes(std::string_view("winmm.dll\0", 10));
             a.bind(wmm_names);
-            static constexpr std::array<std::string_view, 5> kWmm = {
-                "waveOutOpen", "waveOutPrepareHeader", "waveOutWrite", "waveOutUnprepareHeader", "waveOutClose"};
+            static constexpr std::array<std::string_view, 6> kWmm = {
+                "waveOutOpen", "waveOutPrepareHeader", "waveOutWrite", "waveOutUnprepareHeader", "waveOutReset", "waveOutClose"};
             for (const std::string_view s : kWmm) {
                 a.bytes(s);
                 a.bytes(std::string_view("\0", 1));
@@ -11254,7 +11548,7 @@ inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         a.alu(Alu::And, rax, 0xFFFF);
         a.lea(rcx, M{rax, -1});
         cmp_j(rcx, int32_t(kV038WinSlots), CC::AE, none);
-        a.shl(rcx, 7);  // sizeof(V038Win) == 128
+        a.shl(rcx, 11);  // sizeof(V038Win) == 2048
         a.lea(rsi, ws(offsetof(S, wins)));
         a.alu(Alu::Add, rsi, rcx);
         a.load(rcx, M{rsi, 0});
@@ -11272,11 +11566,139 @@ inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         a.ret();
     }
 
+    // v0.5.0 (P-2): Custom Unicode WndProc(rcx=hwnd, edx=msg, r8=wp, r9=lp) -> LRESULT
+    a.bind(aot_wnd_proc);
+    if (win) {
+        const Asm::Label call_def = a.label(), push_ev = a.label(), ret0 = a.label(),
+                         w_close = a.label(), w_kd = a.label(), w_ku = a.label(), w_ch = a.label(),
+                         w_mm = a.label(), w_ld = a.label(), w_lu = a.label(),
+                         w_rd = a.label(), w_ru = a.label(), w_md = a.label(), w_mu = a.label(),
+                         w_wh = a.label(), w_sz = a.label(), w_mouse = a.label();
+        a.push(rbx);
+        a.push(r12);
+        a.push(r13);
+        a.push(r14);
+        a.push(r15);
+        a.alu(Alu::Sub, rsp, 48);  // 5 pushes (40) + ret (8) + 48 = 96 (16B aligned + 32B shadow)
+        a.lea(rbx, Sym::Data, kCtxAt);
+        a.mov(r12, rcx);           // hwnd
+        a.mov32(r13, rdx);         // msg
+        a.mov(r14, r8);            // wp
+        a.mov(r15, r9);            // lp
+        // self = GetWindowLongPtrW(hwnd, GWLP_USERDATA=-21)
+        a.mov(rcx, r12);
+        a.imm(rdx, uint64_t(int64_t(-21)));
+        fn(kV38GetWinLongPtrW);
+        zero_j(rax, call_def);
+        a.mov(rdi, rax);  // rdi = &V038Win
+        cmp_j(r13, 0x0010, CC::E, w_close);  // WM_CLOSE
+        cmp_j(r13, 0x0100, CC::E, w_kd);     // WM_KEYDOWN
+        cmp_j(r13, 0x0101, CC::E, w_ku);     // WM_KEYUP
+        cmp_j(r13, 0x0102, CC::E, w_ch);     // WM_CHAR
+        cmp_j(r13, 0x0286, CC::E, w_ch);     // WM_IME_CHAR
+        cmp_j(r13, 0x0200, CC::E, w_mm);     // WM_MOUSEMOVE
+        cmp_j(r13, 0x0201, CC::E, w_ld);     // WM_LBUTTONDOWN
+        cmp_j(r13, 0x0202, CC::E, w_lu);     // WM_LBUTTONUP
+        cmp_j(r13, 0x0204, CC::E, w_rd);     // WM_RBUTTONDOWN
+        cmp_j(r13, 0x0205, CC::E, w_ru);     // WM_RBUTTONUP
+        cmp_j(r13, 0x0207, CC::E, w_md);     // WM_MBUTTONDOWN
+        cmp_j(r13, 0x0208, CC::E, w_mu);     // WM_MBUTTONUP
+        cmp_j(r13, 0x020A, CC::E, w_wh);     // WM_MOUSEWHEEL
+        cmp_j(r13, 0x0005, CC::E, w_sz);     // WM_SIZE
+
+        a.bind(call_def);
+        a.mov(rcx, r12);
+        a.mov(rdx, r13);
+        a.mov(r8, r14);
+        a.mov(r9, r15);
+        fn(kV38DefWndProcW);
+        a.alu(Alu::Add, rsp, 48);
+        a.pop(r15); a.pop(r14); a.pop(r13); a.pop(r12); a.pop(rbx);
+        a.ret();
+
+        a.bind(w_close);
+        a.store_imm(at(rdi, offsetof(W, closed_flag)), 1);
+        a.imm(rcx, 6); a.imm(rdx, 0); a.imm(r8, 0); a.imm(r9, 0);
+        a.jmp(push_ev);
+
+        a.bind(w_kd);
+        a.imm(rcx, 1); a.mov(rdx, r14); a.imm(r8, 0); a.imm(r9, 0);
+        a.jmp(push_ev);
+
+        a.bind(w_ku);
+        a.imm(rcx, 2); a.mov(rdx, r14); a.imm(r8, 0); a.imm(r9, 0);
+        a.jmp(push_ev);
+
+        a.bind(w_ch);
+        a.imm(rcx, 7); a.mov(rdx, r14); a.imm(r8, 0); a.imm(r9, 0);
+        a.jmp(push_ev);
+
+        a.bind(w_mm);
+        a.imm(rcx, 3); a.mov(rdx, r14); a.jmp(w_mouse);
+        a.bind(w_ld); a.imm(rcx, 4); a.imm(rdx, 1); a.jmp(w_mouse);
+        a.bind(w_lu); a.imm(rcx, 5); a.imm(rdx, 1); a.jmp(w_mouse);
+        a.bind(w_rd); a.imm(rcx, 4); a.imm(rdx, 2); a.jmp(w_mouse);
+        a.bind(w_ru); a.imm(rcx, 5); a.imm(rdx, 2); a.jmp(w_mouse);
+        a.bind(w_md); a.imm(rcx, 4); a.imm(rdx, 3); a.jmp(w_mouse);
+        a.bind(w_mu); a.imm(rcx, 5); a.imm(rdx, 3);
+        a.bind(w_mouse);
+        a.movsx16(r8, r15);
+        a.mov(rax, r15);
+        a.shr(rax, 16);
+        a.movsx16(r9, rax);
+        a.jmp(push_ev);
+
+        a.bind(w_wh);
+        a.imm(rcx, 8);
+        a.mov(rax, r14);
+        a.shr(rax, 16);
+        a.movsx16(rdx, rax);
+        a.movsx16(r8, r15);
+        a.mov(rax, r15);
+        a.shr(rax, 16);
+        a.movsx16(r9, rax);
+        a.jmp(push_ev);
+
+        a.bind(w_sz);
+        a.imm(rcx, 9);
+        a.mov(rdx, r15);
+        a.alu(Alu::And, rdx, 0xFFFF);
+        a.mov(r8, r15);
+        a.shr(r8, 16);
+        a.alu(Alu::And, r8, 0xFFFF);
+        a.imm(r9, 0);
+
+        // Push {rcx, rdx, r8, r9} into V038Win::ev_buf if ring not full (tail - head < 32)
+        a.bind(push_ev);
+        a.load(rax, at(rdi, offsetof(W, ev_tail)));
+        a.load(rsi, at(rdi, offsetof(W, ev_head)));
+        a.mov(r10, rax);
+        a.alu(Alu::Sub, r10, rsi);
+        cmp_j(r10, int32_t(kV038EvRingCap), CC::AE, ret0);
+        a.mov(r10, rax);
+        a.alu(Alu::And, r10, 31);
+        a.shl(r10, 5);
+        a.lea(rsi, M{rdi, int32_t(offsetof(W, ev_buf)), r10, 1});
+        a.store(M{rsi, 0}, rcx);
+        a.store(M{rsi, 8}, rdx);
+        a.store(M{rsi, 16}, r8);
+        a.store(M{rsi, 24}, r9);
+        a.inc(rax);
+        a.store(at(rdi, offsetof(W, ev_tail)), rax);
+
+        a.bind(ret0);
+        a.imm(rax, 0);
+        a.alu(Alu::Add, rsp, 48);
+        a.pop(r15); a.pop(r14); a.pop(r13); a.pop(r12); a.pop(rbx);
+        a.ret();
+    }
+
     a.bind(need_gui);
     if (win) {
-        const Asm::Label end = a.label(), over = a.label(), u_loop = a.label(), u_ch = a.label(),
+        const Asm::Label end = a.label(), over = a.label(), k_loop = a.label(), k_ch = a.label(),
+                         u_loop = a.label(), u_ch = a.label(),
                          dll_k = a.label(), dll_u = a.label(), dll_g = a.label(),
-                         fn_env = a.label(), u_names = a.label(), fn_dib = a.label();
+                         k_names = a.label(), u_names = a.label(), fn_dib = a.label();
         a.alu(Alu::Sub, rsp, 40);
         a.load(rax, ws(offsetof(S, ready)));
         cmp_j(rax, 2, CC::AE, end);
@@ -11284,22 +11706,32 @@ inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         a.push(r13);
         a.push(r14);
         a.alu(Alu::Sub, rsp, 40);
-        // 1. kernel32.dll -> GetEnvironmentVariableA
+        // 1. kernel32.dll -> 3 functions (indices 0..2)
         a.lea(rcx, dll_k);
         a.call_iat(kLoadLibraryA);
         zero_j(rax, over);
-        a.mov(rcx, rax);
-        a.lea(rdx, fn_env);
+        a.mov(r12, rax);
+        a.lea(r13, k_names);
+        a.imm(r14, 0);
+        a.bind(k_loop);
+        a.mov(rcx, r12);
+        a.mov(rdx, r13);
         a.call_iat(kGetProcAddress);
         zero_j(rax, over);
-        a.store(ws(offsetof(S, fn) + 8 * size_t(kV38GetEnvA)), rax);
-        // 2. user32.dll -> 9 functions (indices 1..9)
+        a.store(ws(offsetof(S, fn), r14), rax);
+        a.bind(k_ch);
+        a.load8(rax, M{r13, 0});
+        a.inc(r13);
+        set_j(rax, k_ch);
+        a.inc(r14);
+        cmp_j(r14, int32_t(kV38RegClassExW), CC::B, k_loop);
+        // 2. user32.dll -> 14 functions (indices kV38RegClassExW..kV38IsWindow)
         a.lea(rcx, dll_u);
         a.call_iat(kLoadLibraryA);
         zero_j(rax, over);
         a.mov(r12, rax);
         a.lea(r13, u_names);
-        a.imm(r14, 1);
+        a.imm(r14, int32_t(kV38RegClassExW));
         a.bind(u_loop);
         a.mov(rcx, r12);
         a.mov(rdx, r13);
@@ -11311,8 +11743,8 @@ inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         a.inc(r13);
         set_j(rax, u_ch);
         a.inc(r14);
-        cmp_j(r14, 10, CC::B, u_loop);
-        // 3. gdi32.dll -> StretchDIBits (index 10)
+        cmp_j(r14, int32_t(kV38StretchDIBits), CC::B, u_loop);
+        // 3. gdi32.dll -> StretchDIBits
         a.lea(rcx, dll_g);
         a.call_iat(kLoadLibraryA);
         zero_j(rax, over);
@@ -11333,14 +11765,20 @@ inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         a.ret();
         a.bind(dll_k);
         a.bytes(std::string_view("kernel32.dll\0", 13));
-        a.bind(fn_env);
-        a.bytes(std::string_view("GetEnvironmentVariableA\0", 24));
+        a.bind(k_names);
+        static constexpr std::array<std::string_view, 3> kK32 = {
+            "GetEnvironmentVariableA", "MultiByteToWideChar", "GetModuleHandleW"};
+        for (const std::string_view s : kK32) {
+            a.bytes(s);
+            a.bytes(std::string_view("\0", 1));
+        }
         a.bind(dll_u);
         a.bytes(std::string_view("user32.dll\0", 11));
         a.bind(u_names);
-        static constexpr std::array<std::string_view, 9> kU32 = {
-            "CreateWindowExA", "ShowWindow", "PeekMessageA", "TranslateMessage",
-            "DispatchMessageA", "GetDC", "ReleaseDC", "DestroyWindow", "IsWindow"};
+        static constexpr std::array<std::string_view, 14> kU32 = {
+            "RegisterClassExW", "CreateWindowExW", "DefWindowProcW", "SetWindowLongPtrW", "GetWindowLongPtrW",
+            "AdjustWindowRect", "ShowWindow", "PeekMessageW", "TranslateMessage", "DispatchMessageW",
+            "GetDC", "ReleaseDC", "DestroyWindow", "IsWindow"};
         for (const std::string_view s : kU32) {
             a.bytes(s);
             a.bytes(std::string_view("\0", 1));
@@ -11358,7 +11796,7 @@ inline void emit_dispatch_v038(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
 // Linux static zero-libc elf-exe: clean fail-closed kErrFfiDenied (use Stage 0 `jot run` for Linux dlopen).
 // Placed in front of emit_dispatch_v038 ONLY when cfg.ext_ops_v048 != 0 (zero byte impact on non-FFI binaries).
 // =====================================================================================================================
-inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label next_disp) {
+inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label next_disp, Asm::Label body_label = kNoLabel) {
     static constexpr Reg kSaved[8] = {rbx, rbp, rsi, rdi, r12, r13, r14, r15};
     static constexpr int32_t kFrame = 168;
     const Layout L = exe_layout(os, cfg);
@@ -11383,6 +11821,10 @@ inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         a.test32(rax, rax);
         a.jcc(CC::E, to);
     };
+    const auto sys = [&](int32_t nr) {
+        a.imm(rax, nr);
+        a.syscall();
+    };
 
     std::array<Asm::Label, kCapErrKindCount> fail_k{};
     std::array<bool, kCapErrKindCount> fail_used{};
@@ -11396,11 +11838,19 @@ inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
     const Asm::Label invalid = fail_as(kErrInvalidArg);
     const Asm::Label bad_handle = fail_as(kErrBadHandle);
     const Asm::Label ffi_denied = fail_as(kErrFfiDenied);
+    const Asm::Label check_buf_fail = fail_as(kErrBufferBounds);
+    const auto check_buf = [&](Reg p, Reg n, bool writable) {
+        a.mov(rdi, p);
+        a.mov(rsi, n);
+        a.imm(rdx, writable ? 1 : 0);
+        a.call(bounds);
+        false_j(check_buf_fail);
+    };
 
     // ---- entry: ecx = op id, rdx = &KernelCtx -----------------------------------------------------------------------
     a.lea(rax, M{rcx, -int32_t(kOpFfiOpen)});
     a.mov32(rax, rax);
-    cmp_j(rax, int32_t(kOpFfiCallPtr - kOpFfiOpen), CC::A, next_disp);
+    cmp_j(rax, int32_t(kOpSelfExePath - kOpFfiOpen), CC::A, next_disp);
     for (Reg r : kSaved) a.push(r);
     a.alu(Alu::Sub, rsp, kFrame);
     a.lea(rbx, Sym::Data, kCtxAt);
@@ -11438,7 +11888,15 @@ inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
     a.jcc(CC::AE, fail_as(kErrQuotaExceeded));
     a.inc(rax);
     a.store(st(offsetof(CapRuntimeState, io_ops)), rax);
-    if (win) a.clear_teb_last_error();
+    if (win) {
+        // v0.5.0 (P-3): preserve TEB LastErrorValue across FFI calls so GetLastError() / cap.last_error() stay intact
+        const Asm::Label skip_clr = a.label();
+        cmp_j(rbp, int32_t(kOpFfiCallU64 - kOpFfiOpen), CC::E, skip_clr);
+        cmp_j(rbp, int32_t(kOpFfiCallEx - kOpFfiOpen), CC::E, skip_clr);
+        cmp_j(rbp, int32_t(kOpFfiCallPtr - kOpFfiOpen), CC::E, skip_clr);
+        a.clear_teb_last_error();
+        a.bind(skip_clr);
+    }
 
     // Snapshot all 6 capability arguments into V048State::args[0..5]
     for (size_t k = 0; k < 6; ++k) {
@@ -11446,24 +11904,240 @@ inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         a.store(fs(offsetof(S, args) + 8 * k), rax);
     }
 
-    if (!win) {
-        // Static zero-libc Linux ELF has no dynamic linker; fail closed cleanly.
-        a.jmp(ffi_denied);
-    } else {
-        std::array<Asm::Label, kOpFfiCallPtr - kOpFfiOpen + 1> op{};
-        for (uint32_t k = kOpFfiOpen; k <= kOpFfiCallPtr; ++k) {
-            op[k - kOpFfiOpen] = a.label();
-            if (has(k)) cmp_j(rbp, int32_t(k - kOpFfiOpen), CC::E, op[k - kOpFfiOpen]);
-        }
-        a.jmp(fail_as(kErrPermissionDenied));
+    std::array<Asm::Label, kOpSelfExePath - kOpFfiOpen + 1> op{};
+    for (uint32_t k = kOpFfiOpen; k <= kOpSelfExePath; ++k) {
+        op[k - kOpFfiOpen] = a.label();
+        if (has(k)) cmp_j(rbp, int32_t(k - kOpFfiOpen), CC::E, op[k - kOpFfiOpen]);
+    }
+    a.jmp(fail_as(kErrPermissionDenied));
 
-        const auto check_buf = [&](Reg p, Reg n, bool writable) {
-            a.mov(rdi, p);
-            a.mov(rsi, n);
-            a.imm(rdx, writable ? 1 : 0);
-            a.call(bounds);
-            false_j(fail_as(kErrBufferBounds));
-        };
+    if (!win) {
+        // Static zero-libc Linux ELF has no dynamic linker for dlopen/dlsym; region_ptr, callback_addr, call_ptr, self_exe_path work natively.
+        for (uint32_t k : {kOpFfiOpen, kOpFfiSym, kOpFfiCallU64, kOpFfiClose, kOpFfiCallEx}) {
+            if (has(k)) {
+                a.bind(op[k - kOpFfiOpen]);
+                a.jmp(ffi_denied);
+            }
+        }
+        // ===================================================================== Linux cap.ffi_region_ptr (108)
+        if (has(kOpFfiRegionPtr)) {
+            a.bind(op[5]);
+            const Asm::Label len_ok = a.label();
+            a.load(r12, fs(offsetof(S, args) + 0));
+            a.load(r13, fs(offsetof(S, args) + 8));
+            a.load(r14, fs(offsetof(S, args) + 16));
+            a.mov(r15, r13);
+            a.alu(Alu::Add, r15, r14);
+            a.jcc(CC::B, check_buf_fail);
+            a.test(r15, r15);
+            a.jcc(CC::NE, len_ok);
+            a.imm(r15, 1);
+            a.bind(len_ok);
+            check_buf(r12, r15, true);
+            a.mov(rax, r12);
+            a.alu(Alu::Add, rax, r13);
+            a.jcc(CC::B, check_buf_fail);
+            a.jmp(leave);
+        }
+        // ===================================================================== Linux cap.ffi_call_ptr (110)
+        // SysV C ABI call: (fn_ptr, Args:region<u64, N>, argc, fp_mask) -> u64 (or f64 bits if fp_mask bit 63 set)
+        if (has(kOpFfiCallPtr)) {
+            a.bind(op[7]);
+            const Asm::Label loop = a.label(), loop_done = a.label(), is_fp = a.label(),
+                             gp_stk = a.label(), fp_stk = a.label(), next_arg = a.label(), ret_int = a.label();
+            a.load(r14, fs(offsetof(S, args) + 0));
+            zero_j(r14, invalid);
+            a.load(r12, fs(offsetof(S, args) + 8));   // Args ptr
+            a.load(r13, fs(offsetof(S, args) + 16));  // argc
+            a.load(r15, fs(offsetof(S, args) + 24));  // fp_mask
+            cmp_j(r13, int32_t(kFfiMaxArgs), CC::A, invalid);
+            a.mov(rsi, r13);
+            a.shl(rsi, 3);
+            check_buf(r12, rsi, false);
+            // Zero [rsp+0..159]: [0..47]=stack args, [48..95]=gp[0..5], [96..159]=fp[0..7]
+            a.imm(rax, 0);
+            for (int off = 0; off < 160; off += 8) a.store(M{rsp, off}, rax);
+            a.imm(rcx, 0);  // i
+            a.imm(r8, 0);   // gp_cnt
+            a.imm(r9, 0);   // fp_cnt
+            a.imm(r10, 0);  // stk_cnt
+            a.bind(loop);
+            a.alu(Alu::Cmp, rcx, r13);
+            a.jcc(CC::AE, loop_done);
+            a.load(rax, M{r12, 0, rcx, 8});
+            a.bt(fs(offsetof(S, args) + 24), rcx);
+            a.jcc(CC::B, is_fp);
+            cmp_j(r8, 6, CC::AE, gp_stk);
+            a.store(M{rsp, 48, r8, 8}, rax);
+            a.inc(r8);
+            a.jmp(next_arg);
+            a.bind(gp_stk);
+            cmp_j(r10, 6, CC::AE, next_arg);
+            a.store(M{rsp, 0, r10, 8}, rax);
+            a.inc(r10);
+            a.jmp(next_arg);
+            a.bind(is_fp);
+            cmp_j(r9, 8, CC::AE, fp_stk);
+            a.store(M{rsp, 96, r9, 8}, rax);
+            a.inc(r9);
+            a.jmp(next_arg);
+            a.bind(fp_stk);
+            cmp_j(r10, 6, CC::AE, next_arg);
+            a.store(M{rsp, 0, r10, 8}, rax);
+            a.inc(r10);
+            a.bind(next_arg);
+            a.inc(rcx);
+            a.jmp(loop);
+            a.bind(loop_done);
+            // Load xmm0..xmm7 and SysV GP regs (rdi, rsi, rdx, rcx, r8, r9), al = fp_cnt
+            for (int x = 0; x < 8; ++x) {
+                a.load(rax, M{rsp, 96 + 8 * x});
+                a.movq_xmm_gpr(x, rax);
+            }
+            a.mov(rax, r9);
+            a.load(rdi, M{rsp, 48});
+            a.load(rsi, M{rsp, 56});
+            a.load(rdx, M{rsp, 64});
+            a.load(rcx, M{rsp, 72});
+            a.load(r8, M{rsp, 80});
+            a.load(r9, M{rsp, 88});
+            a.call_reg(r14);
+            a.test(r15, r15);
+            a.jcc(CC::NS, ret_int);
+            a.movq_gpr_xmm(rax, 0);
+            a.bind(ret_int);
+            a.jmp(leave);
+        }
+        // ===================================================================== Linux cap.ffi_callback_addr (109)
+        if (has(kOpFfiCallbackAddr)) {
+            a.bind(op[6]);
+            const Asm::Label m1 = a.label(), m2 = a.label(), m3 = a.label(), user_cb = a.label(),
+                             cb0 = a.label(), cb1 = a.label(), cb2 = a.label(), cb3 = a.label(), cb3_z = a.label(),
+                             tramp_common = a.label(), tramp_null = a.label();
+            std::array<Asm::Label, kFfiUserCbMax> tramps{}, pick{};
+            for (uint32_t k = 0; k < kFfiUserCbMax; ++k) {
+                tramps[k] = a.label();
+                pick[k] = a.label();
+            }
+            a.load(rax, fs(offsetof(S, args) + 0));
+            cmp_j(rax, int32_t(kFfiCallbackModes), CC::AE, user_cb);
+            cmp_j(rax, 1, CC::E, m1);
+            cmp_j(rax, 2, CC::E, m2);
+            cmp_j(rax, 3, CC::E, m3);
+            a.lea(rax, cb0); a.jmp(leave);
+            a.bind(m1); a.lea(rax, cb1); a.jmp(leave);
+            a.bind(m2); a.lea(rax, cb2); a.jmp(leave);
+            a.bind(m3); a.lea(rax, cb3); a.jmp(leave);
+
+            a.bind(user_cb);
+            a.alu(Alu::Sub, rax, int32_t(kFfiCallbackModes));
+            cmp_j(rax, int32_t(kFfiUserCbMax), CC::AE, invalid);
+            a.mov(r12, rax);
+            a.lea(r11, Sym::Ro, cfg.ro_v048);
+            a.load(rcx, at(r11, offsetof(ExeConstV048, reserved)));
+            a.mov(rdx, rcx);
+            a.shr(rdx, 32);
+            a.alu(Alu::Cmp, r12, rdx);
+            a.jcc(CC::AE, invalid);
+            a.mov32(rcx, rcx);
+            a.alu(Alu::Add, r11, rcx);
+            a.load(rcx, M{r11, 0, r12, 8});
+            zero_j(rcx, invalid);
+            if (body_label != kNoLabel) a.lea(rdx, body_label);
+            else a.lea(rdx, Sym::Entry, 0);
+            a.alu(Alu::Add, rdx, rcx);
+            a.store(fs(offsetof(S, cb_targets), r12, 8), rdx);
+            for (uint32_t k = 0; k < kFfiUserCbMax; ++k) cmp_j(r12, int32_t(k), CC::E, pick[k]);
+            a.jmp(invalid);
+            for (uint32_t k = 0; k < kFfiUserCbMax; ++k) {
+                a.bind(pick[k]);
+                a.lea(rax, tramps[k]);
+                a.jmp(leave);
+            }
+            // SysV built-in cb0..cb3 (rdi, rsi)
+            a.bind(cb0);
+            a.load(r8, M{rdi, 0});
+            a.load(r9, M{rsi, 0});
+            a.imm(rax, 0);
+            a.imm(rcx, 0);
+            a.alu(Alu::Cmp, r8, r9);
+            a.setcc(CC::L, rcx);
+            a.alu(Alu::Cmp, r9, r8);
+            a.setcc(CC::L, rax);
+            a.alu(Alu::Sub, rax, rcx);
+            a.ret();
+            a.bind(cb1);
+            a.mov(r10, rdi);
+            a.mov(rdi, rsi);
+            a.mov(rsi, r10);
+            a.jmp(cb0);
+            a.bind(cb2);
+            a.mov(rax, rdi);
+            a.alu(Alu::Add, rax, rsi);
+            a.ret();
+            a.bind(cb3);
+            a.test(rdi, rdi);
+            a.jcc(CC::E, cb3_z);
+            a.load(rax, M{rdi, 0});
+            a.alu(Alu::Add, rax, rsi);
+            a.store(M{rdi, 0}, rax);
+            a.ret();
+            a.bind(cb3_z);
+            a.imm(rax, 0);
+            a.ret();
+            // SysV -> jot @fn (rcx, rdx, r8, r9; r10 = &KernelCtx) trampolines 0..15
+            for (uint32_t k = 0; k < kFfiUserCbMax; ++k) {
+                a.bind(tramps[k]);
+                a.imm(rax, int64_t(k));
+                a.jmp(tramp_common);
+            }
+            a.bind(tramp_common);
+            a.mov(r9, rcx);
+            a.mov(r8, rdx);
+            a.mov(rdx, rsi);
+            a.mov(rcx, rdi);
+            a.lea(r10, Sym::Data, kCtxAt);
+            a.load(r11, M{r10, int32_t(L.v048_at + offsetof(S, cb_targets)), rax, 8});
+            zero_j(r11, tramp_null);
+            a.alu(Alu::Sub, rsp, 40);
+            a.call_reg(r11);
+            a.alu(Alu::Add, rsp, 40);
+            a.ret();
+            a.bind(tramp_null);
+            a.imm(rax, 0);
+            a.ret();
+        }
+        // ===================================================================== Linux cap.self_exe_path (111)
+        if (has(kOpSelfExePath)) {
+            a.bind(op[8]);
+            const Asm::Label proc_exe = a.label(), cp_loop = a.label(), cp_done = a.label();
+            a.load(r12, fs(offsetof(S, args) + 0));   // Out
+            a.load(r13, fs(offsetof(S, args) + 8));   // cap
+            check_buf(r12, r13, true);
+            a.lea(rdi, proc_exe);
+            a.lea(rsi, fs(offsetof(S, path)));
+            a.imm(rdx, 4095);
+            sys(89);  // readlink
+            cmp_j(rax, 1, CC::L, fail_as(kErrIoError));
+            a.mov(r14, rax);  // full len
+            a.mov(r15, r14);
+            a.alu(Alu::Cmp, r15, r13);
+            a.cmov(CC::A, r15, r13);  // take = min(full, cap)
+            a.imm(rcx, 0);
+            a.bind(cp_loop);
+            a.alu(Alu::Cmp, rcx, r15);
+            a.jcc(CC::AE, cp_done);
+            a.load8(rax, fs(offsetof(S, path), rcx, 1));
+            a.store8(M{r12, 0, rcx, 1}, rax);
+            a.inc(rcx);
+            a.jmp(cp_loop);
+            a.bind(cp_done);
+            a.mov(rax, r14);
+            a.jmp(leave);
+            a.bind(proc_exe);
+            a.bytes(std::string_view("/proc/self/exe\0", 15));
+        }
+    } else {
 
         // ===================================================================== cap.ffi_open (103)
         // args: (Path, path_len) -> lib_handle
@@ -11547,35 +12221,58 @@ inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
                 a.imm(rax, 0);
                 a.store8(fs(offsetof(S, sym), rcx, 1), rax);
             }
-            // Find free V048Sym slot
-            const Asm::Label slot_ok = a.label(), slot_loop = a.label();
-            a.imm(rcx, 0);
-            a.lea(rsi, fs(offsetof(S, syms)));
-            a.bind(slot_loop);
-            a.load(rax, at(rsi, offsetof(SymE, live)));
-            zero_j(rax, slot_ok);
-            a.alu(Alu::Add, rsi, int32_t(sizeof(SymE)));
-            a.inc(rcx);
-            cmp_j(rcx, int32_t(kV048SymSlots), CC::B, slot_loop);
-            a.jmp(fail_as(kErrQuotaExceeded));
-
-            a.bind(slot_ok);
-            a.mov(r12, rsi);  // &V048Sym
-            a.mov(r15, rcx);  // sym slot idx 0..63
+            // Resolve symbol first, then deduplicate existing live (lib_slot, lib_gen, fn) or claim first free slot (P-3)
             a.load(rcx, at(r14, offsetof(Lib, hmod)));
             a.lea(rdx, fs(offsetof(S, sym)));
             a.call_iat(kGetProcAddress);
             zero_j(rax, ffi_denied);
-            a.store_imm(at(r12, offsetof(SymE, live)), 1);
-            a.store(at(r12, offsetof(SymE, fn)), rax);
-            // Store lib_slot (1..16) and lib_gen (closes + 1)
-            a.load(rcx, fs(offsetof(S, args) + 0));
-            a.alu(Alu::And, rcx, 0xFFFF);
-            a.store(at(r12, offsetof(SymE, lib_slot)), rcx);
-            a.load(rcx, at(r14, offsetof(Lib, closes)));
+            a.mov(r13, rax);  // fn ptr
+            a.load(r8, fs(offsetof(S, args) + 0));
+            a.alu(Alu::And, r8, 0xFFFF);  // lib_slot
+            a.load(r9, at(r14, offsetof(Lib, closes)));
+            a.inc(r9);                    // lib_gen
+
+            const Asm::Label scan_loop = a.label(), scan_free = a.label(), scan_next = a.label(),
+                             scan_done = a.label(), dedup_hit = a.label();
+            a.imm(r12, 0);  // first_free &V048Sym (0 = none)
+            a.imm(r15, 0);  // first_free idx
+            a.imm(rcx, 0);
+            a.lea(rsi, fs(offsetof(S, syms)));
+            a.bind(scan_loop);
+            a.load(rax, at(rsi, offsetof(SymE, live)));
+            zero_j(rax, scan_free);
+            a.alu(Alu::Cmp, r8, at(rsi, offsetof(SymE, lib_slot)));
+            a.jcc(CC::NE, scan_next);
+            a.alu(Alu::Cmp, r9, at(rsi, offsetof(SymE, lib_gen)));
+            a.jcc(CC::NE, scan_next);
+            a.alu(Alu::Cmp, r13, at(rsi, offsetof(SymE, fn)));
+            a.jcc(CC::E, dedup_hit);
+            a.jmp(scan_next);
+            a.bind(scan_free);
+            a.test(r12, r12);
+            a.jcc(CC::NE, scan_next);
+            a.mov(r12, rsi);
+            a.mov(r15, rcx);
+            a.bind(scan_next);
+            a.alu(Alu::Add, rsi, int32_t(sizeof(SymE)));
             a.inc(rcx);
-            a.store(at(r12, offsetof(SymE, lib_gen)), rcx);
-            // Return sym_handle
+            cmp_j(rcx, int32_t(kV048SymSlots), CC::B, scan_loop);
+            a.jmp(scan_done);
+
+            a.bind(dedup_hit);
+            a.load(rax, at(rsi, offsetof(SymE, closes)));
+            a.inc(rax);
+            a.shl(rax, kCapHandleGenShift);
+            a.inc(rcx);
+            a.alu(Alu::Or, rax, rcx);
+            a.jmp(leave);
+
+            a.bind(scan_done);
+            zero_j(r12, fail_as(kErrQuotaExceeded));
+            a.store_imm(at(r12, offsetof(SymE, live)), 1);
+            a.store(at(r12, offsetof(SymE, fn)), r13);
+            a.store(at(r12, offsetof(SymE, lib_slot)), r8);
+            a.store(at(r12, offsetof(SymE, lib_gen)), r9);
             a.load(rax, at(r12, offsetof(SymE, closes)));
             a.inc(rax);
             a.shl(rax, kCapHandleGenShift);
@@ -11614,7 +12311,8 @@ inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
             a.load(r8, fs(offsetof(S, args) + 24));
             a.load(r9, fs(offsetof(S, args) + 32));
             a.call_mem(at(r14, offsetof(SymE, fn)));
-            a.jmp(leave);
+            a.load_teb_last_error(rcx);
+            a.jmp(out);
         }
 
         // ===================================================================== cap.ffi_close (106)
@@ -11759,7 +12457,8 @@ inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
             a.jcc(CC::NS, ret_int);
             a.movq_gpr_xmm(rax, 0);
             a.bind(ret_int);
-            a.jmp(leave);
+            a.load_teb_last_error(rcx);
+            a.jmp(out);
         }
 
         // ===================================================================== cap.ffi_region_ptr (108)
@@ -11786,13 +12485,19 @@ inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         }
 
         // ===================================================================== cap.ffi_callback_addr (109)
-        // args: (mode: 0..3) -> certified Win64 C ABI trampoline fn ptr
+        // args: (mode: 0..3 built-in, or 4..19 user @fn) -> certified Win64 C ABI trampoline fn ptr
         if (has(kOpFfiCallbackAddr)) {
             a.bind(op[6]);
-            const Asm::Label m1 = a.label(), m2 = a.label(), m3 = a.label(),
-                             cb0 = a.label(), cb1 = a.label(), cb2 = a.label(), cb3 = a.label(), cb3_z = a.label();
+            const Asm::Label m1 = a.label(), m2 = a.label(), m3 = a.label(), user_cb = a.label(),
+                             cb0 = a.label(), cb1 = a.label(), cb2 = a.label(), cb3 = a.label(), cb3_z = a.label(),
+                             tramp_common = a.label(), tramp_null = a.label();
+            std::array<Asm::Label, kFfiUserCbMax> tramps{}, pick{};
+            for (uint32_t k = 0; k < kFfiUserCbMax; ++k) {
+                tramps[k] = a.label();
+                pick[k] = a.label();
+            }
             a.load(rax, fs(offsetof(S, args) + 0));
-            cmp_j(rax, int32_t(kFfiCallbackModes), CC::AE, invalid);
+            cmp_j(rax, int32_t(kFfiCallbackModes), CC::AE, user_cb);
             cmp_j(rax, 1, CC::E, m1);
             cmp_j(rax, 2, CC::E, m2);
             cmp_j(rax, 3, CC::E, m3);
@@ -11800,6 +12505,32 @@ inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
             a.bind(m1); a.lea(rax, cb1); a.jmp(leave);
             a.bind(m2); a.lea(rax, cb2); a.jmp(leave);
             a.bind(m3); a.lea(rax, cb3); a.jmp(leave);
+
+            a.bind(user_cb);
+            a.alu(Alu::Sub, rax, int32_t(kFfiCallbackModes));
+            cmp_j(rax, int32_t(kFfiUserCbMax), CC::AE, invalid);
+            a.mov(r12, rax);  // idx 0..15
+            a.lea(r11, Sym::Ro, cfg.ro_v048);
+            a.load(rcx, at(r11, offsetof(ExeConstV048, reserved)));
+            a.mov(rdx, rcx);
+            a.shr(rdx, 32);   // cb_count
+            a.alu(Alu::Cmp, r12, rdx);
+            a.jcc(CC::AE, invalid);
+            a.mov32(rcx, rcx);  // rel_off (16)
+            a.alu(Alu::Add, r11, rcx);
+            a.load(rcx, M{r11, 0, r12, 8});  // fn_off relative to body start
+            zero_j(rcx, invalid);
+            if (body_label != kNoLabel) a.lea(rdx, body_label);
+            else a.lea(rdx, Sym::Entry, 0);
+            a.alu(Alu::Add, rdx, rcx);
+            a.store(fs(offsetof(S, cb_targets), r12, 8), rdx);
+            for (uint32_t k = 0; k < kFfiUserCbMax; ++k) cmp_j(r12, int32_t(k), CC::E, pick[k]);
+            a.jmp(invalid);
+            for (uint32_t k = 0; k < kFfiUserCbMax; ++k) {
+                a.bind(pick[k]);
+                a.lea(rax, tramps[k]);
+                a.jmp(leave);
+            }
 
             // cb0: int32_t cmp_i64_asc(const int64_t* rcx, const int64_t* rdx)
             a.bind(cb0);
@@ -11835,6 +12566,96 @@ inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
             a.bind(cb3_z);
             a.imm(rax, 0);
             a.ret();
+            // Win64 C ABI -> jot @fn (rcx, rdx, r8, r9 already in place; r10 = &KernelCtx) trampolines 0..15
+            for (uint32_t k = 0; k < kFfiUserCbMax; ++k) {
+                a.bind(tramps[k]);
+                a.imm(rax, int64_t(k));
+                a.jmp(tramp_common);
+            }
+            a.bind(tramp_common);
+            a.lea(r10, Sym::Data, kCtxAt);
+            a.load(r11, M{r10, int32_t(L.v048_at + offsetof(S, cb_targets)), rax, 8});
+            zero_j(r11, tramp_null);
+            a.alu(Alu::Sub, rsp, 40);
+            a.call_reg(r11);
+            a.alu(Alu::Add, rsp, 40);
+            a.ret();
+            a.bind(tramp_null);
+            a.imm(rax, 0);
+            a.ret();
+        }
+
+        // ===================================================================== cap.self_exe_path (111)
+        // args: (Out:region_mut<u8, N>, cap:u64) -> full UTF-8 byte length of current executable
+        if (has(kOpSelfExePath)) {
+            a.bind(op[8]);
+            const Asm::Label have_fns = a.label(), dll_k = a.label(), fn_gmf = a.label(), fn_wc = a.label(),
+                             cp_loop = a.label(), cp_done = a.label();
+            const Asm::Label io_err = fail_as(kErrIoError);
+            a.load(r12, fs(offsetof(S, args) + 0));   // Out
+            a.load(r13, fs(offsetof(S, args) + 8));   // cap
+            check_buf(r12, r13, true);
+            a.load(rax, fs(offsetof(S, fn_wc2mb)));
+            a.test(rax, rax);
+            a.jcc(CC::NE, have_fns);
+            a.lea(rcx, dll_k);
+            a.call_iat(kLoadLibraryA);
+            zero_j(rax, io_err);
+            a.mov(r14, rax);
+            a.mov(rcx, r14);
+            a.lea(rdx, fn_gmf);
+            a.call_iat(kGetProcAddress);
+            zero_j(rax, io_err);
+            a.store(fs(offsetof(S, fn_get_mod_w)), rax);
+            a.mov(rcx, r14);
+            a.lea(rdx, fn_wc);
+            a.call_iat(kGetProcAddress);
+            zero_j(rax, io_err);
+            a.store(fs(offsetof(S, fn_wc2mb)), rax);
+            a.bind(have_fns);
+            // GetModuleFileNameW(NULL, wpath, 4095)
+            a.imm(rcx, 0);
+            a.lea(rdx, fs(offsetof(S, wpath)));
+            a.imm(r8, 4095);
+            a.call_mem(fs(offsetof(S, fn_get_mod_w)));
+            a.mov32(rax, rax);
+            zero_j(rax, io_err);
+            cmp_j(rax, 4095, CC::AE, io_err);
+            // WideCharToMultiByte(CP_UTF8=65001, 0, wpath, wn, path, 4095, NULL, NULL)
+            a.mov(r9, rax);
+            a.imm(rcx, 65001);
+            a.imm(rdx, 0);
+            a.lea(r8, fs(offsetof(S, wpath)));
+            a.lea(rax, fs(offsetof(S, path)));
+            a.store(M{rsp, 32}, rax);
+            a.imm(rax, 4095);
+            a.store(M{rsp, 40}, rax);
+            a.imm(rax, 0);
+            a.store(M{rsp, 48}, rax);
+            a.store(M{rsp, 56}, rax);
+            a.call_mem(fs(offsetof(S, fn_wc2mb)));
+            cmp_j(rax, 1, CC::L, io_err);
+            a.mov32(r14, rax);  // full UTF-8 byte len
+            a.mov(r15, r14);
+            a.alu(Alu::Cmp, r15, r13);
+            a.cmov(CC::A, r15, r13);
+            a.imm(rcx, 0);
+            a.bind(cp_loop);
+            a.alu(Alu::Cmp, rcx, r15);
+            a.jcc(CC::AE, cp_done);
+            a.load8(rax, fs(offsetof(S, path), rcx, 1));
+            a.store8(M{r12, 0, rcx, 1}, rax);
+            a.inc(rcx);
+            a.jmp(cp_loop);
+            a.bind(cp_done);
+            a.mov(rax, r14);
+            a.jmp(leave);
+            a.bind(dll_k);
+            a.bytes(std::string_view("kernel32.dll\0", 13));
+            a.bind(fn_gmf);
+            a.bytes(std::string_view("GetModuleFileNameW\0", 19));
+            a.bind(fn_wc);
+            a.bytes(std::string_view("WideCharToMultiByte\0", 20));
         }
     }
 
@@ -11937,9 +12758,9 @@ inline ExeText build_text(Os os, const ExeConfig& cfg, std::span<const uint8_t> 
         a.bind(dispatch);
         T.dispatch_off = a.b.size();
 #ifndef JOT_GENESIS_ONLY
-        if (cfg.ext_ops_v048 != 0) {  // v0.4.8: standalone zero-libc dynamic FFI (103..106)
+        if (cfg.ext_ops_v048 != 0) {  // v0.4.8 / v0.5.0: standalone zero-libc dynamic FFI (103..110) + self_exe_path (111)
             const Asm::Label next = a.label();
-            emit_dispatch_v048(a, os, cfg, next);
+            emit_dispatch_v048(a, os, cfg, next, body);
             a.align(16);
             a.bind(next);
         }

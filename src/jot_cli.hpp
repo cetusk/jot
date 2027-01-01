@@ -1298,6 +1298,10 @@ inline aot::EmitInput aot_input_x86(const Pipeline& P, bool hybrid_verified) {
         const uint64_t off = w.span < P.cert.fn_spans.size() ? P.cert.fn_spans[w.span].offset : 0;
         in.parallel.push_back(aot::exe::ParallelRow{off, w.in_bytes, w.out_bytes});
     }
+    for (uint32_t sp : P.irc.contract.ffi_cb_spans) {  // v0.5.0 (P-3): user @fn offsets for cap.ffi_callback_addr
+        const uint32_t off = sp < P.cert.fn_spans.size() ? P.cert.fn_spans[sp].offset : 0u;
+        in.ffi_cb_offsets.push_back(off);
+    }
     return in;
 }
 

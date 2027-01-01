@@ -545,6 +545,8 @@ struct Program {
     // the workers this function's cap.parallel_for sites name
     std::vector<uint32_t> parallel_fns{};
     std::vector<uint32_t> parallel_used{};
+    // v0.5.0 (P-3): 1-based @fn indices referenced by cap.ffi_callback_addr(fn_name)
+    std::vector<uint32_t> ffi_cb_fns{};
     std::shared_ptr<const ConstPool> consts;  // @const tables of the unit / module (nullptr: none)
     std::vector<std::string> src_files;       // Phase 4.7C: source_file_table(ir) (provenance only)
     uint16_t src_file_id = 0;                 //   the file of this function's directive
@@ -590,6 +592,7 @@ public:
         parse_wave_header(w->header);
         parse_fn_sigs(ir);
         P.parallel_fns = tcb_detail::parallel_worker_fns(ir);  // Phase 4.4B
+        P.ffi_cb_fns = tcb_detail::ffi_callback_fns(ir);       // v0.5.0 (P-3)
         P.src_files = source_file_table(ir);
         P.src_file_id = source_file_id(P.src_files, w->file);
         parse_body(w->body, "@wave");
@@ -632,6 +635,7 @@ public:
         P.dsb_align = entry.dsb_align;
         P.granted_caps = entry.granted_caps;  // Phase 2.4: @cap.grant(...) is module-wide
         P.parallel_fns = entry.parallel_fns;
+        P.ffi_cb_fns = entry.ffi_cb_fns;
         AbiSpec& A = P.abi;
         A.text = std::format("@fn {}: internal convention (rcx, rdx, r8, r9, r11, rsi, rdi, rbx, r12..r15 | xmm0..xmm11 -> rax | xmm0)", f.name);
         A.decl_gprs = entry.abi.decl_gprs;
@@ -2520,6 +2524,28 @@ private:
                     P.parallel_used.push_back(uint32_t(fi + 1));
                 }
                 continue;
+            }
+            if (sig->id == kOpFfiCallbackAddr && i == 0) {
+                const std::string cbn(trim(a[i]));
+                int fi = -1;
+                for (size_t j = 0; j < P.fns.size(); ++j) {
+                    if (P.fns[j].name == cbn) fi = int(j);
+                }
+                if (fi >= 0) {
+                    const FnSig& w = P.fns[size_t(fi)];
+                    bool ok = w.params.size() <= 4 && (w.void_ret || !is_float(w.ret_ty));
+                    for (const auto& p : w.params) {
+                        if (p.region || is_float(p.ty)) ok = false;
+                    }
+                    if (!ok) {
+                        fail(std::format("{}: user @fn '{}' must take 0..4 scalar integer args and return integer/void (cap.ffi_callback)", op, cbn));
+                    }
+                    const auto at = std::find(P.ffi_cb_fns.begin(), P.ffi_cb_fns.end(), uint32_t(fi + 1));
+                    if (at == P.ffi_cb_fns.end()) fail("internal: ffi callback table");
+                    s.args.push_back(Operand{Operand::K::Imm, -1, int64_t(kFfiCallbackModes + uint64_t(at - P.ffi_cb_fns.begin()))});
+                    s.arg_region.push_back(0);
+                    continue;
+                }
             }
             if (k == 'u' || (k == 'X' && !is_region_name(a[i]) && !(P.consts && P.consts->find(trim(a[i]))))) {
                 s.args.push_back(typed(a[i], Ty::U64, op));

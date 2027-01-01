@@ -1874,6 +1874,8 @@ enum CapOpId : uint32_t {
     kOpFfiRegionPtr = 108,
     kOpFfiCallbackAddr = 109,
     kOpFfiCallPtr = 110,
+    // v0.5.0 (P-2): executable's own absolute UTF-8 path
+    kOpSelfExePath = 111,
 };
 // The Phase 2.4 / S2 range (the standalone S1 permission mask and the Stage 1 runtime are defined over it) ...
 inline constexpr uint32_t kCapOpMin = kOpStdioWrite;
@@ -1887,9 +1889,9 @@ inline constexpr uint32_t kCapOpHalMin = kOpHalSerialWrite;
 inline constexpr uint32_t kCapOpHalLast = kOpHalHalt;
 inline constexpr uint32_t kCapOpHiMin = kOpProcSpawn;
 inline constexpr uint32_t kCapOpAotHiLast = kOpExecFree;  // last hi op supported by standalone zero-linker pe-exe/elf-exe
-inline constexpr uint32_t kCapOpLast = kOpFfiCallPtr;
+inline constexpr uint32_t kCapOpLast = kOpSelfExePath;
 static_assert(kCapOpHostedLast == 54 && kCapOpHalMin == kCapOpHostedLast + 1 && kCapOpHalLast == 63 && kCapOpHiMin == 64 &&
-              kCapOpAotHiLast == 71 && kCapOpLast == 110);
+              kCapOpAotHiLast == 71 && kCapOpLast == 111);
 inline constexpr bool cap_op_is_hal(uint32_t op) noexcept {
     return (op >= kCapOpHalMin && op <= kCapOpHalLast) || op == kOpHalRing3Exec ||
            op == kOpHalBlkRw || op == kOpHalFbBlit || op == kOpHalNetTx || op == kOpHalNetRx ||
@@ -2062,6 +2064,8 @@ inline constexpr CapOpInfo kCapOps[] = {
     {kOpFfiRegionPtr, "ffi_region_ptr", kCapFfi, "Wuu"},
     {kOpFfiCallbackAddr, "ffi_callback_addr", kCapFfi, "u"},
     {kOpFfiCallPtr, "ffi_call_ptr", kCapFfi, "uRuu"},
+    // v0.5.0 (P-2): self executable UTF-8 path
+    {kOpSelfExePath, "self_exe_path", kCapFsRead, "Wu"},
 };
 static_assert([] {
     uint32_t id = kCapOpMin;
@@ -2238,7 +2242,7 @@ static_assert(parallel_bound(10, 0, 3) == 0 && parallel_bound(10, 1, 3) == 3 && 
 
 // ---- Phase 4.10C (PHASE_4_10C_SPEC sections 2.2 and 2.3): rules shared by the host dispatcher and the standalone runtimes ----
 // Handles are cap_handle(generation, slot), slot 1..kProcSlots / 1..kExecSlots.
-inline constexpr uint64_t kProcSlots = 16;
+inline constexpr uint64_t kProcSlots = 64;
 inline constexpr uint64_t kExecSlots = 32;
 inline constexpr uint64_t kWinSlots = 8;
 inline constexpr uint64_t kWinMaxDim = 4096;
@@ -2250,10 +2254,11 @@ inline constexpr uint64_t kGpuMaxBufBytes = 64ULL << 20;
 inline constexpr uint64_t kGpuMaxTotalBytes = 256ULL << 20;
 inline constexpr uint64_t kGpuMaxPtxBytes = 1ULL << 20;
 inline constexpr uint64_t kGpuMaxArgs = 16;
-inline constexpr uint64_t kFfiLibSlots = 16;
-inline constexpr uint64_t kFfiSymSlots = 64;
+inline constexpr uint64_t kFfiLibSlots = 64;
+inline constexpr uint64_t kFfiSymSlots = 512;
 inline constexpr uint64_t kFfiSymNameMax = 256;
 inline constexpr uint64_t kFfiMaxArgs = 12;
+inline constexpr uint64_t kFfiUserCbMax = 16;
 inline constexpr uint64_t kFfiCallbackModes = 4;
 inline constexpr uint64_t kProcPathMax = 4095;       // cap.proc_spawn: bytes of Exe
 inline constexpr uint64_t kProcPackMax = 28672;      // ... of ArgvPack and of EnvPack

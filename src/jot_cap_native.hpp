@@ -131,6 +131,7 @@ struct NativeWindow {
     bool used = false;
     bool headless = true;
     bool pace_audio = false;
+    bool stereo = false;
     bool closed = false;
     uint64_t gen = 1;
     uint32_t width = 0, height = 0;
@@ -164,13 +165,23 @@ struct NativeWindow {
     using FnWaveOutPrepare = uint32_t(WINAPI*)(void*, WaveHdr*, uint32_t);
     using FnWaveOutWrite = uint32_t(WINAPI*)(void*, WaveHdr*, uint32_t);
     using FnWaveOutUnprepare = uint32_t(WINAPI*)(void*, WaveHdr*, uint32_t);
+    using FnWaveOutReset = uint32_t(WINAPI*)(void*);
     using FnWaveOutClose = uint32_t(WINAPI*)(void*);
     using FnGetKeyState = SHORT(WINAPI*)(int);
     FnWaveOutOpen pWaveOutOpen = nullptr;
     FnWaveOutPrepare pWaveOutPrepare = nullptr;
     FnWaveOutWrite pWaveOutWrite = nullptr;
     FnWaveOutUnprepare pWaveOutUnprepare = nullptr;
+    FnWaveOutReset pWaveOutReset = nullptr;
     FnWaveOutClose pWaveOutClose = nullptr;
+    static constexpr size_t kAudioRingSlots = 8;
+    struct AudioRingSlot {
+        WaveHdr hdr{};
+        std::vector<int16_t> pcm;
+        bool active = false;
+    };
+    std::array<AudioRingSlot, kAudioRingSlots> audio_ring{};
+    size_t audio_ring_next = 0;
     using FnDefWindowProcW = LRESULT(WINAPI*)(HWND, UINT, WPARAM, LPARAM);
     using FnRegisterClassExW = ATOM(WINAPI*)(const WNDCLASSEXW*);
     using FnCreateWindowExW = HWND(WINAPI*)(DWORD, LPCWSTR, LPCWSTR, DWORD, int, int, int, int, HWND, HMENU, HINSTANCE, LPVOID);
@@ -219,7 +230,8 @@ struct NativeWindow {
                     return 0;
                 case WM_KEYDOWN: push(kWinEvKeyDown, uint64_t(wp), get_mods(), 0); return 0;
                 case WM_KEYUP: push(kWinEvKeyUp, uint64_t(wp), get_mods(), 0); return 0;
-                case WM_CHAR: push(kWinEvChar, uint64_t(wp), get_mods(), 0); return 0;
+                case WM_CHAR:
+                case WM_IME_CHAR: push(kWinEvChar, uint64_t(wp), get_mods(), 0); return 0;
                 case WM_MOUSEMOVE: push(kWinEvMouseMove, uint64_t(wp), uint64_t(int16_t(LOWORD(lp))), uint64_t(int16_t(HIWORD(lp)))); return 0;
                 case WM_LBUTTONDOWN: push(kWinEvMouseDown, 1, uint64_t(int16_t(LOWORD(lp))), uint64_t(int16_t(HIWORD(lp)))); return 0;
                 case WM_LBUTTONUP: push(kWinEvMouseUp, 1, uint64_t(int16_t(LOWORD(lp))), uint64_t(int16_t(HIWORD(lp)))); return 0;
@@ -297,6 +309,7 @@ struct NativeWindow {
 #endif
         headless = ((flags & 1u) != 0) || env_hl;
         pace_audio = (flags & 2u) != 0;
+        stereo = (flags & 4u) != 0;
         closed = false;
         frames = 0;
         last_frame_hash = 0;
@@ -337,10 +350,16 @@ struct NativeWindow {
                 wc.lpszClassName = kCls;
                 (void)pReg(&wc);
                 std::wstring wtitle;
-                for (char ch : title) wtitle.push_back(wchar_t(uint8_t(ch)));
+                if (!title.empty()) {
+                    const int wn = MultiByteToWideChar(CP_UTF8, 0, title.data(), int(title.size()), nullptr, 0);
+                    if (wn > 0) {
+                        wtitle.resize(size_t(wn));
+                        MultiByteToWideChar(CP_UTF8, 0, title.data(), int(title.size()), wtitle.data(), wn);
+                    }
+                }
                 if (wtitle.empty()) wtitle = L"jot";
                 RECT rc{0, 0, LONG(w), LONG(h)};
-                const DWORD style = WS_OVERLAPPEDWINDOW & ~DWORD(WS_THICKFRAME | WS_MAXIMIZEBOX);
+                const DWORD style = WS_OVERLAPPEDWINDOW;
                 pAdj(&rc, style, FALSE);
                 hwnd = pCreate(0, kCls, wtitle.c_str(), style, CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left, rc.bottom - rc.top, nullptr,
                                nullptr, wc.hInstance, nullptr);
@@ -438,7 +457,7 @@ struct NativeWindow {
         if (!headless && hwnd && pPeekMessageW && pTranslateMessage && pDispatchMessageW) {
             MSG msg{};
             int budget = 64;
-            while (budget-- > 0 && pPeekMessageW(&msg, hwnd, 0, 0, PM_REMOVE)) {
+            while (budget-- > 0 && pPeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
                 pTranslateMessage(&msg);
                 pDispatchMessageW(&msg);
             }
@@ -508,32 +527,68 @@ struct NativeWindow {
                     pWaveOutPrepare = reinterpret_cast<FnWaveOutPrepare>(reinterpret_cast<void*>(GetProcAddress(winmm, "waveOutPrepareHeader")));
                     pWaveOutWrite = reinterpret_cast<FnWaveOutWrite>(reinterpret_cast<void*>(GetProcAddress(winmm, "waveOutWrite")));
                     pWaveOutUnprepare = reinterpret_cast<FnWaveOutUnprepare>(reinterpret_cast<void*>(GetProcAddress(winmm, "waveOutUnprepareHeader")));
+                    pWaveOutReset = reinterpret_cast<FnWaveOutReset>(reinterpret_cast<void*>(GetProcAddress(winmm, "waveOutReset")));
                     pWaveOutClose = reinterpret_cast<FnWaveOutClose>(reinterpret_cast<void*>(GetProcAddress(winmm, "waveOutClose")));
                 }
             }
             if (!hwo && pWaveOutOpen && pWaveOutPrepare && pWaveOutWrite && pWaveOutUnprepare && pWaveOutClose) {
-                WaveFmtEx fmt{1, 1, 48000, 96000, 2, 16, 0};
+                const uint16_t ch = stereo ? 2u : 1u;
+                const uint16_t align = uint16_t(ch * 2u);
+                WaveFmtEx fmt{1, ch, 48000, uint32_t(48000u * align), align, 16, 0};
                 if (pWaveOutOpen(&hwo, UINT_MAX /* WAVE_MAPPER */, &fmt, 0, 0, 0) != 0) hwo = nullptr;
             }
             if (hwo && pWaveOutPrepare && pWaveOutWrite && pWaveOutUnprepare) {
-                const uint32_t nbytes = uint32_t(std::min<uint64_t>(count, 1048576ULL) * 2ULL);
-                WaveHdr hdr{};
-                hdr.data = reinterpret_cast<const char*>(samples);
-                hdr.buf_len = nbytes;
-                if (pWaveOutPrepare(hwo, &hdr, sizeof(hdr)) == 0) {
-                    if (pWaveOutWrite(hwo, &hdr, sizeof(hdr)) == 0) {
-                        const uint32_t max_ms = uint32_t(std::min<uint64_t>((count * 1000ULL) / 48000ULL + 500ULL, 10000ULL));
-                        for (uint32_t waited = 0; waited < max_ms && (hdr.flags & 1u /* WHDR_DONE */) == 0; ++waited) {
-                            Sleep(1);
+                // v0.5.0 (P-2): non-blocking multi-buffer ring — reclaim finished headers and submit without Sleep(1) stall
+                auto reclaim = [&]() {
+                    for (auto& sl : audio_ring) {
+                        if (sl.active && (sl.hdr.flags & 1u /* WHDR_DONE */) != 0) {
+                            pWaveOutUnprepare(hwo, &sl.hdr, sizeof(sl.hdr));
+                            sl.active = false;
                         }
-                        played_hw = true;
                     }
-                    pWaveOutUnprepare(hwo, &hdr, sizeof(hdr));
+                };
+                reclaim();
+                size_t pick = kAudioRingSlots;
+                for (size_t k = 0; k < kAudioRingSlots; ++k) {
+                    const size_t idx = (audio_ring_next + k) % kAudioRingSlots;
+                    if (!audio_ring[idx].active) {
+                        pick = idx;
+                        break;
+                    }
+                }
+                for (uint32_t w = 0; pick == kAudioRingSlots && w < 250; ++w) {
+                    Sleep(1);
+                    reclaim();
+                    for (size_t k = 0; k < kAudioRingSlots; ++k) {
+                        const size_t idx = (audio_ring_next + k) % kAudioRingSlots;
+                        if (!audio_ring[idx].active) {
+                            pick = idx;
+                            break;
+                        }
+                    }
+                }
+                if (pick < kAudioRingSlots) {
+                    const size_t n = size_t(std::min<uint64_t>(count, 1048576ULL));
+                    auto& sl = audio_ring[pick];
+                    sl.pcm.assign(samples, samples + n);
+                    sl.hdr = WaveHdr{};
+                    sl.hdr.data = reinterpret_cast<const char*>(sl.pcm.data());
+                    sl.hdr.buf_len = uint32_t(n * 2u);
+                    if (pWaveOutPrepare(hwo, &sl.hdr, sizeof(sl.hdr)) == 0) {
+                        if (pWaveOutWrite(hwo, &sl.hdr, sizeof(sl.hdr)) == 0) {
+                            sl.active = true;
+                            audio_ring_next = (pick + 1) % kAudioRingSlots;
+                            played_hw = true;
+                        } else {
+                            pWaveOutUnprepare(hwo, &sl.hdr, sizeof(sl.hdr));
+                        }
+                    }
                 }
             }
         }
         if (!played_hw && (pace_audio || !headless)) {
-            const uint32_t ms = uint32_t(std::min<uint64_t>((count * 1000ULL) / 48000ULL, 5000ULL));
+            const uint64_t denom = stereo ? 96000ULL : 48000ULL;
+            const uint32_t ms = uint32_t(std::min<uint64_t>((count * 1000ULL) / denom, 5000ULL));
             if (ms > 0) Sleep(ms);
         }
 #else
@@ -549,7 +604,7 @@ struct NativeWindow {
                     if (pOpen && pSet && pAlsaWritei && pAlsaClose) {
                         // SND_PCM_STREAM_PLAYBACK=0, SND_PCM_FORMAT_S16_LE=2, SND_PCM_ACCESS_RW_INTERLEAVED=3
                         if (pOpen(&alsa_pcm, "default", 0, 0) == 0) {
-                            if (pSet(alsa_pcm, 2, 3, 1, 48000, 1, 50000) != 0) {
+                            if (pSet(alsa_pcm, 2, 3, stereo ? 2u : 1u, 48000, 1, 50000) != 0) {
                                 pAlsaClose(alsa_pcm);
                                 alsa_pcm = nullptr;
                             }
@@ -560,16 +615,18 @@ struct NativeWindow {
                 }
             }
             if (alsa_pcm && pAlsaWritei) {
-                long r = pAlsaWritei(alsa_pcm, samples, static_cast<unsigned long>(count));
+                const unsigned long frames_n = static_cast<unsigned long>(stereo ? (count / 2u) : count);
+                long r = pAlsaWritei(alsa_pcm, samples, frames_n);
                 if (r < 0 && pAlsaPrepare) {
                     pAlsaPrepare(alsa_pcm);
-                    r = pAlsaWritei(alsa_pcm, samples, static_cast<unsigned long>(count));
+                    r = pAlsaWritei(alsa_pcm, samples, frames_n);
                 }
                 if (r >= 0) played_hw = true;
             }
         }
         if (!played_hw && (pace_audio || !headless)) {
-            const uint64_t ms = std::min<uint64_t>((count * 1000ULL) / 48000ULL, 5000ULL);
+            const uint64_t denom = stereo ? 96000ULL : 48000ULL;
+            const uint64_t ms = std::min<uint64_t>((count * 1000ULL) / denom, 5000ULL);
             if (ms > 0) {
                 struct timespec ts{time_t(ms / 1000ULL), long((ms % 1000ULL) * 1000000ULL)};
                 (void)::nanosleep(&ts, nullptr);
@@ -581,14 +638,28 @@ struct NativeWindow {
 
     void close() noexcept {
 #ifdef _WIN32
-        if (hwo && pWaveOutClose) pWaveOutClose(hwo);
+        if (hwo) {
+            if (pWaveOutReset) pWaveOutReset(hwo);
+            if (pWaveOutUnprepare) {
+                for (auto& sl : audio_ring) {
+                    if (sl.active) {
+                        pWaveOutUnprepare(hwo, &sl.hdr, sizeof(sl.hdr));
+                        sl.active = false;
+                    }
+                    sl.pcm.clear();
+                }
+            }
+            if (pWaveOutClose) pWaveOutClose(hwo);
+        }
         hwo = nullptr;
+        audio_ring_next = 0;
         if (winmm) FreeLibrary(winmm);
         winmm = nullptr;
         pWaveOutOpen = nullptr;
         pWaveOutPrepare = nullptr;
         pWaveOutWrite = nullptr;
         pWaveOutUnprepare = nullptr;
+        pWaveOutReset = nullptr;
         pWaveOutClose = nullptr;
         if (hdc && hwnd && pReleaseDC) pReleaseDC(hwnd, hdc);
         if (hwnd && pDestroyWindow) pDestroyWindow(hwnd);
@@ -622,6 +693,7 @@ struct NativeWindow {
         closed = false;
         headless = true;
         pace_audio = false;
+        stereo = false;
         if (used) {
             used = false;
             ++gen;
