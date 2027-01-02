@@ -1,6 +1,6 @@
 @const bytes DOT_BODY = hex(407761766520706970653c573d383e284e2c20412c2042292076657269666965735f616c67656272616963287370656329207b0a257a3a663332203d20636f6e73742e6633322830290a25763a763c382c6633323e203d2073706c61743c382c6633323e28257a290a256e3a753634203d206964782e616c69676e5f646f776e284e2c203332290a25653a753634203d206964782e616c69676e5f646f776e284e2c2038290a25723a753634203d206964782e72656d284e2c2038290a776176652e666f72202569203d203020746f20256e20737465702033322069746572282561203d2025762c202562203d2025762c202563203d2025762c202564203d20257629202d3e20282561312c202562312c202563312c2025643129207b0a2570303a763c382c6633323e203d206c6f61642e7665633c383e28412c2025692c20616c69676e3d3332290a2570313a763c382c6633323e203d206c6f61642e7665633c383e28412c202569202b20382c20616c69676e3d3332290a2570323a763c382c6633323e203d206c6f61642e7665633c383e28412c202569202b2031362c20616c69676e3d3332290a2570333a763c382c6633323e203d206c6f61642e7665633c383e28412c202569202b2032342c20616c69676e3d3332290a2571303a763c382c6633323e203d206c6f61642e7665633c383e28422c2025692c20616c69676e3d3332290a2571313a763c382c6633323e203d206c6f61642e7665633c383e28422c202569202b20382c20616c69676e3d3332290a2571323a763c382c6633323e203d206c6f61642e7665633c383e28422c202569202b2031362c20616c69676e3d3332290a2571333a763c382c6633323e203d206c6f61642e7665633c383e28422c202569202b2032342c20616c69676e3d3332290a2561323a763c382c6633323e203d2066666d61282570302c202571302c202561290a2562323a763c382c6633323e203d2066666d61282570312c202571312c202562290a2563323a763c382c6633323e203d2066666d61282570322c202571322c202563290a2564323a763c382c6633323e203d2066666d61282570332c202571332c202564290a776176652e7969656c64282561322c202562322c202563322c20256432290a7d0a776176652e666f7220256a203d20256e20746f202565207374657020382069746572282567203d2025613129202d3e202825613329207b0a2570343a763c382c6633323e203d206c6f61642e7665633c383e28412c20256a2c20616c69676e3d3332290a2571343a763c382c6633323e203d206c6f61642e7665633c383e28422c20256a2c20616c69676e3d3332290a2567323a763c382c6633323e203d2066666d61282570342c202571342c202567290a776176652e7969656c6428256732290a7d0a2563333a763c382c6633323e203d2066616464282563312c20256431290a25743a626f6f6c203d20636d702e6e652825722c2030290a776176652e69662028257429202d3e20282562333a763c382c6633323e29207b0a256f3a763c382c7533323e203d20696f74613c383e28290a256d3a6d61736b3c383e203d206d61736b2e6c745f75333228256f2c202572290a2570353a763c382c6633323e203d206c6f61642e6d61736b65643c383e28412c2025652c20256d290a2571353a763c382c6633323e203d206c6f61642e6d61736b65643c383e28422c2025652c20256d290a256232743a763c382c6633323e203d2066666d61282570352c202571352c20256231290a776176652e7969656c642825623274290a7d0a776176652e656c7365207b0a776176652e7969656c6428256231290a7d0a25783a763c382c6633323e203d2066616464282561332c20256233290a25793a763c382c6633323e203d20666164642825782c20256333290a25733a663332203d207265647563652e616464282579290a776176652e72657475726e282573290a7d0a0a0a0a0a0a0a0a)
 @const bytes CAP_BITS = hex(00000000000000000000000000000000000000000000000010020401082000000000000000000000000000)
-@const bytes TYPE_SIZE = hex(0001010204080102040800040820202020202020000020)
+@const bytes TYPE_SIZE = hex(0001010204080102040800040820202020202020000020404000)
 @const bytes GRAPH_SHAPE = hex(0128013d022c013d022c013d0129)
 @const bytes RESERVE_SHAPE = hex(010128012c013d022c013d0229)
 @fn tok_kind(Work:region_mut<u64, 1048576>, i:u64) -> u64 {
@@ -193,10 +193,10 @@
 @fn elem_size(Work:region_mut<u64, 1048576>, code:u64) -> u64 {
   proof.stack_bound(192)
   %k:u64 = bit.and(code, 127)
-  %t1:bool = cmp.lt(%k, 24)
+  %t1:bool = cmp.lt(%k, 26)
   %t2:u64 = bit.and(%k, 31)
   %clz_0:u64 = const.u64(0)
-  %clo_0:bool = cmp.lt(%t2, 23)
+  %clo_0:bool = cmp.lt(%t2, 26)
   %cli_0:u64 = select.scalar(%clo_0, %t2, %clz_0)
   %clr_0:u8 = const.load<u8>(TYPE_SIZE, %cli_0)
   %clu_0:u64 = cast.zext<u64>(%clr_0)
@@ -204,7 +204,7 @@
   %t3:u8 = cast.trunc<u8>(%clv_0)
   %t4:u64 = cast.zext<u64>(%t3)
   %t5:u64 = iadd(81952, %k)
-  %t6:u64 = isub(%t5, 24)
+  %t6:u64 = isub(%t5, 26)
   %t7:u64 = call.direct(ld, Work, %t6)
   %ret:u64 = select.scalar(%t1, %t4, %t7)
   wave.return(%ret)
@@ -212,17 +212,17 @@
 @fn elem_align(Work:region_mut<u64, 1048576>, code:u64) -> u64 {
   proof.stack_bound(192)
   %k:u64 = bit.and(code, 127)
-  %t1:bool = cmp.lt(%k, 24)
+  %t1:bool = cmp.lt(%k, 26)
   %t2:u64 = bit.and(%k, 31)
   %clz_0:u64 = const.u64(0)
-  %clo_0:bool = cmp.lt(%t2, 23)
+  %clo_0:bool = cmp.lt(%t2, 26)
   %cli_0:u64 = select.scalar(%clo_0, %t2, %clz_0)
   %clr_0:u8 = const.load<u8>(TYPE_SIZE, %cli_0)
   %clu_0:u64 = cast.zext<u64>(%clr_0)
   %clv_0:u64 = select.scalar(%clo_0, %clu_0, %clz_0)
   %t3:u8 = cast.trunc<u8>(%clv_0)
   %t4:u64 = cast.zext<u64>(%t3)
-  %t5:u64 = iadd(82056, %k)
+  %t5:u64 = iadd(82054, %k)
   %t6:u64 = call.direct(ld, Work, %t5)
   %ret:u64 = select.scalar(%t1, %t4, %t6)
   wave.return(%ret)
@@ -872,7 +872,7 @@
         %t28:bool = cmp.eq(%t27, %bytes)
         %t29:bool = cmp.ge(%align, %size)
         %t30:u64 = bit.and(%code, 127)
-        %t31:bool = cmp.gt(%t30, 23)
+        %t31:bool = cmp.gt(%t30, 25)
         %t32:bool = bit.or(%t29, %t31)
         %t33:bool = bit.and(%t28, %t32)
         call.direct(need_5, Work, %t33)
@@ -1579,7 +1579,7 @@
   %v:u64 = cast.zext<u64>(%e)
   call.direct(st, Work, %at, %v)
   %t14:u64 = call.direct(tok_val_2, Work)
-  %t15:u64 = iadd(12884901912, %sid)
+  %t15:u64 = iadd(12884901914, %sid)
   call.direct(declare, Work, %t14, %t15)
   store.scalar(Work, 364, %t13)
   %v_1:u64 = iadd(%sid, 1)
@@ -1699,6 +1699,11 @@
       }
       wave.else {
         call.direct(wave_mark, Work)
+      }
+    }
+    wave.case 23 {
+      wave.if (%first) {
+        call.direct(silicon_head, Work)
       }
     }
     wave.default {
@@ -2108,7 +2113,7 @@
     %type:u64 = call.direct(elem_at, Work, %t32)
     %t33:u64 = call.direct(tok_val, Work, %k7)
     %k:u64 = select.scalar(%t6, %t33, %k0)
-    %t34:bool = cmp.gt(%type, 23)
+    %t34:bool = cmp.gt(%type, 25)
     %t35:u64 = call.direct(elem_size, Work, %type)
     %t36:bool = cmp.ne(%t35, 0)
     %struct:bool = bit.and(%t34, %t36)
@@ -2267,6 +2272,99 @@
     wave.yield(%h_3, %i_1)
   }
   store.scalar(Work, 78, %h_4)
+  wave.return_void
+}
+@fn silicon_head(Work:region_mut<u64, 1048576>) -> void {
+  proof.stack_bound(448)
+  %k1:u64 = const.u64(1)
+  %k2:u64 = const.u64(2)
+  %tk1:u64 = call.direct(tok_kind, Work, %k1)
+  %is_br:bool = cmp.eq(%tk1, 91)
+  wave.if (%is_br) {
+    %h:u64 = call.direct(word_hash, Work, %k2)
+    %k_ag:u64 = const.u64(7587465356009139117)
+    %k_gc:u64 = const.u64(15179768098477941933)
+    %k_z4:u64 = const.u64(14895737978191202427)
+    %k_5g:u64 = const.u64(17097097117883746127)
+    %k_sp:u64 = const.u64(12079149799756711013)
+    %k_z5:u64 = const.u64(11815893669156190894)
+    %is_ag:bool = cmp.eq(%h, %k_ag)
+    %is_gc:bool = cmp.eq(%h, %k_gc)
+    %is_z4:bool = cmp.eq(%h, %k_z4)
+    %is_5g:bool = cmp.eq(%h, %k_5g)
+    %is_sp:bool = cmp.eq(%h, %k_sp)
+    %is_z5:bool = cmp.eq(%h, %k_z5)
+    %a2a:bool = bit.or(%is_ag, %is_gc)
+    %a2:bool = bit.or(%a2a, %is_z4)
+    %a5a:bool = bit.or(%is_5g, %is_sp)
+    %a5:bool = bit.or(%a5a, %is_z5)
+    %ok:bool = bit.or(%a2, %a5)
+    call.direct(need_5, Work, %ok)
+    %is_gen:bool = bit.or(%is_ag, %is_5g)
+    %k4:u64 = const.u64(4)
+    %unr:u64 = select.scalar(%is_gen, %k2, %k4)
+    %k31:u64 = const.u64(31)
+    %k63:u64 = const.u64(63)
+    %dsb:u64 = select.scalar(%is_ag, %k31, %k63)
+    %a5v:u64 = cast.zext<u64>(%a5)
+    store.scalar(Work, 121250, %unr)
+    store.scalar(Work, 121251, 0)
+    store.scalar(Work, 121252, %dsb)
+    store.scalar(Work, 121253, %a5v)
+  }
+  wave.return_void
+}
+@fn silicon_line(Work:region_mut<u64, 1048576>) -> void {
+  proof.stack_bound(448)
+  %k0:u64 = const.u64(0)
+  %k2:u64 = const.u64(2)
+  %h0:u64 = call.direct(word_hash, Work, %k0)
+  %k_dsb:u64 = const.u64(666627927956182301)
+  %is_dsb:bool = cmp.eq(%h0, %k_dsb)
+  wave.if (%is_dsb) {
+    %tk2:u64 = call.direct(tok_kind, Work, %k2)
+    %is_num:bool = cmp.eq(%tk2, 2)
+    wave.if (%is_num) {
+      %dv:u64 = call.direct(tok_val, Work, %k2)
+      %is32:bool = cmp.eq(%dv, 32)
+      %is64:bool = cmp.eq(%dv, 64)
+      wave.if (%is32) {
+        store.scalar(Work, 121252, 31)
+      }
+      wave.if (%is64) {
+        store.scalar(Work, 121252, 63)
+      }
+    }
+  }
+  %k_hf:u64 = const.u64(14756401703958217620)
+  %is_hf:bool = cmp.eq(%h0, %k_hf)
+  wave.if (%is_hf) {
+    %n:u64 = load.scalar<u64>(Work, 13)
+    %k_ev5:u64 = const.u64(16816604987286565783)
+    %k_nev:u64 = const.u64(8985435296841344925)
+    wave.while iter(%i = %k2, %hev = %k0, %hnev = %k0) -> (%i_e, %hev_e, %hnev_e) {
+      proof.terminates(max_steps = 256)
+      %go:bool = cmp.lt(%i, %n)
+      wave.cond(%go)
+      %hi:u64 = call.direct(word_hash, Work, %i)
+      %me:bool = cmp.eq(%hi, %k_ev5)
+      %mn:bool = cmp.eq(%hi, %k_nev)
+      %k1:u64 = const.u64(1)
+      %hev1:u64 = select.scalar(%me, %k1, %hev)
+      %hnev1:u64 = select.scalar(%mn, %k1, %hnev)
+      %ni:u64 = iadd(%i, 1)
+      wave.yield(%ni, %hev1, %hnev1)
+    }
+    %has_ev:bool = cmp.ne(%hev_e, 0)
+    wave.if (%has_ev) {
+      %a5f:u64 = load.scalar<u64>(Work, 121253)
+      %is_a5:bool = cmp.ne(%a5f, 0)
+      %no_nev:bool = cmp.eq(%hnev_e, 0)
+      %ev_ok:bool = bit.and(%is_a5, %no_nev)
+      call.direct(need_5, Work, %ev_ok)
+      store.scalar(Work, 121251, 1)
+    }
+  }
   wave.return_void
 }
 @fn template_line(Work:region_mut<u64, 1048576>) -> void {
@@ -2644,6 +2742,7 @@
     }
     %c_6:bool = cmp.eq(%sect, 23)
     wave.if (%c_6) {
+      call.direct(silicon_line, Work)
       call.direct(template_line, Work)
       call.direct(graph_line, Work)
     }

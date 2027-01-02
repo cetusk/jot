@@ -258,7 +258,7 @@ struct Stmt {
 
 struct Directive {
     std::string name;    // "unit", "cap.grant", "axiom", "topology", "wave", "silicon"
-    std::string target;  // "@silicon[<target>]" -> "x86_64.avx2_golden_cove", otherwise ""
+    std::string target;  // "@silicon[<target>]" -> e.g. "x86_64.avx2_golden_cove", "x86_64.avx512_zen5", otherwise ""
     std::string header;  // remainder of the directive line (without the trailing " {")
     bool has_block = false;
     std::vector<Stmt> body;
@@ -268,6 +268,45 @@ struct Directive {
         return name == o.name && target == o.target && header == o.header && has_block == o.has_block && body == o.body;
     }
 };
+
+// v0.5.4 (M-3): Real microarchitectural @silicon[...] parameterization.
+// Each target describes disposable L3 lowering parameters (DSB alignment, default unroll factor, EVEX/512b support)
+// while keeping L0 @axiom pure and hardware-agnostic.
+struct SiliconSpec {
+    std::string_view target;
+    bool allow_evex = false;           // true only for x86_64.avx512_* targets (still requires proof.hazard_free(evex_avx512f))
+    uint32_t default_dsb_align = 64;   // code.dsb_align(auto) resolution: 32 (generic) | 64 (Golden Cove / Zen4 / SPR / Zen5)
+    uint32_t default_fma_unroll = 4;   // wave.for ... unroll(auto) resolution: 2 (generic) | 4 (wide out-of-order)
+    uint32_t vec_f32_lanes = 8;        // 8 (AVX2) | 16 (AVX-512F)
+    uint32_t vec_f64_lanes = 4;        // 4 (AVX2) | 8 (AVX-512F)
+};
+
+inline constexpr SiliconSpec kSiliconSpecs[] = {
+    {"x86_64.avx2_generic",     false, 32, 2,  8, 4},
+    {"x86_64.avx2_golden_cove", false, 64, 4,  8, 4},
+    {"x86_64.avx2_zen4",        false, 64, 4,  8, 4},
+    {"x86_64.avx512_generic",   true,  64, 2, 16, 8},
+    {"x86_64.avx512_spr",       true,  64, 4, 16, 8},
+    {"x86_64.avx512_zen5",      true,  64, 4, 16, 8},
+};
+
+inline const SiliconSpec* lookup_silicon_target(std::string_view target) noexcept {
+    for (const SiliconSpec& s : kSiliconSpecs) {
+        if (s.target == target) return &s;
+    }
+    return nullptr;
+}
+
+inline std::string_view recommend_silicon_target(std::string_view vendor, uint64_t l1d_bytes, bool avx512_os_enabled) noexcept {
+    if (avx512_os_enabled) {
+        if (vendor == "AuthenticAMD") return "x86_64.avx512_zen5";
+        if (vendor == "GenuineIntel") return "x86_64.avx512_spr";
+        return "x86_64.avx512_generic";
+    }
+    if (vendor == "AuthenticAMD") return "x86_64.avx2_zen4";
+    if (l1d_bytes >= 49152) return "x86_64.avx2_golden_cove";
+    return "x86_64.avx2_generic";
+}
 
 struct UnitIR {
     std::vector<Directive> directives;

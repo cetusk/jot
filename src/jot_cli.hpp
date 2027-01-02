@@ -1235,6 +1235,7 @@ inline std::string profile_json(const SiliconPhysicsProfile& p) {
         .add("l3_bw_b_per_cyc", jnum(p.l3_bw_b_per_cyc))
         .add("dram_bw_gb_s", jnum(p.dram_bw_gb_s))
         .add("probe_units", probes.str())
+        .add("recommended_silicon", jstr(recommend_silicon_target(p.vendor, p.l1d_bytes, p.avx512_os_enabled)))
         .add("gemm_blocking", JObj()
                                   .add("mr", jnum(uint64_t(p.gemm_mr)))
                                   .add("nr", jnum(uint64_t(p.gemm_nr)))

@@ -6,6 +6,27 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.5.4] - 2027-01-02 — `@silicon[...]` Parameterization + Phased AVX-512F EVEX (`M-3`) & Local Re-Synthesis `jot specialize` (`M-4`)
+
+`v0.5.4` completes the final milestones of the `v0.5.x` microarchitecture & specialization roadmap (**`M-3`** and **`M-4`**) across both Stage 0 (`src/`) and the self-hosted pure-`.jots` toolchain (`tools/`), plus fixes the Windows CP1252 CI path-encoding failure on non-ASCII test paths — preserving unchanged zero-trust Minimal TCBs (`JOT-CERT/6`, `JOT-HYBRID/8`, `JOT-S1-CERT/1`), Dual-OS zero warnings, and the Stage 1 cross-OS fixed point (`SHA-256(jotc2) == SHA-256(jotc3)`).
+
+### Highlights
+
+- **`M-3` — Real `@silicon[...]` Microarchitectural Parameterization & Phased AVX-512F (EVEX / 512-bit ZMM) (`src/` + `tools/{verify,build,hybrid,jotprobe}/`)**:
+  - Wired `@silicon[...]` into a 6-target canonical microarchitecture table across Stage 0 (`src/jot_ir.hpp`, `src/jot_tcb.hpp`, `src/jot_wave_compiler.hpp`, `src/jot_x64_encoder.hpp`, `src/jot_hybrid_verify.hpp`) and pure-`.jots` tools (`tools/jotprobe.jots`, `tools/verify/`, `tools/build/`, `tools/hybrid/`): `x86_64.avx2_generic`, `x86_64.avx2_golden_cove`, `x86_64.avx2_zen4`, `x86_64.avx512_generic`, `x86_64.avx512_spr`, and `x86_64.avx512_zen5`.
+  - Added target-driven `unroll(auto)` (2 / 4 / 8 based on FMA accumulator width) and `code.dsb_align(auto)` (32B / 64B loop alignment) so the same L0/L2 IR automatically lowers to host-appropriate loop geometry.
+  - Added phased **AVX-512F (EVEX / ZMM0..ZMM15, unmasked `k0`)** FP512 support (`v<16,f32>`, `v<8,f64>`, `load.vec<16>`, `store.vec<16>`, `load.vec<8>`/`store.vec<8>` on `f64`, `splat<16,f32>`, `splat<8,f64>`, `fadd`/`fsub`/`fmul`/`fdiv`/`fmin`/`fmax`/`fsqrt`/`ffma`, `reduce.add`/`reduce.max` via `vextractf64x4`, and 64-byte ZMM spill slots).
+  - Enforced strict zero-trust EVEX gating across Stage 0 `JOT-CERT/6` (`JOT-EVEX512F/1`), `JOT-HYBRID/8` (512-bit Tier 1 ZMM emulation + Tier 2 64B SMT bounds), pure `jotverify` (`evex_avx512f XOR no_evex`, `ir.avx512_forbidden`), pure `jotbuild` (`emit_exe.jots` strict `evex_head` TCB), and pure `jothybrid` (`xd_evex` + 512-bit ZMM bank): `0x62` EVEX bytes remain strictly hard-rejected (`hazard.evex`) on all `avx2_*` targets and whenever `no_evex` is declared.
+- **`M-4` — Official Local Re-Synthesis & Proof Workflow `jot specialize` (`src/jot_main.cpp`, `tools/jot.jots`)**:
+  - Added `jot specialize <unit.jots> [--probe | --silicon-profile <host.json>] [--verify] [--format <dll|elf-so|pe-exe|elf-exe>] [-o <out>] [--emit-source <out.jots>] [--json] [--tools-dir <dir>]` to both Stage 0 and the pure-`.jots` unified `jot` driver.
+  - Probes the host (or validates a provided `jot.silicon_probe/1` JSON profile), pins the input unit's canonical `JOT-AXIOM/1` digest, rewrites the disposable `@silicon[...]` target (and `no_evex` ↔ `evex_avx512f` when appropriate), re-verifies `JOT-AXIOM/1` digest invariance before compiling, runs verification + profile-provenance AOT build (`--silicon-profile`), and emits a structured `jot.specialize/1` JSON receipt.
+- **Windows CI UTF-8 Path Fix & Adversarial Suite 118 (`118 / 118 suites`)**:
+  - Fixed the `ci / Windows / MSVC` Suite 115 failure on English CP1252 GitHub Actions runners (`tests/jot_tests_phase7.cpp` now formats non-ASCII paths via `path_to_utf8(p)` instead of `p.string()`).
+  - Added **Suite 118** (`tests/jot_tests_phase7.cpp`) covering `M-3` (6 targets, `unroll(auto)`, `code.dsb_align(auto)`, 512-bit EVEX lowering/verification + strict `avx2_*` sabotage rejection + conditional live AVX-512F dot product guarded by `probe_silicon().avx512_os_enabled`) and `M-4` (`jot specialize` across Stage 0 and pure-`.jots`).
+  - Verified on Windows MSVC (`/W4 /WX`, 0 warnings) and Linux WSL2 GCC 14.3 (`-Wall -Wextra -Werror`, 0 warnings): `118 / 118` suites PASS, `bootstrap_stage1` fixed point & Linux Peak RSS budgets (`512 / 1,536 KiB`) untouched, `bootstrap_pure` PASS (22 pure-`.jots` programs + 14-suite `jottest`).
+
+---
+
 ## [v0.5.3] - 2027-01-02 — Pure Zero-Trust GPU Runtime (`G-1`), PTX TensorCore/WarpShuffle (`G-2`) & General-Purpose `jot morph --swap` (`M-5` / `D-2b`)
 
 `v0.5.3` completes the remaining high-priority GPU and live-morphing milestones from real-world pure-`jot` LLM training feedback (`G-1`, `G-2`, `D-2b` / `M-5`) across both Stage 0 and the self-hosted pure-`.jots` toolchain — preserving unchanged zero-trust Minimal TCBs (`JOT-CERT/6`, `JOT-HYBRID/8`, `JOT-PTX-CERT/1`), Dual-OS zero warnings, and the Stage 1 cross-OS fixed point (`SHA-256(jotc2) == SHA-256(jotc3)`).

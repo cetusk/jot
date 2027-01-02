@@ -156,6 +156,8 @@ struct IrContract {
     size_t terminates = 0;           // number of proof.terminates witnesses
     size_t wave_loops = 0;
     std::string silicon_target;
+    bool allow_evex = false;         // v0.5.4 (M-3): true iff @silicon[x86_64.avx512_*] AND proof.hazard_free(evex_avx512f)
+    uint32_t dsb_align = 64;         // v0.5.4 (M-3): resolved code.dsb_align(32|64|auto)
     std::string uop_template;        // uop.template(<name>) (hand-written template units), or ""
     std::string lowering;            // uop.lower(wave_ssa) (generic @wave SSA compiler units), or ""
     std::vector<std::string> sealed_regions;  // req proof.sealed(<region>) witnesses
@@ -733,7 +735,7 @@ inline bool is_win64_nonvolatile_name(std::string_view t) {
     for (auto g : kGpr) {
         if (t == g) return true;
     }
-    if ((starts_with(t, "xmm") || starts_with(t, "ymm")) && t.size() > 3) {
+    if ((starts_with(t, "xmm") || starts_with(t, "ymm") || starts_with(t, "zmm")) && t.size() > 3) {
         if (auto n = parse_uint(t.substr(3)); n && *n >= 6) return true;
     }
     return false;
@@ -751,7 +753,7 @@ inline std::optional<unsigned> parse_gpr_reg(std::string_view t) {
 }
 
 inline std::optional<unsigned> parse_vec_reg(std::string_view t) {
-    if ((starts_with(t, "xmm") || starts_with(t, "ymm")) && t.size() > 3) {
+    if ((starts_with(t, "xmm") || starts_with(t, "ymm") || starts_with(t, "zmm")) && t.size() > 3) {
         if (auto n = parse_uint(t.substr(3)); n && *n < 16) return static_cast<unsigned>(*n);
     }
     return std::nullopt;
@@ -4280,7 +4282,9 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
                         const std::string_view op = std::string_view(h).substr(b, open - b);
                         const bool scalar = op.starts_with("load.scalar<") || op.starts_with("store.scalar<") || op == "store.scalar";
                         const bool masked = op == "load.masked<8>" || op == "store.masked<8>";
-                        const bool unaligned = (op == "load.vec<8>" || op == "store.vec<8>") && h.ends_with(", align=4)");
+                        const bool unaligned = ((op == "load.vec<8>" || op == "store.vec<8>" ||
+                                                 op == "load.vec<16>" || op == "store.vec<16>") &&
+                                                (h.ends_with(", align=4)") || h.ends_with(", align=8)")));
                         const bool hint = op == "hint.prefetch_t0";  // never faults, whatever the address
                         if (!scalar && !masked && !unaligned && !hint) ok = false;
                     }
@@ -5070,10 +5074,15 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
     // ---- @silicon[target] ---------------------------------------------------------------
     if (const Directive* si = ir.find("silicon")) {
         res.contract.silicon_target = si->target;
-        if (si->target != kHostSiliconTarget) {
+        const SiliconSpec* sspec = lookup_silicon_target(si->target);
+        if (!sspec) {
             add("ir.silicon_target", "@silicon",
-                std::format("target '{}' is not this host ({})", si->target, kHostSiliconTarget));
+                std::format("unknown @silicon target '{}' (supported: x86_64.avx2_generic, x86_64.avx2_golden_cove, "
+                            "x86_64.avx2_zen4, x86_64.avx512_generic, x86_64.avx512_spr, x86_64.avx512_zen5)",
+                            si->target));
         }
+        const bool target_supports_evex = sspec && sspec->allow_evex;
+        res.contract.dsb_align = sspec ? sspec->default_dsb_align : 64u;
         if (!si->has_block) add("ir.silicon_block", "@silicon", "@silicon requires a block");
         size_t reg_graph = 0, hazard = 0, tmpl = 0, lower = 0, align = 0, spill = 0;
         // Optional canonical structured frame (Phase 1.2). Parsed first: it decides which
@@ -5191,13 +5200,34 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
             } else if (starts_with(s.head, "proof.hazard_free(")) {
                 ++hazard;
                 auto c = parse_call(s.head);
-                static constexpr std::string_view kRequired[] = {"no_syscall",         "no_rowhammer",
-                                                                 "no_evex",            "no_indirect_branch",
-                                                                 "vzeroupper_before_ret", "wx_cfi"};
-                for (auto r : kRequired) {
+                static constexpr std::string_view kBaseRequired[] = {"no_syscall", "no_rowhammer",
+                                                                     "no_indirect_branch", "vzeroupper_before_ret", "wx_cfi"};
+                for (auto r : kBaseRequired) {
                     if (!c || std::find(c->args.begin(), c->args.end(), r) == c->args.end()) {
                         add("ir.hazard_free", "@silicon: proof.hazard_free",
                             std::format("missing hazard obligation '{}'", r));
+                    }
+                }
+                const bool has_no_evex = c && std::find(c->args.begin(), c->args.end(), "no_evex") != c->args.end();
+                const bool has_evex_512f = c && std::find(c->args.begin(), c->args.end(), "evex_avx512f") != c->args.end();
+                if (!target_supports_evex) {
+                    if (!has_no_evex) {
+                        add("ir.hazard_free", "@silicon: proof.hazard_free",
+                            "missing hazard obligation 'no_evex'");
+                    }
+                    if (has_evex_512f) {
+                        add("ir.hazard_free", "@silicon: proof.hazard_free",
+                            std::format("evex_avx512f is forbidden on AVX2 target '{}'", si->target));
+                    }
+                } else {
+                    if (has_no_evex && has_evex_512f) {
+                        add("ir.hazard_free", "@silicon: proof.hazard_free",
+                            "contradictory hazard obligations: both 'no_evex' and 'evex_avx512f' declared");
+                    } else if (!has_no_evex && !has_evex_512f) {
+                        add("ir.hazard_free", "@silicon: proof.hazard_free",
+                            "AVX-512 target requires either 'evex_avx512f' or 'no_evex' in proof.hazard_free(...)");
+                    } else if (has_evex_512f) {
+                        res.contract.allow_evex = true;
                     }
                 }
             } else if (starts_with(s.head, "uop.template(")) {
@@ -5214,8 +5244,37 @@ inline IrCheckResult verify_ir(const UnitIR& ir) {
             } else if (starts_with(s.head, "code.dsb_align(")) {
                 ++align;
                 auto c = parse_call(s.head);
-                const auto k = (c && c->args.size() == 1) ? parse_uint(c->args[0]) : std::nullopt;
-                if (!k || (*k != 32 && *k != 64)) add("ir.dsb_align", "@silicon", "code.dsb_align(32|64) expected");
+                if (c && c->args.size() == 1 && c->args[0] == "auto") {
+                    res.contract.dsb_align = sspec ? sspec->default_dsb_align : 64u;
+                } else {
+                    const auto k = (c && c->args.size() == 1) ? parse_uint(c->args[0]) : std::nullopt;
+                    if (!k || (*k != 32 && *k != 64)) add("ir.dsb_align", "@silicon", "code.dsb_align(32|64|auto) expected");
+                    else res.contract.dsb_align = uint32_t(*k);
+                }
+            }
+        }
+        // Fail closed: 512-bit vector types / ops / zmm registers require allow_evex (avx512_* + evex_avx512f).
+        if (!res.contract.allow_evex) {
+            for (const Stmt& s : si->body) {
+                if (starts_with(s.head, "abi.reg_graph ") && s.head.find("zmm") != std::string::npos) {
+                    add("ir.avx512_forbidden", "@silicon: abi.reg_graph",
+                        "zmm registers require @silicon[x86_64.avx512_*] and proof.hazard_free(..., evex_avx512f, ...)");
+                }
+            }
+            const auto scan_zmm = [&](const auto& self, const std::vector<Stmt>& body, const std::string& where) -> void {
+                for (const Stmt& st : body) {
+                    if (st.head.find("v<16,f32>") != std::string::npos || st.head.find("v<8,f64>") != std::string::npos ||
+                        st.head.find("load.vec<16>") != std::string::npos || st.head.find("store.vec<16>") != std::string::npos ||
+                        st.head.find("splat<16,f32>") != std::string::npos || st.head.find("splat<8,f64>") != std::string::npos) {
+                        add("ir.avx512_forbidden", where + ": " + st.head,
+                            "512-bit AVX-512F vectors require @silicon[x86_64.avx512_*] and proof.hazard_free(..., evex_avx512f, ...)");
+                    }
+                    self(self, st.body, where);
+                }
+            };
+            for (const Directive& d : ir.directives) {
+                if (d.name == "wave") scan_zmm(scan_zmm, d.body, "@wave");
+                if (d.name == "fn") scan_zmm(scan_zmm, d.body, "@fn " + fn_directive_name(d));
             }
         }
         if (reg_graph != 1) add("ir.abi_reg_graph", "@silicon", "exactly one abi.reg_graph is required");
@@ -5913,6 +5972,8 @@ struct VerificationCertificate {
     uint64_t wcet_upper_cycles = 0;    // proven upper bound of one invocation (0: not analysed / not derivable)
     // Phase 4.4B: the verified cap.parallel_for worker table (digest-bound iff non-empty)
     std::vector<ParallelSlot> parallel_workers{};
+    // v0.5.4 (M-3): audited AVX-512F EVEX instructions verified in this unit (digest-bound iff true)
+    bool uses_evex = false;
     bool verified = false;
     std::vector<Diagnostic> diagnostics;
     std::vector<DecodedInst> listing;  // the TCB's own decode (for provenance cross-check)
@@ -5998,6 +6059,10 @@ inline Digest compute_cert_digest(const VerificationCertificate& c) {
             h.update_u64(w.in_bytes);
             h.update_u64(w.out_bytes);
         }
+    }
+    if (c.uses_evex) {  // v0.5.4 (M-3) (absent on AVX2 units: zero digest impact)
+        h.update("JOT-EVEX512F/1");
+        h.update_u8(1);
     }
     h.update_u8(c.verified ? 1 : 0);
     h.update_u32(static_cast<uint32_t>(c.diagnostics.size()));
@@ -6249,6 +6314,7 @@ struct InstInfo {
     int8_t stack = 0;              // +1: push r64, -1: pop r64 (spill-frame mode only)
     int8_t stack_reg = -1;
     bool vex = false, L = false;
+    bool evex = false, L2 = false;  // v0.5.4 (M-3): audited 512-bit AVX-512F EVEX
     uint8_t map = 0, pp = 0, opc = 0;
     int8_t modrm_reg = -1;         // ModRM.reg incl. REX.R / VEX.R
     uint8_t op = 0;                // legacy primary opcode
@@ -6275,7 +6341,7 @@ struct InstInfo {
 //   map 0F: 28/29 vmovaps|vmovapd (pp 0|1), 2B vmovntps|vmovntpd (pp 0|1), 6F/7F vmovdqa (pp 1), E7 vmovntdq (pp 1)
 //   map 0F38: 2A vmovntdqa (pp 1)
 inline uint32_t aligned_access_bytes(const InstInfo& x) {
-    if (!x.vex || !x.has_mem) return 0;
+    if ((!x.vex && !x.evex) || !x.has_mem) return 0;
     bool aligned = false;
     if (x.map == 1) {
         aligned = ((x.opc == 0x28 || x.opc == 0x29 || x.opc == 0x2B) && x.pp <= 1) ||
@@ -6283,7 +6349,57 @@ inline uint32_t aligned_access_bytes(const InstInfo& x) {
     } else if (x.map == 2) {
         aligned = x.opc == 0x2A && x.pp == 1;
     }
-    return aligned ? (x.L ? 32u : 16u) : 0u;
+    return aligned ? (x.L2 ? 64u : x.L ? 32u : 16u) : 0u;
+}
+
+// v0.5.4 (M-3): Strict audited AVX-512F 512-bit EVEX allowlist (ZMM0..ZMM15, unmasked P2=0x48).
+struct EvexOp {
+    uint8_t map, pp, w, opc;
+    const char* name;
+    RK vvvv;       // RK::None => vvvv must be 1111b (0); RK::Vec => source vector
+    RmReq rmreq;
+    bool imm8;
+    bool writes_mem;
+    uint32_t access_bytes;
+    int32_t disp8_scale;
+};
+
+inline constexpr EvexOp kEvexOps[] = {
+    {1, 0, 0, 0x10, "vmovups",       RK::None, RmReq::Any,     false, false, 64, 64},
+    {1, 0, 0, 0x11, "vmovups",       RK::None, RmReq::Any,     false, true,  64, 64},
+    {1, 1, 1, 0x10, "vmovupd",       RK::None, RmReq::Any,     false, false, 64, 64},
+    {1, 1, 1, 0x11, "vmovupd",       RK::None, RmReq::Any,     false, true,  64, 64},
+    {1, 0, 0, 0x28, "vmovaps",       RK::None, RmReq::Any,     false, false, 64, 64},
+    {1, 0, 0, 0x29, "vmovaps",       RK::None, RmReq::Any,     false, true,  64, 64},
+    {1, 1, 1, 0x28, "vmovapd",       RK::None, RmReq::Any,     false, false, 64, 64},
+    {1, 1, 1, 0x29, "vmovapd",       RK::None, RmReq::Any,     false, true,  64, 64},
+    {1, 1, 0, 0xEF, "vpxord",        RK::Vec,  RmReq::Any,     false, false, 64, 64},
+    {1, 0, 0, 0x51, "vsqrtps",       RK::None, RmReq::Any,     false, false, 64, 64},
+    {1, 1, 1, 0x51, "vsqrtpd",       RK::None, RmReq::Any,     false, false, 64, 64},
+    {1, 0, 0, 0x58, "vaddps",        RK::Vec,  RmReq::Any,     false, false, 64, 64},
+    {1, 1, 1, 0x58, "vaddpd",        RK::Vec,  RmReq::Any,     false, false, 64, 64},
+    {1, 0, 0, 0x59, "vmulps",        RK::Vec,  RmReq::Any,     false, false, 64, 64},
+    {1, 1, 1, 0x59, "vmulpd",        RK::Vec,  RmReq::Any,     false, false, 64, 64},
+    {1, 0, 0, 0x5C, "vsubps",        RK::Vec,  RmReq::Any,     false, false, 64, 64},
+    {1, 1, 1, 0x5C, "vsubpd",        RK::Vec,  RmReq::Any,     false, false, 64, 64},
+    {1, 0, 0, 0x5D, "vminps",        RK::Vec,  RmReq::Any,     false, false, 64, 64},
+    {1, 1, 1, 0x5D, "vminpd",        RK::Vec,  RmReq::Any,     false, false, 64, 64},
+    {1, 0, 0, 0x5E, "vdivps",        RK::Vec,  RmReq::Any,     false, false, 64, 64},
+    {1, 1, 1, 0x5E, "vdivpd",        RK::Vec,  RmReq::Any,     false, false, 64, 64},
+    {1, 0, 0, 0x5F, "vmaxps",        RK::Vec,  RmReq::Any,     false, false, 64, 64},
+    {1, 1, 1, 0x5F, "vmaxpd",        RK::Vec,  RmReq::Any,     false, false, 64, 64},
+    {2, 1, 0, 0x18, "vbroadcastss",  RK::None, RmReq::Any,     false, false,  4,  4},
+    {2, 1, 1, 0x19, "vbroadcastsd",  RK::None, RmReq::Any,     false, false,  8,  8},
+    {2, 1, 0, 0xB8, "vfmadd231ps",   RK::Vec,  RmReq::Any,     false, false, 64, 64},
+    {2, 1, 1, 0xB8, "vfmadd231pd",   RK::Vec,  RmReq::Any,     false, false, 64, 64},
+    {3, 1, 1, 0x1B, "vextractf64x4", RK::None, RmReq::Any,     true,  true,  32, 32},
+};
+
+inline const EvexOp* find_evex(uint8_t map, uint8_t pp, uint8_t w, uint8_t opc) noexcept {
+    for (const EvexOp& e : kEvexOps) {
+        if (e.map == map && e.pp == pp && e.w == w && e.opc == opc) return &e;
+    }
+    return nullptr;
 }
 
 class Decoder {
@@ -6294,14 +6410,16 @@ public:
     // base: absolute offset of code[0] in the full buffer (Phase 2.2 per-function decoding; every
     // offset, branch target and diagnostic is reported in absolute buffer coordinates).
     // allow_call: abi.call_graph mode -- E8 rel32 decodes as a direct call (target checked by the caller).
-    explicit Decoder(std::span<const uint8_t> code, bool spill = false, size_t base = 0, bool allow_call = false)
-        : code_(code), spill_(spill), allow_call_(allow_call), base_(base) {}
+    explicit Decoder(std::span<const uint8_t> code, bool spill = false, size_t base = 0, bool allow_call = false,
+                     bool allow_evex = false)
+        : code_(code), spill_(spill), allow_call_(allow_call), allow_evex_(allow_evex), base_(base) {}
 
     std::vector<DecodedInst> insts;
     std::vector<InstInfo> info;
     std::vector<Diagnostic> diags;
     bool fatal = false;
     bool ymm_used = false;
+    bool evex_used = false;
     bool writes_mem = false;
     bool nt_stores_used = false;   // vmovntps decoded (weakly-ordered stores: sfence invariant applies)
     uint16_t used_gprs = 0;
@@ -6323,6 +6441,7 @@ private:
     std::span<const uint8_t> code_;
     bool spill_ = false;
     bool allow_call_ = false;
+    bool allow_evex_ = false;
     size_t base_ = 0;
 
     // Per-instruction scratch state.
@@ -6377,7 +6496,7 @@ private:
 
     // Decodes ModRM/SIB/displacement. Records base/index (and rm register) usage.
     // Returns false (with a diagnostic) on truncation or forbidden forms.
-    bool modrm(ModRM& m, unsigned R, unsigned X, unsigned B, RK rm_kind, RmReq req) {
+    bool modrm(ModRM& m, unsigned R, unsigned X, unsigned B, RK rm_kind, RmReq req, int32_t disp8_scale = 1) {
         if (!avail(1)) return reject_b("decode.truncated", "truncated ModRM");
         const uint8_t b = code_[p_++];
         m.mod = uint8_t(b >> 6);
@@ -6416,7 +6535,7 @@ private:
             use_base(m.rm | (B << 3));
         }
         if (!avail(disp)) return reject_b("decode.truncated", "truncated displacement");
-        ci_.disp = read_disp(disp);
+        ci_.disp = disp == 1 ? read_disp(1) * int64_t(disp8_scale) : read_disp(disp);
         p_ += disp;
         return true;
     }
@@ -6555,7 +6674,11 @@ private:
         }
         const uint8_t op = code_[p_];
         if (op == 0x62) {
-            return reject("hazard.evex", "EVEX (0x62) encoding: AVX-512 is forbidden on x86_64.avx2_golden_cove");
+            if (!allow_evex_) {
+                return reject("hazard.evex", "EVEX (0x62) encoding: AVX-512 is forbidden without @silicon[x86_64.avx512_*] + evex_avx512f");
+            }
+            if (npfx != 0 || rex != 0) return reject("decode.evex", "#UD: legacy or REX prefix before EVEX");
+            return decode_evex();
         }
         if ((op & 0xF0) == 0x40) return reject("decode.rex", "REX prefix must immediately precede the opcode (double REX)");
         if (rex && (op == 0x66 || op == 0xF2 || op == 0xF3 || op == 0xF0)) {
@@ -6597,6 +6720,74 @@ private:
         if (map == 2 && (opc == 0xF2 || opc == 0xF5 || opc == 0xF7)) return W ? 8u : 4u;  // BMI r/m32 / r/m64
         if (map == 3 && pp == 1 && (opc == 0x0A || opc == 0x0B)) return opc == 0x0A ? 4u : 8u;  // vroundss m32 / vroundsd m64
         return vec;
+    }
+
+    // ------------------------------------------------------------------------------
+    // v0.5.4 (M-3): Audited AVX-512F 512-bit EVEX decoder (ZMM0..ZMM15, unmasked k0, P2=0x48).
+    size_t decode_evex() {
+        if (!avail(5)) return reject("decode.truncated", "truncated EVEX");
+        const uint8_t p0 = code_[p_ + 1];
+        const uint8_t p1 = code_[p_ + 2];
+        const uint8_t p2 = code_[p_ + 3];
+        const uint8_t opc = code_[p_ + 4];
+        p_ += 5;
+        // Enforce R'=1 (zmm0..15 only), P0[3:2]=00, P1[2]=1, P2=0x48 (z=0, L'L=10 [512b], b=0, V'=1, aaa=000).
+        if ((p0 & 0x1Cu) != 0x10u) {
+            return reject("hazard.evex", "EVEX uses zmm16..zmm31 or reserved P0 bits outside the audited AVX-512F subset");
+        }
+        if ((p1 & 0x04u) == 0) return reject("decode.ud", "#UD: EVEX P1[2] must be 1");
+        if (p2 != 0x48u) {
+            return reject("hazard.evex",
+                          std::format("EVEX P2=0x{:02x} uses opmask/SAE/broadcast/zmm16+ or non-512b width outside audited AVX-512F subset", p2));
+        }
+        const unsigned R = ((p0 >> 7) & 1u) ^ 1u;
+        const unsigned X = ((p0 >> 6) & 1u) ^ 1u;
+        const unsigned B = ((p0 >> 5) & 1u) ^ 1u;
+        const unsigned map = p0 & 3u;
+        const unsigned W = (p1 >> 7) & 1u;
+        const unsigned vvvv = (~unsigned(p1) >> 3) & 15u;
+        const unsigned pp = p1 & 3u;
+        if (map < 1 || map > 3) return reject("decode.evex", std::format("EVEX map {} is not defined", map));
+        const EvexOp* e = find_evex(uint8_t(map), uint8_t(pp), uint8_t(W), opc);
+        if (!e) {
+            return reject("decode.evex_unknown",
+                          std::format("EVEX map={} pp={} W={} opcode=0x{:02x} is outside the verified AVX-512F subset", map, pp, W, opc));
+        }
+        cur_.vex = true;
+        cur_.vex_l = true;
+        cur_.mnemonic = e->name;
+        ci_.vex = true;
+        ci_.evex = true;
+        ci_.L = true;
+        ci_.L2 = true;
+        ci_.map = uint8_t(map);
+        ci_.pp = uint8_t(pp);
+        ci_.opc = opc;
+        ymm_used = true;
+        evex_used = true;
+        if (e->vvvv == RK::None && vvvv != 0) {
+            return reject("decode.ud", std::format("#UD: {} requires EVEX.vvvv=1111b", cur_.mnemonic));
+        }
+        ModRM m;
+        if (!modrm(m, R, X, B, RK::Vec, e->rmreq, e->disp8_scale)) return 0;
+        if (m.is_mem) ci_.access_bytes = e->access_bytes;
+        ci_.modrm_reg = int8_t(m.reg);
+        if (m.is_mem && e->writes_mem) {
+            writes_mem = true;
+            ci_.writes_mem = true;
+        }
+        use_vec(m.reg);
+        if (e->vvvv == RK::Vec) use_vec(vvvv);
+        if (e->imm8) {
+            if (!avail(1)) return reject("decode.truncated", "truncated EVEX imm8");
+            const uint8_t ib = code_[p_++];
+            if (map == 3 && opc == 0x1B && ib > 1) {
+                return reject("decode.evex_unknown", std::format("vextractf64x4 imm8=0x{:02x} must be 0 or 1", ib));
+            }
+            ci_.has_imm = true;
+            ci_.imm = ib;
+        }
+        return finish();
     }
 
     // ------------------------------------------------------------------------------
@@ -7423,6 +7614,7 @@ struct X64Policy {
     RtPolicy rt;  // Phase 4.1A
     uint32_t local_bytes = 0;  // Phase 4.3: local.buf area of a single-function (span-less) unit
     std::vector<ParallelSlot> parallel{};  // Phase 4.4B: the cap.parallel_for worker table to prove (needs a gate)
+    bool allow_evex = false;               // v0.5.4 (M-3): allow audited 512-bit AVX-512F EVEX
 };
 
 // Phase 2.2: the frame policy of a @fn helper span. Every helper is verified as an automatic canonical
@@ -8219,9 +8411,10 @@ inline VerificationCertificate verify_x64_single(std::span<const uint8_t> code, 
     cert.uses_watchdog = (pol.granted_caps & kCapWatchdog) != 0;
     cert.rt = pol.rt;
 
-    Decoder dec(code, pol.spill_frame);
+    Decoder dec(code, pol.spill_frame, 0, false, pol.allow_evex);
     dec.run();
     cert.uses_nt_stores = dec.nt_stores_used;
+    cert.uses_evex = dec.evex_used;
     cert.diagnostics = std::move(dec.diags);
     cert.listing = dec.insts;
     cert.inst_count = cert.listing.size();
@@ -8397,8 +8590,9 @@ inline VerificationCertificate verify_x64_multi(std::span<const uint8_t> code, c
             fns[fi].frame = kCapGateFrameBytes;  // stack[gate] = 40: a call to it occupies 8 + 40 = 48 B
             continue;
         }
-        Decoder dec(code.subspan(sp.offset, sp.size), sp.has_spill_frame, sp.offset, pol.call_graph || gate);
+        Decoder dec(code.subspan(sp.offset, sp.size), sp.has_spill_frame, sp.offset, pol.call_graph || gate, pol.allow_evex);
         dec.run();
+        cert.uses_evex = cert.uses_evex || dec.evex_used;
         VerificationCertificate fc;  // this function's listing / frame facts / diagnostics (absolute pcs)
         fc.diagnostics = std::move(dec.diags);
         fc.listing = dec.insts;
@@ -8750,6 +8944,7 @@ inline X64Policy x64_policy(const IrContract& ct, const UnitIR* ir = nullptr) {
         for (const auto& f : ct.fns) p.fn_stack_bounds.push_back(f.stack_bound);
     }
     for (const auto& w : ct.parallel_workers) p.parallel.push_back(ParallelSlot{w.fn_index, w.in_bytes, w.out_bytes});  // Phase 4.4B
+    p.allow_evex = ct.allow_evex;  // v0.5.4 (M-3)
     return p;
 }
 
@@ -8769,9 +8964,9 @@ inline std::optional<uint32_t> detect_cap_gate(std::span<const uint8_t> code) {
 
 // Phase 2.4: end of the code before a gate: the last `ret` followed only by canonical nop padding (nullopt if the
 // bytes do not decode or no such ret exists; verification of the derived spans then fails closed).
-inline std::optional<uint32_t> function_extent(std::span<const uint8_t> code) {
+inline std::optional<uint32_t> function_extent(std::span<const uint8_t> code, bool allow_evex = false) {
     if (code.empty() || code.size() >= UINT32_MAX) return std::nullopt;
-    tcb_detail::Decoder dec(code, true, 0, true);
+    tcb_detail::Decoder dec(code, true, 0, true, allow_evex);
     dec.run();
     if (dec.fatal || dec.insts.empty()) return std::nullopt;
     size_t k = dec.insts.size();
@@ -8782,7 +8977,7 @@ inline std::optional<uint32_t> function_extent(std::span<const uint8_t> code) {
 
 inline std::optional<std::vector<FunctionSpan>> derive_module_spans(const IrContract& ct, std::span<const uint8_t> code) {
     if (ct.fns.empty() || code.empty() || code.size() >= UINT32_MAX) return std::nullopt;
-    tcb_detail::Decoder dec(code, true, 0, true);
+    tcb_detail::Decoder dec(code, true, 0, true, ct.allow_evex);
     dec.run();
     if (dec.fatal) return std::nullopt;
     const auto& L = dec.insts;
@@ -8846,6 +9041,7 @@ inline VerificationCertificate reverify_machine_code(std::span<const uint8_t> co
         pol.max_scratch = kSpillAutoMaxScratch;
     }
     pol.parallel = c.parallel_workers;  // Phase 4.4B
+    pol.allow_evex = c.uses_evex;       // v0.5.4 (M-3)
     return verify_x64(code, c.sha256_ir, pol, c.fn_spans);
 }
 
@@ -8854,7 +9050,8 @@ inline VerificationCertificate reverify_machine_code(std::span<const uint8_t> co
 // certificate and its digest are not involved. Returns -1 when no instruction matches.
 namespace tcb_detail {
 template <class Pred>
-inline int64_t first_offending_pc(std::span<const uint8_t> code, std::span<const FunctionSpan> spans, Pred&& pred) {
+inline int64_t first_offending_pc(std::span<const uint8_t> code, std::span<const FunctionSpan> spans, Pred&& pred,
+                                  bool allow_evex = false) {
     std::vector<std::pair<size_t, size_t>> parts;
     for (const FunctionSpan& f : spans) {
         if (f.name == kCapGateSpanName || f.offset >= code.size()) continue;
@@ -8862,7 +9059,7 @@ inline int64_t first_offending_pc(std::span<const uint8_t> code, std::span<const
     }
     if (parts.empty()) parts.emplace_back(0, code.size());
     for (const auto& [off, n] : parts) {
-        Decoder dec(code.subspan(off, n), true, off, true);
+        Decoder dec(code.subspan(off, n), true, off, true, allow_evex);
         dec.run();
         for (size_t i = 0; i < dec.insts.size() && i < dec.info.size(); ++i) {
             if (pred(dec.insts[i], dec.info[i])) return int64_t(dec.insts[i].offset);
@@ -8888,7 +9085,7 @@ inline VerificationCertificate certify_unit(const UnitIR& ir, std::span<const ui
         pol.cap_gate_offset = *gate;
     }
     const std::span<const uint8_t> body = gate ? code.first(*gate) : code;
-    const uint32_t body_end = gate ? function_extent(body).value_or(*gate) : uint32_t(std::min<size_t>(code.size(), UINT32_MAX));
+    const uint32_t body_end = gate ? function_extent(body, ct.allow_evex).value_or(*gate) : uint32_t(std::min<size_t>(code.size(), UINT32_MAX));
     if (spans.empty() && !ct.fns.empty()) {  // Phase 2.2 @module: spans derived from the IR + bytes
         if (auto d = derive_module_spans(ct, body.first(body_end))) synth = std::move(*d);
         else derive_failed = true;

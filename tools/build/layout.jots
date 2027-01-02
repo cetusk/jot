@@ -539,23 +539,7 @@
 @fn x_move_16(Work:region_mut<u64, 1048576>, Out:region_mut<u64, 1048576>, f:u64) -> void {
   proof.stack_bound(576)
   %kc:u64 = const.u64(16)
-  %t:u64 = bit.and(f, 15)
-  %t1:u64 = bit.shr(f, 4)
-  %t2:u64 = bit.and(%t1, 1)
-  %t3:u64 = iadd(16, %t2)
-  %t4:u64 = bit.or(256, %t3)
-  %t5:u64 = isub(%t, 8)
-  %t6:u64 = bit.and(%t5, 3)
-  %t7:u64 = bit.shl(%t6, 10)
-  %t8:u64 = bit.or(%t4, %t7)
-  %t9:bool = cmp.gt(%t, 11)
-  %k8192:u64 = const.u64(8192)
-  %k0:u64 = const.u64(0)
-  %t10:u64 = select.scalar(%t9, %k8192, %k0)
-  %t11:u64 = bit.or(%t8, %t10)
-  %t12:u64 = bit.and(f, 983040)
-  %t13:u64 = bit.or(%t11, %t12)
-  call.direct(e_vex, Work, Out, %t13, %kc)
+  call.direct(x_move, Work, Out, f, %kc)
   wave.return_void
 }
 @fn tok_kind_1(Work:region_mut<u64, 1048576>) -> u64 {

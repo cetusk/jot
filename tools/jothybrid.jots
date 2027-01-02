@@ -12,6 +12,71 @@
 @unit jothybrid
 @cap.grant(stdio, fs_read, fs_write, args, clock, env, random)
 @const bytes HY_V48 = utf8("--step-limit--fn--map.jotmapJOT-MAP/1\0entry  [trust] UNTRUSTED FFI BOUNDARY (@cap.grant(ffi): external native library code is outside TCB)\n,\"trust_boundary\":\"untrusted_ffi\",\"trust_boundary\":\"certified\",\"mode\":\"modular\",\"target_fn\":\"\" modular fn= (: in ),\"fn\":\"\",\"file\":\"\",\"line\":--allow-deferred--only  modular/bounds: [--fn <name> | --only <name>] [--step-limit <N>] [--map <file>] [--allow-deferred] [-I <dir>]\n")
+@const bytes HY_EVEX = utf8("silicon|x86_64.avx512_generic|x86_64.avx512_spr|x86_64.avx512_zen5|evex_avx512f|no_evex")
+@fn hy_ev_eq(H:region_mut<u8,4194304>, off:u64, n:u64, eo:u64, en:u64) -> u64 {
+  proof.stack_bound(256)
+  %k0:u64 = const.u64(0)
+  %k1:u64 = const.u64(1)
+  %sl:bool = cmp.eq(n, en)
+  wave.if (%sl) -> (%res:u64) {
+    %el:u64 = const.len(HY_EVEX)
+    wave.while iter(%i = %k0, %ok = %k1) -> (%iE, %okE) {
+      proof.terminates(max_steps = 64)
+      %c0:bool = cmp.lt(%i, en)
+      %c1:bool = cmp.eq(%ok, 1)
+      %go:bool = bit.and(%c0, %c1)
+      wave.cond(%go)
+      %hp:u64 = iadd(off, %i)
+      %hm:u64 = bit.and(%hp, 4194303)
+      %hb:u8 = load.scalar<u8>(H, %hm)
+      %ep:u64 = iadd(eo, %i)
+      %eok:bool = cmp.lt(%ep, %el)
+      %es:u64 = select.scalar(%eok, %ep, %k0)
+      %eb:u8 = const.load<u8>(HY_EVEX, %es)
+      %eq:bool = cmp.eq(%hb, %eb)
+      %nok:u64 = select.scalar(%eq, %k1, %k0)
+      %ni:u64 = iadd(%i, 1)
+      wave.yield(%ni, %nok)
+    }
+    %zi:u64 = bit.and(%iE, 0)
+    %r0:u64 = bit.or(%okE, %zi)
+    wave.yield(%r0)
+  }
+  wave.else {
+    wave.yield(%k0)
+  }
+  wave.return(%res)
+}
+@fn hy_ev_find(H:region_mut<u8,4194304>, off:u64, n:u64, eo:u64, en:u64) -> u64 {
+  proof.stack_bound(384)
+  %k0:u64 = const.u64(0)
+  %k1:u64 = const.u64(1)
+  %oklen:bool = cmp.ge(n, en)
+  wave.if (%oklen) -> (%res:u64) {
+    %lim0:u64 = isub(n, en)
+    %lim:u64 = iadd(%lim0, 1)
+    wave.while iter(%p = %k0, %fnd = %k0) -> (%pE, %fE) {
+      proof.terminates(max_steps = 4096)
+      %c0:bool = cmp.lt(%p, %lim)
+      %c1:bool = cmp.eq(%fnd, 0)
+      %go:bool = bit.and(%c0, %c1)
+      wave.cond(%go)
+      %so:u64 = iadd(off, %p)
+      %m:u64 = call.direct(hy_ev_eq, H, %so, en, eo, en)
+      %mnz:bool = cmp.ne(%m, 0)
+      %nf:u64 = select.scalar(%mnz, %k1, %fnd)
+      %np:u64 = iadd(%p, 1)
+      wave.yield(%np, %nf)
+    }
+    %zp:u64 = bit.and(%pE, 0)
+    %r0:u64 = bit.or(%fE, %zp)
+    wave.yield(%r0)
+  }
+  wave.else {
+    wave.yield(%k0)
+  }
+  wave.return(%res)
+}
 @fn hm_lit(O:region_mut<u8,4194304>, W:region_mut<u64,8388608>, off:u64, n:u64) -> void {
   proof.stack_bound(256)
   %k0:u64 = const.u64(0)
@@ -1063,6 +1128,44 @@
       %t27:u64 = call.direct(hf_0, W, %t10, 5)
       store.scalar(W, 222, %t27)
     }
+    %is_si:u64 = call.direct(hy_ev_eq, H, %t13, %t16, 0, 7)
+    %c_si:bool = cmp.eq(%is_si, 1)
+    wave.if (%c_si) {
+      %to:u64 = call.direct(hf_0, W, %t10, 10)
+      %tn:u64 = call.direct(hf_0, W, %t10, 11)
+      %m_5g:u64 = call.direct(hy_ev_eq, H, %to, %tn, 8, 21)
+      %m_sp:u64 = call.direct(hy_ev_eq, H, %to, %tn, 30, 17)
+      %m_z5:u64 = call.direct(hy_ev_eq, H, %to, %tn, 48, 18)
+      %m_a:u64 = bit.or(%m_5g, %m_sp)
+      %m_5:u64 = bit.or(%m_a, %m_z5)
+      %is_a5:bool = cmp.ne(%m_5, 0)
+      wave.if (%is_a5) {
+        %end_si:u64 = call.direct(hf_0, W, %t10, 7)
+        %cur0:u64 = iadd(%t8, 1)
+        %k0_s:u64 = const.u64(0)
+        %k1_s:u64 = const.u64(1)
+        wave.while iter(%cur = %cur0, %hev = %k0_s, %hnev = %k0_s) -> (%curE, %hevE, %hnevE) {
+          proof.terminates(max_steps = 4096)
+          %go_s:bool = cmp.lt(%cur, %end_si)
+          wave.cond(%go_s)
+          %cn:u64 = call.direct(hf_3, 65536, %cur, 16)
+          %co:u64 = call.direct(hf_0, W, %cn, 4)
+          %cl:u64 = call.direct(hf_0, W, %cn, 5)
+          %fe:u64 = call.direct(hy_ev_find, H, %co, %cl, 67, 12)
+          %fn_:u64 = call.direct(hy_ev_find, H, %co, %cl, 80, 7)
+          %hev1:u64 = bit.or(%hev, %fe)
+          %hnev1:u64 = bit.or(%hnev, %fn_)
+          %ncur:u64 = call.direct(hf_0, W, %cn, 7)
+          wave.yield(%ncur, %hev1, %hnev1)
+        }
+        %ce1:bool = cmp.ne(%hevE, 0)
+        %ce2:bool = cmp.eq(%hnevE, 0)
+        %ce_ok:bool = bit.and(%ce1, %ce2)
+        wave.if (%ce_ok) {
+          store.scalar(W, 472, 1)
+        }
+      }
+    }
     %w28:u64 = iadd(%w2, 1)
     wave.yield(%w28)
   }
@@ -1480,6 +1583,7 @@
   store.scalar(W, 444, 0)
   store.scalar(W, 445, 0)
   store.scalar(W, 471, 0)
+  store.scalar(W, 472, 0)
   store.scalar(W, 469, 0)
   store.scalar(W, 741, 0)
   store.scalar(W, 802, 0)

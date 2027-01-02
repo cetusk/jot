@@ -940,6 +940,8 @@ void print_usage(FILE* f) {
     jot_io::println(f, "           v0.1.7 AI-driven proof-carrying @wave superoptimizer (untrusted L1..L3 e-graph + JOT-CERT/6 + JOT-HYBRID/8 + live W^X diff)");
     jot_io::println(f, "       jot probe [--json]");
     jot_io::println(f, "           Live Silicon Physics Auto-Prober (CPUID topology, FMA latency / throughput, GEMM blocking)");
+    jot_io::println(f, "       jot specialize <unit.jots> [--probe | --silicon-profile <host.json>] [--verify] [--format <dll|elf-so|pe-exe|elf-exe>] [-o <out>] [--emit-source <out.jots>] [--json]");
+    jot_io::println(f, "           v0.5.4: pin L0 @axiom digest, rewrite disposable @silicon[...] to host target, re-verify (JOT-CERT/6 + JOT-HYBRID/8), emit specialized binary");
 }
 
 // Phase S2: the canonical text of ONE .jots file on stdout (LF line endings). @import directives are kept as they are and no
@@ -1424,14 +1426,11 @@ std::expected<std::string, std::string> parse_silicon_profile_json(std::string_v
     if (vendor.empty() || vendor.size() > 32) vendor = "unknown";
     std::string target = read_str("recommended_silicon").value_or("");
     if (target.empty()) {
-        if (vendor == "AuthenticAMD") target = "x86_64.avx2_zen4";
-        else if (*l1d >= 49152) target = "x86_64.avx2_golden_cove";
-        else target = "x86_64.avx2_generic";
+        const bool avx512_os = read_bool("avx512_os_enabled").value_or(false);
+        target = std::string(recommend_silicon_target(vendor, *l1d, avx512_os));
     }
-    for (char c : target) {
-        if (!( (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-' )) {
-            return std::unexpected("silicon_profile.invalid_target: malformed recommended_silicon identifier");
-        }
+    if (!lookup_silicon_target(target)) {
+        return std::unexpected(std::format("silicon_profile.invalid_target: unsupported recommended_silicon '{}'", target));
     }
     return std::format("{}:l1d={}K:l2={}K:line={}B:target={}", vendor, *l1d / 1024, *l2 / 1024, *line, target);
 }
@@ -1454,9 +1453,7 @@ std::expected<std::string, std::string> probe_native_silicon_tag() {
         p.l2_bytes = 262144;
         p.cache_line_bytes = 64;
     }
-    std::string target = (p.vendor == "AuthenticAMD") ? "x86_64.avx2_zen4"
-                       : (p.l1d_bytes >= 49152)       ? "x86_64.avx2_golden_cove"
-                                                      : "x86_64.avx2_generic";
+    const std::string target(recommend_silicon_target(p.vendor, p.l1d_bytes, p.avx512_os_enabled));
     std::string vendor = p.vendor.empty() ? std::string("unknown") : p.vendor;
     return std::format("{}:l1d={}K:l2={}K:line={}B:target={}", vendor, p.l1d_bytes / 1024, p.l2_bytes / 1024,
                        p.cache_line_bytes ? p.cache_line_bytes : 64u, target);
@@ -2780,6 +2777,243 @@ int cmd_opt(const std::vector<std::string>& args, bool json) {
     return 0;
 }
 
+// =====================================================================================
+// v0.5.4 (M-4): Host-Specialized Verified Compilation (`jot specialize`)
+// =====================================================================================
+int cmd_specialize(const std::vector<std::string>& args, bool json, const CacheOptions& copt) {
+    std::string file, out, fmt_s, profile_path, emit_source;
+    bool probe_given = false, profile_given = false, verify_given = false;
+    bool fmt_given = false, out_given = false, emit_source_given = false;
+    std::string bad;
+    for (size_t i = 1; i < args.size() && bad.empty(); ++i) {
+        const std::string& a = args[i];
+        if (a == "--probe") {
+            if (probe_given) bad = "--probe given twice";
+            probe_given = true;
+        } else if (a == "--verify") {
+            verify_given = true;
+        } else if (a == "--silicon-profile" || a == "--format" || a == "-o" || a == "--output" || a == "--emit-source" || a == "--tools-dir") {
+            if (i + 1 >= args.size() || args[i + 1].empty()) {
+                bad = std::format("{} requires an argument", a);
+                break;
+            }
+            const std::string& v = args[++i];
+            if (a == "--silicon-profile") {
+                if (profile_given) bad = "--silicon-profile given twice";
+                profile_given = true;
+                profile_path = v;
+            } else if (a == "--format") {
+                if (fmt_given) bad = "--format given twice";
+                fmt_given = true;
+                fmt_s = v;
+            } else if (a == "-o" || a == "--output") {
+                if (out_given) bad = "-o / --output given twice";
+                out_given = true;
+                out = v;
+            } else if (a == "--emit-source") {
+                if (emit_source_given) bad = "--emit-source given twice";
+                emit_source_given = true;
+                emit_source = v;
+            }
+            // --tools-dir is accepted for CLI parity with the pure .jots toolchain
+        } else if (!a.empty() && a[0] != '-' && file.empty()) {
+            file = a;
+        } else {
+            bad = std::format("unexpected argument '{}'", a);
+        }
+    }
+    (void)verify_given;
+    if (bad.empty() && file.empty()) bad = "missing <unit.jots>";
+    if (bad.empty() && probe_given && profile_given) bad = "--probe and --silicon-profile are mutually exclusive";
+    if (bad.empty() && !out_given && !emit_source_given) bad = "missing -o <out> or --emit-source <out.jots>";
+    std::optional<aot::Format> fmt;
+    if (bad.empty() && out_given) {
+        if (!fmt_given) {
+#ifdef _WIN32
+            fmt_s = "dll";
+#else
+            fmt_s = "elf-so";
+#endif
+        }
+        if (fmt_s != "dll" && fmt_s != "elf-so" && fmt_s != "pe-exe" && fmt_s != "elf-exe") {
+            bad = std::format("invalid --format '{}' (dll|elf-so|pe-exe|elf-exe)", fmt_s);
+        } else {
+            fmt = aot::parse_format(fmt_s);
+        }
+    }
+    if (bad.empty()) {
+        const std::filesystem::path src_p = std::filesystem::absolute(file).lexically_normal();
+        if (out_given && paths_alias(std::filesystem::absolute(out).lexically_normal(), src_p)) {
+            bad = std::format("output '{}' would overwrite the source", out);
+        }
+        if (emit_source_given && paths_alias(std::filesystem::absolute(emit_source).lexically_normal(), src_p)) {
+            bad = std::format("--emit-source '{}' would overwrite the source", emit_source);
+        }
+        if (out_given && emit_source_given &&
+            paths_alias(std::filesystem::absolute(out).lexically_normal(), std::filesystem::absolute(emit_source).lexically_normal())) {
+            bad = "output and --emit-source share the same path";
+        }
+    }
+    if (!bad.empty()) {
+        if (json) {
+            jot_io::println("{}", JObj()
+                                      .add("schema", jstr("jot.specialize/1"))
+                                      .add("verdict", jstr("USAGE"))
+                                      .add("error", jstr(bad))
+                                      .str());
+        } else {
+            jot_io::println(stderr, "jot specialize: {}", bad);
+            print_usage(stderr);
+        }
+        return 1;
+    }
+
+    auto fail = [&](const std::string& why) {
+        if (json) {
+            jot_io::println("{}", JObj()
+                                      .add("schema", jstr("jot.specialize/1"))
+                                      .add("verdict", jstr("REJECTED"))
+                                      .add("source", jstr(file))
+                                      .add("error", jstr(why))
+                                      .str());
+        } else {
+            jot_io::println(stderr, "jot specialize: REJECTED: {}", why);
+        }
+        return 2;
+    };
+
+    // 1. Resolve target silicon profile (either --silicon-profile <host.json> or --probe)
+    std::string silicon_tag;
+    if (profile_given) {
+        auto prof_txt = ir_detail::read_source(profile_path);
+        if (!prof_txt) return fail(std::format("silicon_profile.read_failed: {}", prof_txt.error()));
+        auto tag = parse_silicon_profile_json(*prof_txt);
+        if (!tag) return fail(tag.error());
+        silicon_tag = *tag;
+    } else {
+        auto tag = probe_native_silicon_tag();
+        if (!tag) return fail(tag.error());
+        silicon_tag = *tag;
+    }
+    const size_t tpos = silicon_tag.rfind(":target=");
+    if (tpos == std::string::npos) return fail("silicon_profile.missing_target: profile tag has no target");
+    const std::string target = silicon_tag.substr(tpos + 8);
+    if (!lookup_silicon_target(target)) {
+        return fail(std::format("silicon_profile.invalid_target: unsupported target '{}'", target));
+    }
+
+    // 2. Load raw source & baseline IR; pin L0 @axiom digest
+    auto raw_src = read_file(file);
+    if (!raw_src) return fail(raw_src.error());
+    std::string src_lf = *raw_src;
+    std::erase(src_lf, '\r');
+    auto base_ir = load_jots_with_imports(file);
+    if (!base_ir) {
+        note_parse_error(base_ir.error(), file);
+        return fail(std::format("parse error: {}", base_ir.error().str()));
+    }
+    if (is_gpu_native_unit(*base_ir)) {
+        return fail("specialize.gpu_native_unit: gpu.block(...) units are not x86-64 CPU units");
+    }
+    const Digest base_axiom = compute_axiom_digest(*base_ir);
+
+    // 3. Rewrite disposable @silicon[<old>] -> @silicon[<target>] in source text
+    const size_t s_pos = src_lf.find("@silicon[");
+    if (s_pos == std::string::npos) return fail("specialize.no_silicon_block: unit has no @silicon[...] directive");
+    const size_t s_end = src_lf.find(']', s_pos + 9);
+    if (s_end == std::string::npos) return fail("specialize.malformed_silicon: missing ']' in @silicon[...]");
+    const std::string source_target = src_lf.substr(s_pos + 9, s_end - (s_pos + 9));
+    std::string rewritten = src_lf.substr(0, s_pos + 9) + target + src_lf.substr(s_end);
+
+    // 4. Re-parse rewritten source, resolve imports, and verify L0 @axiom invariance
+    auto spec_parsed = parse_jots(rewritten);
+    if (!spec_parsed) {
+        note_parse_error(spec_parsed.error(), file);
+        return fail(std::format("specialize.parse_error: {}", spec_parsed.error().str()));
+    }
+    auto spec_ir = resolve_imports(std::move(*spec_parsed), file);
+    if (!spec_ir) {
+        note_parse_error(spec_ir.error(), file);
+        return fail(std::format("specialize.import_error: {}", spec_ir.error().str()));
+    }
+    const Digest spec_axiom = compute_axiom_digest(*spec_ir);
+    if (spec_axiom != base_axiom) {
+        return fail(std::format("specialize.axiom_drift: L0 @axiom digest changed ({} != {})",
+                                to_hex(spec_axiom).substr(0, 16), to_hex(base_axiom).substr(0, 16)));
+    }
+
+    // 5. Full zero-trust verification: verify_ir + compile + JOT-CERT/6 + JOT-HYBRID/8
+    auto first_diag = [](const std::vector<Diagnostic>& d) {
+        return d.empty() ? std::string("no diagnostic") : std::format("{} {}: {}", d.front().code, d.front().where, d.front().message);
+    };
+    Pipeline P0;
+    P0.path = file;
+    P0.ir = std::move(*spec_ir);
+    P0.canonical = format_jots(P0.ir);
+    P0.jotb = serialize_jotb(P0.ir);
+    P0.merkle = merkle_root(P0.ir);
+    P0.irc = verify_ir(P0.ir);
+    auto P_res = finish_pipeline(std::move(P0), file, false);
+    if (!P_res) return fail(P_res.error());
+    Pipeline& P = *P_res;
+    if (!P.irc.ok) return fail("verify_ir rejected specialized IR: " + first_diag(P.irc.diagnostics));
+    if (!P.cert.verified) return fail(std::format("Minimal TCB ({}) rejected specialized code: {}", kCertSchema, first_diag(P.cert.diagnostics)));
+    if (!P.provenance_ok) return fail("encoder Silicon Provenance Map disagrees with TCB instruction boundaries");
+    const HybridRun H = run_hybrid(P, copt);
+    if (!H.rep.verified) return fail(std::format("3-tier hybrid verifier ({}) verdict {}", hybrid_schema_tag(), H.rep.verdict()));
+
+    // 6. Emit rewritten source and/or verified binary atomically
+    std::vector<std::pair<std::filesystem::path, std::string>> files;
+    if (emit_source_given) {
+        files.emplace_back(emit_source, rewritten);
+    }
+    uint64_t out_bytes = 0;
+    if (out_given) {
+        aot::EmitInput in = aot_input_x86(P, true);
+        in.silicon_profile = silicon_tag;
+        auto bin = aot::emit_binary(in, *fmt);
+        if (!bin) return fail(bin.error());
+        out_bytes = uint64_t(bin->bytes.size());
+        files.emplace_back(out, std::string(bin->bytes.begin(), bin->bytes.end()));
+    }
+    if (auto w = write_files_atomically(files, out_given && aot::is_exe(*fmt)); !w) return fail(w.error());
+
+    const std::string axiom_hex = to_hex(spec_axiom);
+    const std::string code_hex = to_hex(P.cert.sha256_code);
+    if (json) {
+        jot_io::println("{}", JObj()
+                                  .add("schema", jstr("jot.specialize/1"))
+                                  .add("verdict", jstr("VERIFIED"))
+                                  .add("source", jstr(file))
+                                  .add("output", out_given ? jstr(out) : std::string("null"))
+                                  .add("format", out_given ? jstr(aot::format_name(*fmt)) : std::string("null"))
+                                  .add("emit_source", emit_source_given ? jstr(emit_source) : std::string("null"))
+                                  .add("source_target", jstr(source_target))
+                                  .add("target", jstr(target))
+                                  .add("silicon_profile", jstr(silicon_tag))
+                                  .add("axiom_digest", jstr(axiom_hex))
+                                  .add("axiom_preserved", "true")
+                                  .add("verified", "true")
+                                  .add("cert_schema", jstr(kCertSchema))
+                                  .add("hybrid_schema", jstr(hybrid_schema_tag()))
+                                  .add("sha256_code", jstr(code_hex))
+                                  .add("code_bytes", jnum(uint64_t(P.kernel.code.size())))
+                                  .add("output_bytes", jnum(out_bytes))
+                                  .str());
+        return 0;
+    }
+    jot_io::println("jot specialize {}  (jot.specialize/1)", file);
+    jot_io::println("  [target]    {} -> {}", source_target, target);
+    jot_io::println("  [silicon]   {}", silicon_tag);
+    jot_io::println("  [axiom]     {}  (L0 preserved)", axiom_hex);
+    jot_io::println("  [verify]    verify_ir VERIFIED | {} VERIFIED ({} insts) | {} VERIFIED{}",
+                    kCertSchema, P.cert.inst_count, hybrid_schema_tag(), H.hit ? " (proof cache hit)" : "");
+    if (emit_source_given) jot_io::println("  [source]    {}  ({} B)", emit_source, rewritten.size());
+    if (out_given) jot_io::println("  [emit]      {} -> {}  ({} B, code {} B)", aot::format_name(*fmt), out, out_bytes, P.kernel.code.size());
+    jot_io::println("RESULT: VERIFIED  ({} -> {})", source_target, target);
+    return 0;
+}
+
 std::filesystem::path find_examples() {
     namespace fs = std::filesystem;
     if (fs::exists(fs::path("examples") / "dot_f32.jots")) return "examples";
@@ -2910,6 +3144,7 @@ int main(int argc, char** argv) {
         if (!bad_opt && !args.empty() && args[0] == "view") return cmd_view(args, json);
         if (!bad_opt && !args.empty() && args[0] == "run") return cmd_run(args, json, copt);
         if (!bad_opt && !args.empty() && args[0] == "build") return cmd_build(args, json, copt);
+        if (!bad_opt && !args.empty() && args[0] == "specialize") return cmd_specialize(args, json, copt);
         if (args.size() == 1 && args[0] == "probe") return cmd_probe(json);
         if (!bad_opt && !args.empty() && args[0] == "morph") return cmd_morph(args, json);
         if (!args.empty() && args[0] == "bench" && std::find(args.begin(), args.end(), std::string("--io-ring")) != args.end()) {

@@ -10,7 +10,7 @@
 
 **jot** は、**AI（LLM・プログラム合成エージェント）による生成・最適化・自動修復に適した設計**を採る **4 層合成言語および自己ホスト・ネイティブツールチェーン** です。仕様契約（`L0 @axiom`）と低レベル最適化（`L1 @topology` → `L2 @wave` → `L3 @silicon`）を明確に分離し、生成された機械語を独立した極小検証器（Minimal TCB）で監査します。
 
-外部のコンパイラ基盤（LLVM など）や外部リンカに依存せず、**x86-64 AVX2**・**ARM64 NEON**・**RISC-V 64（`RV64GC` + `RVV 1.0`）**・**NVIDIA PTX**・**Vulkan SPIR-V 1.3**・**WebAssembly 1.0** へ直接出力します。C / C++ / Rust / Fortran や GCC / Clang といった成熟した汎用エコシステムを置き換えるのではなく、**表現範囲と IR を意図的に絞ることで「AI にとって生成・修正しやすい正規化表現」「機械語レベルの独立検証」「軽量な自己ホスト」を両立させる**という別の設計点を探求しています。
+外部のコンパイラ基盤（LLVM など）や外部リンカに依存せず、**x86-64 AVX2 / AVX-512F**・**ARM64 NEON**・**RISC-V 64（`RV64GC` + `RVV 1.0`）**・**NVIDIA PTX**・**Vulkan SPIR-V 1.3**・**WebAssembly 1.0** へ直接出力します。C / C++ / Rust / Fortran や GCC / Clang といった成熟した汎用エコシステムを置き換えるのではなく、**表現範囲と IR を意図的に絞ることで「AI にとって生成・修正しやすい正規化表現」「機械語レベルの独立検証」「軽量な自己ホスト」を両立させる**という別の設計点を探求しています。
 
 ---
 
@@ -104,10 +104,11 @@
 | **3 段自己ホスト不動点** | `SHA-256(jotc2) == SHA-256(jotc3)` | Windows (`pe-exe`)・Linux (`elf-exe` 静的 PIE) クロス OS バイト一致 |
 | **純粋 `.jots` ツールチェーン** | **22 プログラム**（`stage1/jotc` + `tools/` 21 本） | 外部 libc / リンカなし、全 6 バックエンド（`x86-64`/`ARM64`/`RV64+RVV`/`PTX`/`SPIR-V 1.3`/`Wasm`）＋`jotlink`/`jotopt`/`jotmigrate`/`jotdesugar`/`jotprobe` を C++ 破棄後に全構築 |
 | **標準ライブラリ (`lib/`)** | **32 モジュール**（`@import "std/..."` 純粋 `.jots`） | 数学 (`1 ULP`)・**128-bit Eisel-Lemire `strconv` (`0 ULP`)**・**線形代数 (`linalg`)**・**FFT (`fft`)**・**定数時間文字列ビルダ (`strbuf`)**・暗号 (SHA-256/ChaCha20-Poly1305)・**TLS 1.3 + X.509 v3 PKI + HTTPS クライアント + ベアメタル通信 (`net_baremetal`)**・**Thompson NFA 正規表現 (`regex`)**・**CSV/TOML (`csv_toml`)**・**UTF-8 (`RFC 3629`)**・**B-Tree**・**ベクタフォント (`vfont`)**・**Bounded-Tick**・**ゼロ JS Text2D**・DEFLATE・PNG・JSON・HTTP・ECS・2D/Audio/UI |
-| **自動検証スイート** | **117 / 117 スイート**・**0 警告** | Win MSVC (`/W4 /WX`)・Linux GCC 13/14 (`-Wall -Wextra -Werror`)、**14 スイート完全ゼロ C++ `jottest`**（76 項目）、`--review` 3,607 / 3,604 検査 |
+| **自動検証スイート** | **118 / 118 スイート**・**0 警告** | Win MSVC (`/W4 /WX`)・Linux GCC 13/14 (`-Wall -Wextra -Werror`)、**14 スイート完全ゼロ C++ `jottest`**（76 項目）、`--review` 3,607 / 3,604 検査 |
 
 - **サンドボックス実行・説明性・記録再生**：`jot run --sandbox <dir>`、`jot run --record / --replay`（`JOT-TRACE/1`）、`jot view --explain [--json]`、`.jotmap`（PC → `file:line` 帰属）を備えています。
-- **検証済み動的再構成（`jot morph`）**：固定 `L0 @axiom` のもとでワークロード特性に応じて特化 AVX2 カーネルをバックグラウンド再合成 → 独立検証 → `RW→RX` 封印 → 原子ホットスワップを行います（不正候補 5/5 をライブ拒否）。
+- **ホストシリコン特化・段階 AVX-512F・現地再合成（`jot probe` / `jot specialize`）**：6 種の正規 `@silicon[...]` ターゲット（`avx2_generic`, `avx2_golden_cove`, `avx2_zen4`, `avx512_generic`, `avx512_spr`, `avx512_zen5`）が `unroll(auto)`・`code.dsb_align(auto)` および段階 512-bit AVX-512F EVEX 浮動小数点生成（`v<16,f32>`, `v<8,f64>`, `JOT-EVEX512F/1`；`avx2_*` ターゲットでは EVEX を厳格拒否維持）を制御します。`jot specialize <unit.jots> --probe --verify -o <out>` で `JOT-AXIOM/1` 不変を保証したままホスト向けに数秒で再合成・機械語検証を完結できます。
+- **検証済み動的再構成（`jot morph`）**：固定 `L0 @axiom` のもとでワークロード特性に応じて特化 AVX2 カーネルをバックグラウンド再合成 → 独立検証 → `RW→RX` 封印 → 原子ホットスワップを行います（`jot morph --bench` で不正候補 5/5 をライブ拒否、`jot morph --swap base.jots cand.jots` で任意ユニット換装対応）。
 - **ベアメタル ELF64 マイクロカーネル（`examples/jot_os_kernel.jots`〜`v10.jots`）**：外部リンカ・GRUB なしで QEMU x86-64 上で実機起動する検証済み ELF64 マイクロカーネル群。厳格 W^X ページング、PIT 割込、マルチプロセス Ring-3 `iretq`/`syscall`/`sysret` IPC、PS/2 i8042 ハードウェア入力（`cap.hal_input_poll`）、実 VirtIO-blk DMA＋マルチファイル B-Tree Merkle-FS（`JOTV10FS`）＆シェル／エディタ永続化、実 VirtIO-net DMA＋ライブ RFC 1035 UDP DNS＋RFC 8446 TLS 1.3 HTTPS（`lib/net_baremetal.jots`）、およびゼロ JS AA ベクタフォント 2D デスクトップ → Bochs VBE VRAM 転送を単一カーネル（`jot OS v10`, `81 KB`, `proof.zero_alloc()`）で実証済み。
 - **スタンドアロン ゼロ libc ネイティブデスクトップ GUI ＆ 音声 AOT（`examples/app_standalone_desktop.jots`）**：`@cap.grant(win)` を使う純粋 `.jots` アプリを、ブラウザ・JS・`jot run` ホスト・libc なしの単独 `pe-exe`（Win32 GDI + WaveOut）/ `elf-exe`（Linux FB/Audio）へ直接 AOT コンパイル。
 - **汎用純粋 `.jots` GPU `@wave` ロワリング（`tools/jotc_spirv.jots` + `tools/jotc_ptx.jots`）**：任意の未知 1D `@wave` カーネルから `JOT-SPIRV-CERT/1` 認定 SPIR-V 1.3 および `JOT-PTX-CERT/1` 認定 PTX を直接生成し、CPU / SPIR-V / PTX の 3 系統 0-ULP ビット完全一致を実証。
@@ -152,16 +153,17 @@ bash scripts/build_os_web.sh --tools-dir bin/pure --out-dir bin/web
 # 1. Stage 0 リファレンスビルド（/W4 /WX・警告 0）
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 
-# 2. 敵対的テストスイート（115 スイート、--suite <N> で個別実行可）
+# 2. 敵対的テストスイート（118 スイート、--suite <N> で個別実行可）
 .\bin\jot_tests.exe
 
 # 3. 最小 C++ ジェネシス種からの完全脱 C++ ブートストラップ（22 純粋 .jots プログラム + 14 自走テスト）
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap_pure.ps1 -OutDir bin\pure
 
-# 4. 検証・監査ビュー・シリコン自動プローブ・サンドボックス実行・ゼロリンカ AOT ビルドの例
+# 4. 検証・監査ビュー・シリコン自動プローブ・現地特化・サンドボックス実行・ゼロリンカ AOT ビルドの例
 .\bin\jot.exe verify stage1\jotc.jots
 .\bin\jot.exe view kernels\rt_pid_control_f32.jots --explain
 .\bin\jot.exe probe --json
+.\bin\jot.exe specialize examples\dot_f32.jots --probe --verify --format dll -o dot_local.dll --json
 .\bin\jot.exe run examples\cap_stdio_clock_report.jots --allow stdio,clock --sandbox .\work --record run.jotlog
 .\bin\jot.exe run --replay run.jotlog
 .\bin\jot.exe build examples\cli_file_hash.jots --format pe-exe -o jothash.exe --emit-map
@@ -192,7 +194,7 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 | `os/` & `web/` | ブラウザ版 `jot OS` の純粋 `.jots` カーネル・自律最適化器・Web Shield およびモジュラーゼロ CDN フロントエンド |
 | `examples/` | ゼロ libc 実行アプリ（`app_standalone_desktop`, `app_standalone_bf16_mmap`, `cli_async_io_ring_fixed` 含む）・TLS 1.3 PKI HTTPS クライアント・B-Tree/ベクタフォント＆Bounded-Tick アプリ・ベアメタル QEMU マイクロカーネル（`jot_os_kernel`〜`v10`） |
 | `stdlib/` | C++ ホスト連携向け検証済みコンテナ・アルゴリズム（`Vec`, `RingBuf`, `HashMap`, Sort, UTF-8） |
-| `tests/` | モジュラー 3-TU 並列敵対的検証スイート（`jot_adversarial_tests.cpp` + `jot_tests_phase5.cpp` + `jot_tests_phase7.cpp` + `jot_test_helpers.hpp`, 115 スイート + `--review` 全検査） |
+| `tests/` | モジュラー 3-TU 並列敵対的検証スイート（`jot_adversarial_tests.cpp` + `jot_tests_phase5.cpp` + `jot_tests_phase7.cpp` + `jot_test_helpers.hpp`, 118 スイート + `--review` 全検査） |
 | `scripts/` | Windows / Linux ビルド、3 段ブートストラップ、脱 C++ ブートストラップ、Wasm OS ビルド、衛生検査 |
 | `docs/` | 設計書・ベンチマーク総括レポート・フェーズ別仕様・図版アセット |
 
@@ -205,7 +207,7 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 - **汎用アプリケーション開発**：人間向けの表現力・エコシステム・パッケージ管理・IDE 統合の面では、C / C++ / Rust などの既存汎用言語が適しています。`jot` は検証可能な計算核、サンドボックス実行、AI 合成の受け皿としての明確な契約境界を重視しています。
 - **GPU 混合精度・Tensor Core**：`JOT-PTX-CERT/1` およびワープエミュレータは IEEE-754 FP16/BF16、Ampere+ `cp.async`、Tensor Core `mma.sync.aligned.m16n8k16.row.col.f32.{f16,bf16}` を検証・実行可能（実機 NVIDIA RTX 4070 Ti SUPER Tensor Core とビット一致検証済み）ですが、高水準 `.jots` からの自動 Tensor Core ローワリングは今後の拡張領域です。
 - **ネットワーク・非同期 I/O**：ゼロ libc の TCP/UDP、ノンブロッキング `cap.net_poll`（`poll`/`WSAPoll`）、HTTP/1.1、純粋 `.jots` 製 RFC 7748 X25519 + フル RFC 8446 TLS 1.3 クライアント（`TLS_CHACHA20_POLY1305_SHA256`）、純粋 `.jots` **RFC 5280 X.509 v3 PKI ルート CA 証明書チェーン完全検証**（`examples/cli_tls13_pki_client.jots`）、**ベアメタル `jot OS v7`（`examples/jot_os_kernel_v7.jots`, `57,504 B`, `proof.zero_alloc()`）による実機 QEMU VirtIO-net DMA → ARP → RFC 793 TCP → RFC 8446 TLS 1.3 → OpenSSL 3 HTTPS 200 OK 通信**、および **固定バッファ ゼロコピー登録対応カーネル非同期 I/O リング（`cap.io_ring_*`）**（Linux 生システムコール `425`/`426`/`427` `IORING_REGISTER_BUFFERS` + `IORING_OP_{READ,WRITE}_FIXED` ＆ Windows **`IOCP`** 事前ピン留めスロット、`examples/cli_async_io_ring_fixed.jots` ＆ `jot bench --io-ring` で実機検証済み）を備えています。カーネル SQPOLL スレッド常駐ポーリングは今後の拡張余地です。
-- **対応アーキテクチャ**：ゼロ LLVM ネイティブ出力は **x86-64 AVX2**・**ARM64 NEON**・**RISC-V 64（`RV64GC + RVV 1.0`、`JOT-RV64-CERT/1` ＆ `EM_RISCV` ELF64）**・**NVIDIA PTX**・**Vulkan SPIR-V 1.3**・**WebAssembly 1.0** の **6 アーキテクチャ**に対応しています。
+- **対応アーキテクチャ**：ゼロ LLVM ネイティブ出力は **x86-64 AVX2 / AVX-512F**・**ARM64 NEON**・**RISC-V 64（`RV64GC + RVV 1.0`、`JOT-RV64-CERT/1` ＆ `EM_RISCV` ELF64）**・**NVIDIA PTX**・**Vulkan SPIR-V 1.3**・**WebAssembly 1.0** の **6 アーキテクチャ**に対応しています。
 
 ### Stage 0 / Stage 1・OS 別対応ケイパビリティ一覧
 

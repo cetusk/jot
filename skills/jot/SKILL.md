@@ -10,7 +10,7 @@ description: Author, verify, optimize, and debug .jots programs, L0-L3 contracts
 - **L0 `@axiom`**: Mathematical signature, floating-point mode (`strict_ieee` / `bounded_reassoc`), region disjointness, alignment, size, `proof.zero_alloc()`, `proof.wcet_cycles(N)`, and `ensures` contracts.
 - **L1 `@topology`**: Cache residency, contiguous layout, P-core pinning, or GPU launch geometry (`gpu.block`, `gpu.grid`, `gpu.shared`).
 - **L2 `@wave`**: Explicit SSA computation (`wave.for`, `wave.while`, `wave.if`/`wave.else`, `wave.switch`, checked divisions, SIMD vectors, capability calls) with inline `proof.terminates` and `proof.affine_bounds` / `proof.bounds` witnesses.
-- **L3 `@silicon[target]`**: Target ISA (`x86_64.avx2_golden_cove` or `nvidia.ptx_sm75`), register/ABI contract, spill frame, acyclic call graph bounds, `uop.lower(wave_ssa)`, and `proof.hazard_free(...)`.
+- **L3 `@silicon[target]`**: Target ISA (`x86_64.avx2_generic`, `x86_64.avx2_golden_cove`, `x86_64.avx2_zen4`, `x86_64.avx512_generic`, `x86_64.avx512_spr`, `x86_64.avx512_zen5`, or `nvidia.ptx_sm75..sm89`), register/ABI contract, spill frame, acyclic call graph bounds, `code.dsb_align(32|64|auto)`, `uop.lower(wave_ssa)`, and `proof.hazard_free(...)` (`no_evex` on `avx2_*` targets; `evex_avx512f` opt-in on `avx512_*` targets).
 
 The compiler is untrusted: every emitted binary is independently re-verified from its raw machine-code bytes by a Minimal TCB (`JOT-CERT/6`, `JOT-S1-CERT/1`, `JOT-ARM64-CERT/2`, `JOT-PTX-CERT/1`) and, on Stage 0, the 3-tier hybrid verifier (`JOT-HYBRID/8`).
 
@@ -28,7 +28,10 @@ The compiler is untrusted: every emitted binary is independently re-verified fro
 | Supervised capability run | `jot run file.jots --allow <caps> [--timeout-ms N] [--json]` |
 | Deterministic record / replay | `jot run file.jots ... --record t.jotlog`, then `jot run --replay t.jotlog [file.jots]` (`JOT-TRACE/1`; exit 8 when the replay diverges; a log path that names an input of the run is refused) |
 | PC-to-line sidecar | `jot build file.jots ... --emit-map` writes `<out>.jotmap` (`JOT-MAP/1`, outside the image) |
-| Standalone AOT build (zero linker) | `jot build file.jots --format pe-exe\|elf-exe\|dll\|elf-so\|elf-obj\|coff\|ptx -o out` |
+| Standalone AOT build (zero linker) | `jot build file.jots --format pe-exe\|elf-exe\|dll\|elf-so\|elf-obj\|coff\|ptx [--cpu portable\|native] [--silicon-profile host.json] -o out` |
+| Host silicon probe (`jot.silicon_probe/1`) | `jot probe [--json]` |
+| Local host specialization (`jot.specialize/1`) | `jot specialize file.jots [--probe \| --silicon-profile host.json] [--verify] [--format dll\|elf-so\|pe-exe\|elf-exe] [-o out] [--emit-source out.jots] [--json]` |
+| General-purpose certified live swap (`jot.morph.swap/1`) | `jot morph --swap base.jots cand.jots [--json]` |
 | Confine a standalone executable (`ExePolicy` in `.rodata`) | `jot build file.jots --format pe-exe\|elf-exe --sandbox <root> --net-loopback-only --env-allow A,B --max-parallel-threads N -o out` |
 | Stage 1 standalone build | `jotc file.jots out pe-exe\|elf-exe\|dll\|elf-so` |
 
@@ -86,10 +89,10 @@ Top-level directives appear in canonical order: `@import` → `@module` → `@un
 
 ## Core `.jots` Syntax & Contract Rules
 
-- **Explicit SSA & types**: Every value is `%name:Type = op(...)`. Built-in types: `bool`, `i8..i64`, `u8..u64`, `f32`, `f64`, `v<8,f32>`, `v<4,f64>`, `v<8,i32|u32>`, `v<4,i64|u64>`, `mask<8>`, `mask<4>`, `region<T,N>`, `region_mut<T,N>`, `local_mut<T,N>`.
+- **Explicit SSA & types**: Every value is `%name:Type = op(...)`. Built-in types: `bool`, `i8..i64`, `u8..u64`, `f32`, `f64`, `v<8,f32>`, `v<4,f64>`, `v<8,i32|u32>`, `v<4,i64|u64>`, `v<16,f32>` & `v<8,f64>` (AVX-512F targets with `evex_avx512f` only; rejected as `ir.avx512_forbidden` on `avx2_*`), `mask<8>`, `mask<4>`, `region<T,N>`, `region_mut<T,N>`, `local_mut<T,N>`.
 - **Explicit casts only**: `cast.sext<T>`, `cast.zext<T>`, `cast.trunc<T>`, `cast.u64_to_f64`, `cast.i64_to_f64`, `cast.i32_to_f32`, `cast.u32_to_f32`, `cast.f64_to_u64_trunc`, `cast.f64_to_i64_trunc`, `cast.f32_to_i32_trunc`, `cast.f32_to_f64`, `cast.f64_to_f32`, `cast.f32_to_f16`, `cast.f16_to_f32`, `cast.f32_to_bf16`, `cast.bf16_to_f32` (branchless IEEE-754 RNE, `u16` storage), `cast.bitcast_f32_to_u32`, `cast.bitcast_u32_to_f32`, `cast.bitcast_f64_to_u64`, `cast.bitcast_u64_to_f64`, `cast.v8f32_to_v8i32_trunc`, `cast.v8i32_to_v8f32`.
 - **Loops & termination**:
-  - `wave.for %i = lo to hi step S [unroll(U)] [iter(%acc = %init) -> (%out)]` requires leading `proof.terminates(steps = ...)` and `proof.affine_bounds(...)` for indexed accesses.
+  - `wave.for %i = lo to hi step S [unroll(U|auto)] [iter(%acc = %init) -> (%out)]` requires leading `proof.terminates(steps = ...)` and `proof.affine_bounds(...)` for indexed accesses. `unroll(auto)` selects the target's FMA accumulator unroll factor (`2`/`4`/`8`) from `@silicon[...]`.
   - `wave.while iter(...) -> (...)` requires leading `proof.terminates(max_steps = K)` (`K` from 1 to `2^40`, a `u64` parameter, or a parameter `+` / `*` a constant), `wave.cond(%go)`, and `wave.yield(...)`.
 - **Bounds of indices (`%i < Len`)**: write `proof.bounds(%i < Len)`, or let one of these guards prove it (no statement needed):
   - the then-block of `wave.if (%c)` and the body behind `wave.cond(%c)`, with `%c:bool = cmp.lt(%i, Len)`;

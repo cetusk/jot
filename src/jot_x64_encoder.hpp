@@ -179,7 +179,7 @@ public:
 
     // --- encoding primitives ----------------------------------------------------------
     // ModRM + SIB + displacement for `reg` (3 low bits used) and an r/m operand.
-    void modrm(uint8_t reg, const x64::RM& rm) {
+    void modrm(uint8_t reg, const x64::RM& rm, int32_t disp8_scale = 1) {
         const uint8_t r3 = uint8_t((reg & 7u) << 3);
         if (!rm.is_mem) {
             u8(uint8_t(0xC0 | r3 | (rm.reg & 7u)));
@@ -189,7 +189,16 @@ public:
         const uint8_t base = m.base & 7u;
         const bool need_sib = m.index >= 0 || base == 4;
         uint8_t mod = 0;
-        if (m.disp != 0 || base == 5) mod = (m.disp >= -128 && m.disp <= 127) ? 1 : 2;
+        int32_t d8 = 0;
+        if (m.disp != 0 || base == 5) {
+            if (disp8_scale > 0 && (m.disp % disp8_scale) == 0 && (m.disp / disp8_scale) >= -128 &&
+                (m.disp / disp8_scale) <= 127) {
+                mod = 1;
+                d8 = m.disp / disp8_scale;
+            } else {
+                mod = 2;
+            }
+        }
         if (need_sib) {
             u8(uint8_t((mod << 6) | r3 | 4u));
             uint8_t ss = 0;
@@ -206,7 +215,7 @@ public:
         } else {
             u8(uint8_t((mod << 6) | r3 | base));
         }
-        if (mod == 1) u8(uint8_t(int8_t(m.disp)));
+        if (mod == 1) u8(uint8_t(int8_t(d8)));
         if (mod == 2) u32(uint32_t(m.disp));
     }
 
@@ -270,6 +279,32 @@ public:
         }
         u8(opcode);
         modrm(reg, rm);
+        if (imm) u8(*imm);
+    }
+
+    // v0.5.4 (M-3): Audited AVX-512F 512-bit EVEX instruction (ZMM0..ZMM15, unmasked k0, no SAE/broadcast).
+    // P0: [R X B R'=1 0 0 mm(1:0)], P1: [W vvvv(3:0) 1 pp(1:0)], P2: 0x48 (z=0, L'L=10 [512b], b=0, V'=1, aaa=000).
+    static int32_t evex_disp8_scale(uint8_t map, uint8_t pp, bool w, uint8_t opcode) noexcept {
+        if (map == 2 && pp == 1 && opcode == 0x18 && !w) return 4;   // vbroadcastss zmm, m32 (Tuple1 Scalar 32b)
+        if (map == 2 && pp == 1 && opcode == 0x19 && w) return 8;    // vbroadcastsd zmm, m64 (Tuple1 Scalar 64b)
+        if (map == 3 && pp == 1 && opcode == 0x1B && w) return 32;   // vextractf64x4 m256, zmm, imm8 (Tuple4)
+        return 64;                                                    // Full Vector (512b)
+    }
+
+    void evex(uint8_t map, uint8_t pp, bool w, uint8_t opcode, uint8_t reg, uint8_t vvvv, const x64::RM& rm,
+              std::optional<uint8_t> imm = std::nullopt) {
+        if (reg >= 16 || vvvv >= 16 || (!rm.is_mem && rm.reg >= 16)) {
+            throw std::logic_error("EVEX subset restricts registers to zmm0..zmm15");
+        }
+        const uint8_t R = (reg >> 3) & 1u;
+        const uint8_t X = (rm.is_mem && rm.mem.index >= 0) ? uint8_t((rm.mem.index >> 3) & 1) : uint8_t(0);
+        const uint8_t B = rm.is_mem ? uint8_t((rm.mem.base >> 3) & 1u) : uint8_t((rm.reg >> 3) & 1u);
+        u8(0x62);
+        u8(uint8_t(((R ^ 1u) << 7) | ((X ^ 1u) << 6) | ((B ^ 1u) << 5) | 0x10u | (map & 3u)));
+        u8(uint8_t((w ? 0x80u : 0u) | (((~vvvv) & 15u) << 3) | 0x04u | (pp & 3u)));
+        u8(0x48);  // z=0, L'L=10 (512-bit ZMM), b=0, V'=1, aaa=000
+        u8(opcode);
+        modrm(reg, rm, evex_disp8_scale(map, pp, w, opcode));
         if (imm) u8(*imm);
     }
 
@@ -815,6 +850,73 @@ public:
         b_.inst(std::format("vfmadd231sd xmm{}, xmm{}, {}", acc, a, rm_text_w(src3, false, "qword")));
         b_.vex(2, 1, true, false, 0xB9, acc, a, src3);
     }
+
+    // ---- v0.5.4 (M-3): AVX-512F 512-bit ZMM emitters (EVEX, zmm0..zmm15, unmasked) ------
+    static std::string zname(uint8_t r) { return std::format("zmm{}", r); }
+    static std::string rm_text_z(const RM& r) { return r.is_mem ? x64::mem_text(r.mem) : zname(r.reg); }
+
+    void vmovups_load_z(uint8_t d, Mem m) {
+        b_.inst(std::format("vmovups {}, {}", zname(d), x64::mem_text(m)));
+        b_.evex(1, 0, false, 0x10, d, 0, RM::m(m));
+    }
+    void vmovups_store_z(Mem m, uint8_t s) {
+        b_.inst(std::format("vmovups {}, {}", x64::mem_text(m), zname(s)));
+        b_.evex(1, 0, false, 0x11, s, 0, RM::m(m));
+    }
+    void vmovupd_load_z(uint8_t d, Mem m) {
+        b_.inst(std::format("vmovupd {}, {}", zname(d), x64::mem_text(m)));
+        b_.evex(1, 1, true, 0x10, d, 0, RM::m(m));
+    }
+    void vmovupd_store_z(Mem m, uint8_t s) {
+        b_.inst(std::format("vmovupd {}, {}", x64::mem_text(m), zname(s)));
+        b_.evex(1, 1, true, 0x11, s, 0, RM::m(m));
+    }
+    void vmovaps_rr_z(uint8_t d, uint8_t s) {
+        b_.inst(std::format("vmovaps {}, {}", zname(d), zname(s)));
+        b_.evex(1, 0, false, 0x28, d, 0, RM::r(s));
+    }
+    void vpxord_zero_z(uint8_t d) {
+        b_.inst(std::format("vpxord {}, {}, {}", zname(d), zname(d), zname(d)));
+        b_.evex(1, 1, false, 0xEF, d, d, RM::r(d));
+    }
+    void vbroadcastss_z(uint8_t d, RM src) {
+        b_.inst(std::format("vbroadcastss {}, {}", zname(d), src.is_mem ? "dword " + x64::mem_text(src.mem) : x64::vname(src.reg, false)));
+        b_.evex(2, 1, false, 0x18, d, 0, src);
+    }
+    void vbroadcastsd_z(uint8_t d, RM src) {
+        b_.inst(std::format("vbroadcastsd {}, {}", zname(d), src.is_mem ? "qword " + x64::mem_text(src.mem) : x64::vname(src.reg, false)));
+        b_.evex(2, 1, true, 0x19, d, 0, src);
+    }
+    void vps_op_z(const char* name, uint8_t opcode, uint8_t d, uint8_t a, RM c) {
+        b_.inst(std::format("{} {}, {}, {}", name, zname(d), zname(a), rm_text_z(c)));
+        b_.evex(1, 0, false, opcode, d, a, c);
+    }
+    void vpd_op_z(const char* name, uint8_t opcode, uint8_t d, uint8_t a, RM c) {
+        b_.inst(std::format("{} {}, {}, {}", name, zname(d), zname(a), rm_text_z(c)));
+        b_.evex(1, 1, true, opcode, d, a, c);
+    }
+    void vsqrtps_z(uint8_t d, RM c) {
+        b_.inst(std::format("vsqrtps {}, {}", zname(d), rm_text_z(c)));
+        b_.evex(1, 0, false, 0x51, d, 0, c);
+    }
+    void vsqrtpd_z(uint8_t d, RM c) {
+        b_.inst(std::format("vsqrtpd {}, {}", zname(d), rm_text_z(c)));
+        b_.evex(1, 1, true, 0x51, d, 0, c);
+    }
+    void vfmadd231ps_z(uint8_t acc, uint8_t a, RM src3) {
+        b_.inst(std::format("vfmadd231ps {}, {}, {}", zname(acc), zname(a), rm_text_z(src3)));
+        b_.evex(2, 1, false, 0xB8, acc, a, src3);
+    }
+    void vfmadd231pd_z(uint8_t acc, uint8_t a, RM src3) {
+        b_.inst(std::format("vfmadd231pd {}, {}, {}", zname(acc), zname(a), rm_text_z(src3)));
+        b_.evex(2, 1, true, 0xB8, acc, a, src3);
+    }
+    void vextractf64x4(uint8_t dst_ymm, uint8_t src_zmm, uint8_t imm) {
+        b_.inst(std::format("vextractf64x4 ymm{}, {}, {}", dst_ymm, zname(src_zmm), imm));
+        b_.evex(3, 1, true, 0x1B, src_zmm, 0, RM::r(dst_ymm), imm);
+    }
+    void vmovups_load_rsp_z(uint8_t d, int32_t disp) { vmovups_load_z(d, rsp_mem(disp)); }
+    void vmovups_store_rsp_z(int32_t disp, uint8_t s) { vmovups_store_z(rsp_mem(disp), s); }
     void vfmadd231ss(uint8_t acc, uint8_t a, RM src3) {  // VEX.LIG.66.0F38.W0 B9
         b_.inst(std::format("vfmadd231ss xmm{}, xmm{}, {}", acc, a, rm_text_w(src3, false, "dword")));
         b_.vex(2, 1, false, false, 0xB9, acc, a, src3);

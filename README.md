@@ -10,7 +10,7 @@
 
 **jot** is a **4-layer synthesis language and self-hosted native toolchain designed for AI (LLMs and program-synthesis agents)** to generate, optimize, and repair low-level code safely. It separates hardware-agnostic contracts (`L0 @axiom`) from replaceable lowering layers (`L1 @topology` → `L2 @wave` → `L3 @silicon`), and audits emitted machine code with independent Minimal Trusted Computing Bases (TCBs).
 
-Without relying on LLVM or external linkers, `jot` emits directly to **x86-64 AVX2**, **ARM64 NEON**, **RISC-V 64 (`RV64GC` + `RVV 1.0`)**, **NVIDIA PTX**, **Vulkan SPIR-V 1.3**, and **WebAssembly 1.0**. Rather than replacing mature general-purpose ecosystems such as C, C++, Rust, Fortran, GCC, or Clang, `jot` explores a different point in the design space: intentionally narrowing language syntax and IR to combine **AI-friendly canonical representation**, **independent raw machine-code verification**, and a **lightweight self-hosted toolchain**.
+Without relying on LLVM or external linkers, `jot` emits directly to **x86-64 AVX2 / AVX-512F**, **ARM64 NEON**, **RISC-V 64 (`RV64GC` + `RVV 1.0`)**, **NVIDIA PTX**, **Vulkan SPIR-V 1.3**, and **WebAssembly 1.0**. Rather than replacing mature general-purpose ecosystems such as C, C++, Rust, Fortran, GCC, or Clang, `jot` explores a different point in the design space: intentionally narrowing language syntax and IR to combine **AI-friendly canonical representation**, **independent raw machine-code verification**, and a **lightweight self-hosted toolchain**.
 
 ---
 
@@ -104,10 +104,11 @@ To stress-test `jot` beyond single compute kernels, **Glaux v0.3.3** (~194k LOC 
 | **3-Stage Self-Hosting Fixed Point** | `SHA-256(jotc2) == SHA-256(jotc3)` | Bit-identical across Windows (`pe-exe`) and Linux (`elf-exe` static PIE) |
 | **Pure-`.jots` Toolchain** | **22 programs** (`stage1/jotc` + 21 `tools/`) | Zero libc / external linker; all 6 backends (`x86-64`, `ARM64`, `RV64+RVV`, `PTX`, `SPIR-V 1.3`, `Wasm 1.0`) + `jotlink`/`jotopt`/`jotmigrate`/`jotdesugar`/`jotprobe` built after discarding C++ |
 | **Standard Library (`lib/`)** | **32 modules** (`@import` pure `.jots`, `@import "std/..."`) | Math (`1 ULP`), **128-bit Eisel-Lemire `strconv` (`0 ULP`)**, **Linear Algebra (`linalg`)**, **FFT (`fft`)**, **Bounded String Builder (`strbuf`)**, Crypto (SHA-256/ChaCha20-Poly1305), **TLS 1.3 + X.509 v3 PKI + HTTPS Client + Bare-Metal Net (`net_baremetal`)**, **Thompson NFA Regex (`regex`)**, **CSV/TOML (`csv_toml`)**, **UTF-8 (`RFC 3629`)**, **B-Tree**, **Vector Font (`vfont`)**, **Bounded-Tick**, **Zero-JS Text2D**, DEFLATE, PNG, JSON, HTTP, ECS, 2D/Audio/UI |
-| **Verification Suites** | **117 / 117 suites** · **0 warnings** | MSVC (`/W4 /WX`) & GCC 13/14 (`-Wall -Wextra -Werror`); **14-suite zero-C++ `jottest`** (76 checks); `--review` 3,607 Win / 3,604 Linux checks |
+| **Verification Suites** | **118 / 118 suites** · **0 warnings** | MSVC (`/W4 /WX`) & GCC 13/14 (`-Wall -Wextra -Werror`); **14-suite zero-C++ `jottest`** (76 checks); `--review` 3,607 Win / 3,604 Linux checks |
 
 - **Sandboxing, Explainability, and Deterministic Replay**: `jot run --sandbox <dir>`, `jot run --record / --replay` (`JOT-TRACE/1`), `jot view --explain [--json]`, and `.jotmap` (PC → `file:line` fault attribution).
-- **Verified Live Binary Reconfiguration (`jot morph`)**: Re-synthesizes specialized AVX2 kernels in the background under a fixed `L0 @axiom`, runs full independent verification, seals `RW→RX`, and performs lock-free atomic hot-swaps (rejecting 5/5 injected sabotage cases live).
+- **Host Silicon Parameterization, Phased AVX-512F & Local Specialization (`jot probe` / `jot specialize`)**: Six canonical `@silicon[...]` targets (`avx2_generic`, `avx2_golden_cove`, `avx2_zen4`, `avx512_generic`, `avx512_spr`, `avx512_zen5`) drive `unroll(auto)`, `code.dsb_align(auto)`, and phased 512-bit AVX-512F EVEX FP lowering (`v<16,f32>`, `v<8,f64>`, `JOT-EVEX512F/1`; EVEX remains hard-rejected on all `avx2_*` targets). `jot specialize <unit.jots> --probe --verify -o <out>` pins the `JOT-AXIOM/1` digest, re-synthesizes `@silicon[...]` for the host CPU in seconds, and independently verifies the specialized binary.
+- **Verified Live Binary Reconfiguration (`jot morph`)**: Re-synthesizes specialized AVX2 kernels in the background under a fixed `L0 @axiom`, runs full independent verification, seals `RW→RX`, and performs lock-free atomic hot-swaps (`jot morph --bench` rejects 5/5 injected sabotage cases live; `jot morph --swap base.jots cand.jots` works on arbitrary user units).
 - **Bare-Metal ELF64 Microkernels (`examples/jot_os_kernel.jots` .. `v10.jots`)**: Zero-linker, zero-GRUB verified ELF64 microkernels booting live on QEMU x86-64 — strict 4 KiB W^X paging, PIT interrupts, multi-process Ring-3 `iretq`/`syscall`/`sysret` IPC, PS/2 i8042 hardware input (`cap.hal_input_poll`), VirtIO-blk DMA + multi-file B-Tree Merkle-FS (`JOTV10FS`) & shell/editor persistence, VirtIO-net DMA + live RFC 1035 UDP DNS + RFC 8446 TLS 1.3 HTTPS (`lib/net_baremetal.jots`), and zero-JS anti-aliased vector-font 2D desktop blitted to Bochs VBE LFB VRAM (`jot OS v10`, `81 KB`, `proof.zero_alloc()`).
 - **Standalone Zero-Libc Native Desktop GUI & Audio AOT (`examples/app_standalone_desktop.jots`)**: Pure-`.jots` `@cap.grant(win)` apps compile directly into self-contained zero-libc `pe-exe` (Win32 GDI + WaveOut) and `elf-exe` (Linux Framebuffer/Audio) binaries without `jot run`, libc, or browsers.
 - **Generic Pure-`.jots` GPU Lowering (`tools/jotc_spirv.jots` + `tools/jotc_ptx.jots`)**: Compiles arbitrary unseen 1D `@wave` `.jots` kernels into `JOT-SPIRV-CERT/1`-verified Vulkan SPIR-V 1.3 and `JOT-PTX-CERT/1`-verified PTX with 3-way 0-ULP CPU/SPIR-V/PTX parity.
@@ -152,16 +153,17 @@ One-command launchers (`scripts/run_os_demo.ps1` / `scripts/run_os_demo.sh`) and
 # 1. Stage 0 reference build (/W4 /WX, 0 warnings)
 powershell -ExecutionPolicy Bypass -File scripts\build.ps1
 
-# 2. Adversarial test suite (115 suites; use --suite <N> for a single suite)
+# 2. Adversarial test suite (118 suites; use --suite <N> for a single suite)
 .\bin\jot_tests.exe
 
 # 3. Zero-C++ bootstrap from minimal genesis seed (22 pure-.jots programs + 14 self-tests)
 powershell -ExecutionPolicy Bypass -File scripts\bootstrap_pure.ps1 -OutDir bin\pure
 
-# 4. Verify, explain, silicon probe, sandboxed record/replay, zero-linker AOT & live-morphing examples
+# 4. Verify, explain, silicon probe, specialize, sandboxed record/replay, zero-linker AOT & live-morphing examples
 .\bin\jot.exe verify stage1\jotc.jots
 .\bin\jot.exe view kernels\rt_pid_control_f32.jots --explain
 .\bin\jot.exe probe --json
+.\bin\jot.exe specialize examples\dot_f32.jots --probe --verify --format dll -o dot_local.dll --json
 .\bin\jot.exe run examples\cap_stdio_clock_report.jots --allow stdio,clock --sandbox .\work --record run.jotlog
 .\bin\jot.exe run --replay run.jotlog
 .\bin\jot.exe build examples\cli_file_hash.jots --format pe-exe -o jothash.exe --emit-map
@@ -192,7 +194,7 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 | `os/` & `web/` | Pure-`.jots` browser `jot OS` kernels, self-optimizer, Web Shield, and modular zero-CDN desktop frontend |
 | `examples/` | Standalone zero-libc CLI & native GUI/audio/mmap apps (`app_standalone_desktop`, `app_standalone_bf16_mmap`, `cli_async_io_ring_fixed`), TLS 1.3 PKI HTTPS client, B-Tree/Vector-Font & Bounded-Tick apps, and bare-metal QEMU microkernels (`jot_os_kernel`..`v10`) |
 | `stdlib/` | Verified containers & algorithms for C++ hosts (`Vec`, `RingBuf`, `HashMap`, Sort, UTF-8) |
-| `tests/` | Modular 3-TU parallel adversarial verification suite (`jot_adversarial_tests.cpp` + `jot_tests_phase5.cpp` + `jot_tests_phase7.cpp` + `jot_test_helpers.hpp`, 115 suites + `--review`) |
+| `tests/` | Modular 3-TU parallel adversarial verification suite (`jot_adversarial_tests.cpp` + `jot_tests_phase5.cpp` + `jot_tests_phase7.cpp` + `jot_test_helpers.hpp`, 118 suites + `--review`) |
 | `scripts/` | Dual-OS builds, 3-stage bootstrap, pure zero-C++ bootstrap, Wasm OS build, and hygiene checks |
 | `docs/` | Architecture notes, benchmark report, phase specifications, and visual assets |
 
@@ -205,7 +207,7 @@ CXX=g++-13 bash scripts/bootstrap_pure.sh --out-dir bin/pure
 - **General-purpose application development**: Established general-purpose languages (C, C++, Rust, etc.) remain better suited for broad human-written ecosystems, libraries, and IDE tooling. `jot` focuses on verifiable compute kernels, sandboxed execution, and explicit contract boundaries for AI-assisted synthesis.
 - **GPU mixed precision & Tensor Cores**: `JOT-PTX-CERT/1` and the warp emulator certify IEEE-754 FP16/BF16, Ampere+ `cp.async`, and Tensor Core `mma.sync.aligned.m16n8k16.row.col.f32.{f16,bf16}` (verified bit-identical on real NVIDIA RTX 4070 Ti SUPER Tensor Core hardware); automatic high-level `.jots` Tensor Core lowering is still an open research area.
 - **Networking & async I/O**: Zero-libc TCP/UDP, non-blocking `cap.net_poll` (`poll`/`WSAPoll`), HTTP/1.1, pure-`.jots` RFC 7748 X25519 + full RFC 8446 TLS 1.3 client handshake (`TLS_CHACHA20_POLY1305_SHA256`), full pure-`.jots` **RFC 5280 X.509 v3 PKI root-CA certificate chain validation** (`examples/cli_tls13_pki_client.jots`), **bare-metal `jot OS v7` (`examples/jot_os_kernel_v7.jots`, `57,504 B`, `proof.zero_alloc()`) live QEMU VirtIO-net DMA → ARP → RFC 793 TCP → RFC 8446 TLS 1.3 → HTTPS 200 OK against OpenSSL 3**, and zero-libc **kernel async I/O rings (`cap.io_ring_*`)** with **registered fixed-buffer zero-copy I/O** backed directly by Linux **`io_uring`** (raw syscalls `425`/`426`/`427` `IORING_REGISTER_BUFFERS` + `IORING_OP_{READ,WRITE}_FIXED`, zero `liburing`) and Windows **`IOCP`** (`CreateIoCompletionPort` + `ReOpenFile(..., FILE_FLAG_OVERLAPPED)` + pre-pinned slots, verified in `examples/cli_async_io_ring_fixed.jots` & `jot bench --io-ring`) are all implemented; kernel SQPOLL polling threads remain a future optimization.
-- **Target coverage**: Native zero-LLVM emission now covers **6 architectures**—**x86-64 AVX2**, **ARM64 NEON**, **RISC-V 64 (`RV64GC + RVV 1.0`, `JOT-RV64-CERT/1` + `EM_RISCV` ELF64)**, **NVIDIA PTX**, **Vulkan SPIR-V 1.3**, and **WebAssembly 1.0**.
+- **Target coverage**: Native zero-LLVM emission now covers **6 architectures**—**x86-64 AVX2 / AVX-512F**, **ARM64 NEON**, **RISC-V 64 (`RV64GC + RVV 1.0`, `JOT-RV64-CERT/1` + `EM_RISCV` ELF64)**, **NVIDIA PTX**, **Vulkan SPIR-V 1.3**, and **WebAssembly 1.0**.
 
 ### Stage 0 / Stage 1 OS Capability Matrix
 

@@ -204,7 +204,7 @@ inline std::optional<int> gpr_index(std::string_view t) {
 }
 
 inline std::optional<int> vec_index(std::string_view t) {
-    if ((t.starts_with("xmm") || t.starts_with("ymm")) && t.size() > 3) {
+    if ((t.starts_with("xmm") || t.starts_with("ymm") || t.starts_with("zmm")) && t.size() > 3) {
         if (auto n = parse_int(t.substr(3)); n && *n >= 0 && *n < 16) return int(*n);
     }
     return std::nullopt;
@@ -220,6 +220,7 @@ inline std::optional<int> vec_index(std::string_view t) {
 enum class Ty : uint8_t {
     U64, F32, VF32, VU32, Mask,  // Phase 1
     Bool, I8, I16, I32, I64, U8, U16, U32, F64, V4F64, V8I32, V4I64, V4U64, Mask4,  // Phase 2.1
+    V16F32, V8F64,  // v0.5.4 (M-3): AVX-512F 512-bit ZMM vectors
 };
 
 inline const char* ty_name(Ty t) {
@@ -243,6 +244,8 @@ inline const char* ty_name(Ty t) {
         case Ty::V4I64: return "v<4,i64>";
         case Ty::V4U64: return "v<4,u64>";
         case Ty::Mask4: return "mask<4>";
+        case Ty::V16F32: return "v<16,f32>";
+        case Ty::V8F64: return "v<8,f64>";
     }
     return "?";
 }
@@ -257,7 +260,8 @@ inline constexpr size_t kFnMaxParams = 12;
 inline constexpr int kFnArgGpr[kFnMaxParams] = {x64::RCX, x64::RDX, x64::R8,  x64::R9,  x64::R11, x64::RSI,
                                                 x64::RDI, x64::RBX, x64::R12, x64::R13, x64::R14, x64::R15};
 inline constexpr Ty kAllTys[] = {Ty::U64,  Ty::F32, Ty::VF32, Ty::VU32, Ty::Mask,  Ty::Bool,  Ty::I8,    Ty::I16,   Ty::I32,  Ty::I64,
-                                 Ty::U8,   Ty::U16, Ty::U32,  Ty::F64,  Ty::V4F64, Ty::V8I32, Ty::V4I64, Ty::V4U64, Ty::Mask4};
+                                 Ty::U8,   Ty::U16, Ty::U32,  Ty::F64,  Ty::V4F64, Ty::V8I32, Ty::V4I64, Ty::V4U64, Ty::Mask4,
+                                 Ty::V16F32, Ty::V8F64};
 
 inline std::optional<Ty> parse_ty(std::string_view s) {
     s = trim(s);
@@ -286,9 +290,10 @@ inline unsigned int_bits(Ty t) {
     }
 }
 inline bool is_fscalar(Ty t) { return t == Ty::F32 || t == Ty::F64; }
-inline bool is_fvec(Ty t) { return t == Ty::VF32 || t == Ty::V4F64; }
+inline bool is_zmm(Ty t) { return t == Ty::V16F32 || t == Ty::V8F64; }
+inline bool is_fvec(Ty t) { return t == Ty::VF32 || t == Ty::V4F64 || t == Ty::V16F32 || t == Ty::V8F64; }
 inline bool is_float(Ty t) { return is_fscalar(t) || is_fvec(t); }
-inline bool is_dbl(Ty t) { return t == Ty::F64 || t == Ty::V4F64; }
+inline bool is_dbl(Ty t) { return t == Ty::F64 || t == Ty::V4F64 || t == Ty::V8F64; }
 inline bool is_ivec(Ty t) { return t == Ty::VU32 || t == Ty::V8I32 || t == Ty::V4I64 || t == Ty::V4U64; }
 inline bool is_mask(Ty t) { return t == Ty::Mask || t == Ty::Mask4; }
 inline bool is_ymm(Ty t) { return is_fvec(t) || is_ivec(t) || is_mask(t); }
@@ -544,6 +549,10 @@ struct Program {
     std::string fp_text, size_text, writes_text, first_ensures, sig_text;
     AbiSpec abi;
     size_t dsb_align = 64;
+    // v0.5.4 (M-3): @silicon[...] parameterization
+    std::string silicon_target = "x86_64.avx2_golden_cove";
+    bool allow_evex = false;
+    uint32_t default_unroll = 4;
     // Phase 2.2 modules
     bool is_fn = false;        // @fn helper: arguments in registers, no KernelCtx / rodata
     int fn_index = 0;          // 0: entry @unit, i >= 1: the i-th @fn of the module
@@ -650,6 +659,9 @@ public:
         P.first_ensures = std::format("@fn {}: proof.stack_bound({})", f.name, f.stack_bound);
         P.sig_text = d->header;
         P.dsb_align = entry.dsb_align;
+        P.silicon_target = entry.silicon_target;
+        P.allow_evex = entry.allow_evex;
+        P.default_unroll = entry.default_unroll;
         P.granted_caps = entry.granted_caps;  // Phase 2.4: @cap.grant(...) is module-wide
         P.parallel_fns = entry.parallel_fns;
         P.ffi_cb_fns = entry.ffi_cb_fns;
@@ -891,10 +903,23 @@ private:
 
     // ---- @silicon: abi.reg_graph + code.dsb_align ----------------------------------------
     void parse_silicon(const Directive& si) {
+        P.silicon_target = si.target;
+        const SiliconSpec* sspec = lookup_silicon_target(si.target);
+        if (!sspec) fail(std::format("unknown @silicon target '{}'", si.target));
+        P.dsb_align = sspec->default_dsb_align;
+        P.default_unroll = sspec->default_fma_unroll;
         for (const Stmt& s : si.body) {
+            if (s.head.starts_with("proof.hazard_free(")) {
+                if (sspec->allow_evex && s.head.find("evex_avx512f") != std::string::npos &&
+                    s.head.find("no_evex") == std::string::npos) {
+                    P.allow_evex = true;
+                }
+            }
             if (s.head.starts_with("code.dsb_align(")) {
-                P.dsb_align = s.head == "code.dsb_align(32)" ? 32 : s.head == "code.dsb_align(64)" ? 64 : 0;
-                if (P.dsb_align == 0) fail("code.dsb_align(32|64) expected");
+                if (s.head == "code.dsb_align(auto)") P.dsb_align = sspec->default_dsb_align;
+                else if (s.head == "code.dsb_align(32)") P.dsb_align = 32;
+                else if (s.head == "code.dsb_align(64)") P.dsb_align = 64;
+                else fail("code.dsb_align(32|64|auto) expected");
             }
             // Phase 2.2: canonical spill frame (explicit Phase 1.2 form or compiler-synthesized auto form)
             if (s.head.starts_with("abi.spill_frame")) {
@@ -1153,18 +1178,20 @@ private:
 
     static uint32_t parse_align(std::string_view s) {
         s = trim(s);
+        if (s == "align=64") return 64;
         if (s == "align=32") return 32;
         if (s == "align=4") return 4;
         if (s == "align=8") return 8;
         if (s == "align=16") return 16;
-        fail(std::format("expected align=32|16|8|4, got '{}'", s));
+        fail(std::format("expected align=64|32|16|8|4, got '{}'", s));
     }
 
-    // Vector access alignment claim: 32 needs proof.align(R, >= 32); smaller claims need the
+    // Vector access alignment claim: 32 needs proof.align(R, >= 32); 64 needs proof.align(R, >= 64); smaller claims need the
     // region's proven alignment to cover them (the emitted access is unaligned either way).
     void check_align(const WParam& r, uint32_t a, std::string_view op) const {
+        if (a == 64 && r.req_align < 64) fail(std::format("align=64 {} on a region without proof.align(.., 64)", op));
         if (a == 32 && !r.aligned32) fail(std::format("align=32 {} on a region without proof.align(.., 32)", op));
-        if (a != 32 && a > r.req_align && a > 4) fail(std::format("{}: align={} exceeds proof.align({}, {})", op, a, r.name, r.req_align));
+        if (a != 32 && a != 64 && a > r.req_align && a > 4) fail(std::format("{}: align={} exceeds proof.align({}, {})", op, a, r.name, r.req_align));
     }
 
     // Scalar memory element of a region (index<..> / csr_ptr<..> elements are u32).
@@ -1758,8 +1785,11 @@ private:
     }
 
     static Ty vec_for(Ty elem, unsigned lanes) {
-        if (lanes == 8) {
+        if (lanes == 16) {
+            if (elem == Ty::F32) return Ty::V16F32;
+        } else if (lanes == 8) {
             if (elem == Ty::F32) return Ty::VF32;
+            if (elem == Ty::F64) return Ty::V8F64;
             if (elem == Ty::U32) return Ty::VU32;
             if (elem == Ty::I32) return Ty::V8I32;
         } else {
@@ -1843,7 +1873,7 @@ private:
             s.obligation = "prefetcht0 is a hint: no fault, no write, no access obligation";
             return;
         }
-        if (h.starts_with("store.vec<8>(") || h.starts_with("store.vec<4>(") || h.starts_with("store.vec_nt<8>(") || h.starts_with("store.masked<8>(") ||
+        if (h.starts_with("store.vec<16>(") || h.starts_with("store.vec<8>(") || h.starts_with("store.vec<4>(") || h.starts_with("store.vec_nt<8>(") || h.starts_with("store.masked<8>(") ||
             h.starts_with("store.masked<4>(") || h.starts_with("store.scalar(") || h.starts_with("store.scalar<") ||
             h.starts_with("struct.store_field(") || h.starts_with("struct.store_elem(") || h.starts_with("enum.store(")) {
             auto c = split_call(h, false);
@@ -1864,7 +1894,7 @@ private:
                 if (!r.aligned32) fail(std::format("{} on region '{}' without proof.align({}, 32)", nm, r.name, r.name));
                 s.scalar_ty = *r.elem;
                 s.args.insert(s.args.begin(), typed(a[2], Ty::VF32, nm));
-            } else if (nm == "store.vec<8>" || nm == "store.vec<4>") {
+            } else if (nm == "store.vec<16>" || nm == "store.vec<8>" || nm == "store.vec<4>") {
                 expect_args(a, 4, nm);
                 s.op = Op::StoreVec;
                 s.region = region(a[0]);
@@ -1872,9 +1902,10 @@ private:
                 s.align = parse_align(a[3]);
                 const WParam& r = P.params[size_t(s.region)];
                 if (!r.mut) fail(std::format("{}: region '{}' is not region_mut", nm, r.name));
-                const unsigned lanes = nm == "store.vec<8>" ? 8 : 4;
+                const unsigned lanes = nm == "store.vec<16>" ? 16 : nm == "store.vec<8>" ? 8 : 4;
                 const Ty vt = r.elem ? vec_for(*r.elem, lanes) : Ty::Bool;
-                if (vt == Ty::Bool) fail(lanes == 8 ? "store.vec<8> supports f32 / i32 / u32 regions" : "store.vec<4> supports f64 / i64 / u64 regions");
+                if (vt == Ty::Bool) fail(lanes == 16 ? "store.vec<16> supports f32 regions" : lanes == 8 ? "store.vec<8> supports f32 / f64 / i32 / u32 regions" : "store.vec<4> supports f64 / i64 / u64 regions");
+                if (is_zmm(vt) && !P.allow_evex) fail(std::format("{} requires @silicon[x86_64.avx512_*] + evex_avx512f", nm));
                 check_align(r, s.align, "store");
                 s.scalar_ty = *r.elem;
                 s.args.insert(s.args.begin(), typed(a[2], vt, nm));
@@ -2041,10 +2072,15 @@ private:
             result(t);
             s.op = Op::ConstInt;
             s.uimm = int_literal(a[0], t, op);
-        } else if (op == "splat<8,f32>" || op == "splat<4,f64>" || op == "splat<8,i32>" || op == "splat<8,u32>") {
+        } else if (op == "splat<16,f32>" || op == "splat<8,f64>" || op == "splat<8,f32>" || op == "splat<4,f64>" || op == "splat<8,i32>" || op == "splat<8,u32>") {
             expect_args(a, 1, op);
-            const Ty vt = op == "splat<8,f32>" ? Ty::VF32 : op == "splat<4,f64>" ? Ty::V4F64 : op == "splat<8,i32>" ? Ty::V8I32 : Ty::VU32;
-            const Ty et = vt == Ty::VF32 ? Ty::F32 : vt == Ty::V4F64 ? Ty::F64 : vt == Ty::V8I32 ? Ty::I32 : Ty::U32;
+            const Ty vt = op == "splat<16,f32>" ? Ty::V16F32 : op == "splat<8,f64>" ? Ty::V8F64
+                        : op == "splat<8,f32>" ? Ty::VF32 : op == "splat<4,f64>" ? Ty::V4F64
+                        : op == "splat<8,i32>" ? Ty::V8I32 : Ty::VU32;
+            if (is_zmm(vt) && !P.allow_evex) fail(std::format("{} requires @silicon[x86_64.avx512_*] + evex_avx512f", op));
+            const Ty et = (vt == Ty::VF32 || vt == Ty::V16F32) ? Ty::F32
+                        : (vt == Ty::V4F64 || vt == Ty::V8F64) ? Ty::F64
+                        : vt == Ty::V8I32 ? Ty::I32 : Ty::U32;
             result(vt);
             s.op = Op::Splat;
             Operand o = operand(a[0]);
@@ -2252,18 +2288,33 @@ private:
             expect_args(a, 1, op);
             if (*ty != Ty::F64 && *ty != Ty::I32) result(Ty::F32);
             s.op = Op::ReduceAdd;
-            s.args.push_back(typed(a[0], *ty == Ty::F64 ? Ty::V4F64 : *ty == Ty::I32 ? Ty::V8I32 : Ty::VF32, op));
+            const Operand arg0 = operand(a[0]);
+            const Ty aty = operand_ty(arg0);
+            const bool is_z = (*ty == Ty::F32 && aty == Ty::V16F32) || (*ty == Ty::F64 && aty == Ty::V8F64);
+            if (is_z && !P.allow_evex) fail("reduce.add on 512-bit vector requires @silicon[x86_64.avx512_*] + evex_avx512f");
+            const Ty want = is_z ? aty : (*ty == Ty::F64 ? Ty::V4F64 : *ty == Ty::I32 ? Ty::V8I32 : Ty::VF32);
+            s.args.push_back(typed(a[0], want, op));
             if (*ty == Ty::I32) s.obligation = "exact: the sum of the 8 lanes mod 2^32";
             else
             s.obligation = P.fp_text +
-                           (*ty == Ty::F64 ? "; reduce.add tree (v0+v2)+(v1+v3); " : "; reduce.add tree ((v0+v4)+(v2+v6))+((v1+v5)+(v3+v7)); ") +
+                           (want == Ty::V8F64 ? "; reduce.add tree 8->4->1; "
+                            : want == Ty::V16F32 ? "; reduce.add tree 16->8->1; "
+                            : *ty == Ty::F64 ? "; reduce.add tree (v0+v2)+(v1+v3); "
+                            : "; reduce.add tree ((v0+v4)+(v2+v6))+((v1+v5)+(v3+v7)); ") +
                            P.first_ensures;
         } else if (op == "reduce.max") {
             expect_args(a, 1, op);
             if (*ty != Ty::F64) result(Ty::F32);
             s.op = Op::ReduceMax;
-            s.args.push_back(typed(a[0], *ty == Ty::F64 ? Ty::V4F64 : Ty::VF32, op));
-            s.obligation = *ty == Ty::F64 ? "exact: reduce.max tree fmax(fmax(v0, v2), fmax(v1, v3))"
+            const Operand arg0 = operand(a[0]);
+            const Ty aty = operand_ty(arg0);
+            const bool is_z = (*ty == Ty::F32 && aty == Ty::V16F32) || (*ty == Ty::F64 && aty == Ty::V8F64);
+            if (is_z && !P.allow_evex) fail("reduce.max on 512-bit vector requires @silicon[x86_64.avx512_*] + evex_avx512f");
+            const Ty want = is_z ? aty : (*ty == Ty::F64 ? Ty::V4F64 : Ty::VF32);
+            s.args.push_back(typed(a[0], want, op));
+            s.obligation = want == Ty::V8F64 ? "exact: reduce.max tree 8->4->1"
+                         : want == Ty::V16F32 ? "exact: reduce.max tree 16->8->1"
+                         : *ty == Ty::F64 ? "exact: reduce.max tree fmax(fmax(v0, v2), fmax(v1, v3))"
                                           : "exact: reduce.max tree fmax(fmax(m0, m2), fmax(m1, m3)), m_l = fmax(v_l, v_(l+4))";
         } else if (op == "fexp.fast") {
             expect_args(a, 1, op);
@@ -2330,18 +2381,20 @@ private:
             s.scalar_ty = Ty::U8;
             if (is_eq) s.args.push_back(typed(a[2], Ty::U8, op));
             s.obligation = mem_obligation(s.region, affine);
-        } else if (op == "load.vec<8>" || op == "load.vec<4>") {
+        } else if (op == "load.vec<16>" || op == "load.vec<8>" || op == "load.vec<4>") {
             expect_args(a, 3, op);
             s.op = Op::LoadVec;
             s.region = region(a[0]);
             s.index = index(a[1]);
             s.align = parse_align(a[2]);
             const WParam& r = P.params[size_t(s.region)];
-            const unsigned lanes = op == "load.vec<8>" ? 8 : 4;
-            if (lanes == 8 && r.es != 4) fail("load.vec<8> needs a 32-bit element region");
+            const unsigned lanes = op == "load.vec<16>" ? 16 : op == "load.vec<8>" ? 8 : 4;
+            if (lanes == 16 && r.elem != Ty::F32) fail("load.vec<16> needs an f32 region");
+            if (lanes == 8 && r.es != 4 && r.elem != Ty::F64) fail("load.vec<8> needs a 32-bit or f64 element region");
             if (lanes == 4 && r.es != 8) fail("load.vec<4> needs a 64-bit element region");
             const Ty vt = r.elem ? vec_for(*r.elem, lanes) : Ty::Bool;
             if (vt == Ty::Bool) fail(std::format("{}: unsupported element type of '{}'", op, r.name));
+            if (is_zmm(vt) && !P.allow_evex) fail(std::format("{} requires @silicon[x86_64.avx512_*] + evex_avx512f", op));
             if (!(vt == Ty::VU32 && *ty == Ty::V8I32)) result(vt);
             check_align(r, s.align, "load");
             s.scalar_ty = *r.elem;
@@ -2799,9 +2852,14 @@ private:
         uint32_t U = 1;
         if (h.starts_with("unroll(")) {
             const size_t e = h.find(')');
-            auto u = parse_int(h.substr(7, e - 7));
-            if (!u || (*u != 1 && *u != 2 && *u != 4 && *u != 8)) fail("wave.for: unroll(1|2|4|8) expected");
-            U = uint32_t(*u);
+            const std::string_view uarg = trim(h.substr(7, e - 7));
+            if (uarg == "auto") {
+                U = P.default_unroll;
+            } else {
+                auto u = parse_int(uarg);
+                if (!u || (*u != 1 && *u != 2 && *u != 4 && *u != 8)) fail("wave.for: unroll(1|2|4|8|auto) expected");
+                U = uint32_t(*u);
+            }
             h = trim(h.substr(e + 1));
         }
         std::vector<std::pair<std::string, std::string>> iters;
@@ -2947,6 +3005,8 @@ enum class MOp : uint8_t {
     VCvtPD2PS,   // xmm = 4 x f32(ymm u0) (upper 128 zeroed)
     VPermIlPS,   // ymm = vpermilps(u0, imm8)
     VPermPD,     // ymm = vpermpd(u0, imm8)
+    // v0.5.4 (M-3): AVX-512F 512-bit ZMM upper-half extract
+    VExtractZ,   // ymm = vextractf64x4(zmm u0, 1)
 };
 
 enum class ExtK : uint8_t { ZX8, SX8, ZX16, SX16, ZX32, SX32, Q64 };
@@ -2964,6 +3024,7 @@ struct VReg {
     int level = 0;     // remat split level already applied
     // Phase 2.2
     bool narrow = false;    // scalar f32 / f64 value: only the low 64 bits are live (xmm6..15 survive a call)
+    bool zmm = false;       // v0.5.4 (M-3): 512-bit ZMM vector register (v<16,f32> / v<8,f64>)
     uint16_t forbid = 0;    // physical registers this vreg may never occupy (e.g. a divisor: rax, rdx)
     bool no_spill = false;  // spill temporary (never spilled again)
     bool counter = false;   // Opt-B: loop induction value / bound / step budget (Tier 3 ranks the register itself)
@@ -2992,7 +3053,8 @@ struct MInst {
     bool align = false;
     int tag = -1;      // loop record: Label (start) / back-edge Jcc (end)
     std::vector<int> defs_extra{};  // Entry: fixed parameter registers
-    bool dbl = false;  // f64 / v<4,f64> form (pd / sd) of an FP instruction
+    bool dbl = false;  // f64 / v<4,f64> / v<8,f64> form (pd / sd) of an FP instruction
+    bool zmm = false;  // v0.5.4 (M-3): 512-bit EVEX ZMM form
     std::vector<int> ex{};  // Phase 2.2: additional uses (call.direct argument registers)
     bool literal_cmp = false;  // Opt-B: keep `cmp r, 0` (the only compare of a one-literal wave.switch dispatch)
     bool flags_dead = false;   // Opt-B (peephole()): no later instruction reads the flags this one would overwrite
@@ -3566,14 +3628,18 @@ private:
 
     int mov_from(int src) {
         const bool vec = vregs[size_t(src)].vec;
+        const bool z = vregs[size_t(src)].zmm;
         const int d = new_vreg(vec);
-        MInst m{.op = vec ? MOp::VCopy : MOp::Mov, .def = d};
+        vregs[size_t(d)].zmm = z;
+        MInst m{.op = vec ? MOp::VCopy : MOp::Mov, .def = d, .zmm = z};
         m.u[0] = src;
         emit(std::move(m));
         return d;
     }
     void copy_into(int dst, int src) {
-        MInst m{.op = vregs[size_t(dst)].vec ? MOp::VCopy : MOp::Mov, .def = dst};
+        const bool z = vregs[size_t(dst)].zmm || vregs[size_t(src)].zmm;
+        if (z) vregs[size_t(dst)].zmm = true;
+        MInst m{.op = vregs[size_t(dst)].vec ? MOp::VCopy : MOp::Mov, .def = dst, .zmm = z};
         m.u[0] = src;
         emit(std::move(m));
     }
@@ -4220,7 +4286,10 @@ private:
             case Op::Splat: {
                 const WValue& dv = P.values[size_t(s.dst)];
                 if (dv.zero_const) return;
+                const bool z = is_zmm(dty);
+                const bool d = is_dbl(dty);
                 const int y = new_vreg(true);
+                vregs[size_t(y)].zmm = z;
                 if (dty == Ty::VU32 || dty == Ty::V8I32) {
                     MInst bc{.op = MOp::VPBcastD, .def = y};
                     bc.u[0] = vmov_from_gpr(gpr_of(s.args[0]), false);
@@ -4228,19 +4297,18 @@ private:
                 } else if (s.args[0].k == Operand::K::Param && ctx >= 0) {
                     const int32_t off = abi::ctx_arg_offset(size_t(P.params[size_t(s.args[0].id)].slot));
                     if (ctx < 0) fail("splat of a parameter needs a KernelCtx");
-                    const bool d = dty == Ty::V4F64;
-                    MInst m{.op = d ? MOp::VBcastMemSD : MOp::VBcastMem, .def = y};
+                    MInst m{.op = d ? MOp::VBcastMemSD : MOp::VBcastMem, .def = y, .zmm = z};
                     m.has_mem = true;
                     m.m = MMem{ctx, -1, 1, off};
                     emit(std::move(m));
                     set_remat(y, d ? Remat::CtxBcastSD : Remat::CtxBcast, off);
                 } else if (folded(s.args[0])) {
-                    MInst m{.op = dty == Ty::V4F64 ? MOp::VBcastMemSD : MOp::VBcastMem, .def = y};
+                    MInst m{.op = d ? MOp::VBcastMemSD : MOp::VBcastMem, .def = y, .zmm = z};
                     m.has_mem = true;
                     m.m = folded_mem(s.args[0], c);
                     emit(std::move(m));
                 } else {
-                    MInst m{.op = dty == Ty::V4F64 ? MOp::VBcastRegSD : MOp::VBcastReg, .def = y};
+                    MInst m{.op = d ? MOp::VBcastRegSD : MOp::VBcastReg, .def = y, .zmm = z};
                     m.u[0] = vec_of(s.args[0]);
                     emit(std::move(m));
                 }
@@ -4634,8 +4702,13 @@ private:
                     if (it != local_pow2_.end() && it->second == 0xFFu) pow2_vec_[s.dst] = true;
                 }
                 if (fold_[size_t(s.dst)] >= 0) return;  // emitted as the user's memory operand
+                const bool z = is_zmm(dty);
                 const int t = new_vreg(true);
-                MInst m{.op = dty == Ty::VF32 ? MOp::VLoad : dty == Ty::V4F64 ? MOp::VLoadPD : MOp::VLoadDQ, .def = t};
+                vregs[size_t(t)].zmm = z;
+                MInst m{.op = (dty == Ty::VF32 || dty == Ty::V16F32) ? MOp::VLoad
+                            : (dty == Ty::V4F64 || dty == Ty::V8F64) ? MOp::VLoadPD
+                                                                     : MOp::VLoadDQ,
+                        .def = t, .zmm = z};
                 m.has_mem = true;
                 m.m = mem(s.region, s.index, c);
                 emit(std::move(m));
@@ -4654,7 +4727,8 @@ private:
                         }
                     }
                 }
-                MInst m{.op = s.nt ? MOp::VStoreNT : s.scalar_ty == Ty::F64 ? MOp::VStorePD : MOp::VStore};
+                const bool z = s.args[0].k == Operand::K::Val && is_zmm(P.values[size_t(s.args[0].id)].ty);
+                MInst m{.op = s.nt ? MOp::VStoreNT : s.scalar_ty == Ty::F64 ? MOp::VStorePD : MOp::VStore, .zmm = z};
                 m.u[0] = vec_of(s.args[0]);
                 m.has_mem = true;
                 m.m = mem(s.region, s.index, c);
@@ -4717,6 +4791,7 @@ private:
             case Op::FMax:
             case Op::FDiv: {
                 const bool packed = is_fvec(dty);
+                const bool z = is_zmm(dty);
                 static constexpr uint8_t kOpc[] = {0x58, 0x5C, 0x59, 0x5D, 0x5F, 0x5E};
                 const uint8_t opc = kOpc[s.op == Op::FAdd ? 0 : s.op == Op::FSub ? 1 : s.op == Op::FMul ? 2 : s.op == Op::FMin ? 3 : s.op == Op::FMax ? 4 : 5];
                 const bool comm = s.op == Op::FAdd || s.op == Op::FMul;
@@ -4725,7 +4800,8 @@ private:
                 if (folded(a) && !folded(b) && comm) std::swap(a, b);
                 if (!packed && comm && fp_param(a) && !fp_param(b)) std::swap(a, b);
                 const int d = new_vreg(true);
-                MInst m{.op = packed ? MOp::VBin : MOp::VBinSS, .def = d, .sub = opc, .l = packed, .dbl = is_dbl(dty)};
+                vregs[size_t(d)].zmm = z;
+                MInst m{.op = packed ? MOp::VBin : MOp::VBinSS, .def = d, .sub = opc, .l = packed, .dbl = is_dbl(dty), .zmm = z};
                 m.u[0] = vec_of(a);
                 if (folded(b)) {
                     m.has_mem = true;
@@ -4742,15 +4818,17 @@ private:
             }
             case Op::FFma: {
                 const bool packed = is_fvec(dty);
+                const bool z = is_zmm(dty);
                 Operand a = s.args[0], b = s.args[1];
                 MMem pm;
                 if (folded(a) && !folded(b)) std::swap(a, b);
                 if (!packed && fp_param(a) && !fp_param(b)) std::swap(a, b);
                 const int t = new_vreg(true);
+                vregs[size_t(t)].zmm = z;
                 const bool zero_addend = s.args[2].k == Operand::K::Val && P.values[size_t(s.args[2].id)].zero_const;
                 if (zero_addend) emit(MInst{.op = MOp::VZero, .def = t});
                 else copy_into(t, vec_of(s.args[2]));
-                MInst m{.op = MOp::VFma, .def = t, .rmw = true, .l = packed, .dbl = is_dbl(dty)};
+                MInst m{.op = MOp::VFma, .def = t, .rmw = true, .l = packed, .dbl = is_dbl(dty), .zmm = z};
                 m.sub = packed ? 1 : 0;
                 m.u[0] = vec_of(a);
                 if (folded(b)) {
@@ -4767,8 +4845,10 @@ private:
                 return;
             }
             case Op::FSqrt: {
+                const bool z = is_zmm(dty);
                 const int d = new_vreg(true);
-                MInst m{.op = MOp::VSqrt, .def = d, .l = is_fvec(dty), .dbl = is_dbl(dty)};
+                vregs[size_t(d)].zmm = z;
+                MInst m{.op = MOp::VSqrt, .def = d, .l = is_fvec(dty), .dbl = is_dbl(dty), .zmm = z};
                 m.u[0] = vec_of(s.args[0]);
                 emit(std::move(m));
                 def_g(d);
@@ -4959,7 +5039,20 @@ private:
                 }
                 const uint8_t opc = s.op == Op::ReduceMax ? 0x5F : 0x58;
                 const bool dbl = dty == Ty::F64;
-                const int src = vec_of(s.args[0]);
+                int src = vec_of(s.args[0]);
+                if (s.args[0].k == Operand::K::Val && is_zmm(P.values[size_t(s.args[0].id)].ty)) {
+                    // Fold 512-bit ZMM -> 256-bit YMM via vextractf64x4 ymm, zmm, 1 + 256-bit vadd/vmax
+                    const int zhi = new_vreg(true);
+                    MInst ez{.op = MOp::VExtractZ, .def = zhi};
+                    ez.u[0] = src;
+                    emit(std::move(ez));
+                    const int yfolded = new_vreg(true);
+                    MInst af{.op = MOp::VBin, .def = yfolded, .sub = opc, .l = true, .dbl = dbl};
+                    af.u[0] = src;
+                    af.u[1] = zhi;
+                    emit(std::move(af));
+                    src = yfolded;
+                }
                 const int t1 = new_vreg(true);
                 MInst ex{.op = MOp::VExtract, .def = t1};
                 ex.u[0] = src;
@@ -6296,6 +6389,7 @@ private:
         }
         const int d = new_vreg(true);
         vregs[size_t(d)].narrow = is_fscalar(t);
+        vregs[size_t(d)].zmm = is_zmm(t);
         if (o.k == Operand::K::Val && P.values[size_t(o.id)].zero_const) emit(MInst{.op = MOp::VZero, .def = d});
         else copy_into(d, vec_of(o));
         return d;
@@ -6348,7 +6442,11 @@ private:
             const Ty t = P.values[size_t(L.iters[j])].ty;
             acc[j].push_back(init_value(L.inits[j], t));
             if (split[j]) {
-                for (uint32_t u = 1; u < U; ++u) acc[j].push_back(vzero());
+                for (uint32_t u = 1; u < U; ++u) {
+                    const int zv = vzero();
+                    vregs[size_t(zv)].zmm = is_zmm(t);
+                    acc[j].push_back(zv);
+                }
             }
         }
         // ---- trip counts: d = ub - lb (unsigned; ub <= lb runs zero trips) -----------------
@@ -6448,9 +6546,10 @@ private:
                 cur_prov_ = add_prov(L.text + "   [combine partial sums: pairwise fadd tree]", P.fp_text);
                 const Ty at = P.values[size_t(L.iters[j])].ty;
                 const bool packed = is_fvec(at);
+                const bool z = is_zmm(at);
                 for (uint32_t w = 1; w < U; w *= 2) {
                     for (uint32_t u = 0; u + w < U; u += 2 * w) {
-                        MInst m{.op = packed ? MOp::VBin : MOp::VBinSS, .def = acc[j][u], .sub = 0x58, .l = packed, .dbl = is_dbl(at)};
+                        MInst m{.op = packed ? MOp::VBin : MOp::VBinSS, .def = acc[j][u], .sub = 0x58, .l = packed, .dbl = is_dbl(at), .zmm = z};
                         m.u[0] = acc[j][u];
                         m.u[1] = acc[j][u + w];
                         emit(std::move(m));
@@ -6743,7 +6842,7 @@ private:
             case MOp::VPBcastB: case MOp::VPCmpEqB: case MOp::VPMovMskB: case MOp::VMovMskPS: case MOp::ConstLoad: case MOp::ConstPtr:
             case MOp::VPMovSxBW: case MOp::VPSllDI: case MOp::VCvtTPS2DQ: case MOp::VCvtDQ2PS: case MOp::VPShufD: case MOp::VExtractI:
             case MOp::VPSrlDI: case MOp::VPSraDI: case MOp::VCvtPS2PD: case MOp::VCvtPD2PS: case MOp::VPermIlPS: case MOp::VPermPD:
-            case MOp::VCmpPS: case MOp::VRound: case MOp::MulHi: case MOp::LocalLea:
+            case MOp::VCmpPS: case MOp::VRound: case MOp::MulHi: case MOp::LocalLea: case MOp::VExtractZ:
                 return m.def >= 0;
             default: return false;
         }
@@ -7308,8 +7407,8 @@ private:
 
     void spill_vreg(int v) {
         const VReg o = L.vregs[size_t(v)];
-        const uint8_t kind = !o.vec ? 0 : o.narrow ? 1 : 2;
-        const uint32_t size = kind == 2 ? 32u : 8u;
+        const uint8_t kind = !o.vec ? 0 : o.narrow ? 1 : o.zmm ? 3 : 2;
+        const uint32_t size = kind == 3 ? 64u : kind == 2 ? 32u : 8u;
         const uint32_t off = (slot_bytes + size - 1) / size * size;
         slot_bytes = off + size;
         const uint32_t need = (slot_bytes + 7u) & ~7u;
@@ -7333,6 +7432,7 @@ private:
             if (!share) {
                 L.vregs.push_back(VReg{o.vec});
                 L.vregs.back().narrow = o.narrow;
+                L.vregs.back().zmm = o.zmm;
                 L.vregs.back().forbid = o.forbid;
                 L.vregs.back().no_spill = true;
             }
@@ -7375,7 +7475,7 @@ private:
     void share_slots() {
         std::map<int64_t, uint32_t> size;
         for (const MInst& m : L.code) {
-            if (m.op == MOp::SpillLoad || m.op == MOp::SpillStore) size[m.imm] = m.sub == 2 ? 32u : 8u;
+            if (m.op == MOp::SpillLoad || m.op == MOp::SpillStore) size[m.imm] = m.sub == 3 ? 64u : m.sub == 2 ? 32u : 8u;
         }
         std::map<int64_t, std::set<int64_t>> clash;
         std::map<int, std::set<int64_t>> at;  // live slots at every label
@@ -7496,7 +7596,8 @@ private:
             }
             case Remat::CtxBcast: {
                 nv = vr(true);
-                MInst m{.op = MOp::VBcastMem, .def = nv};
+                L.vregs[size_t(nv)].zmm = o.zmm;
+                MInst m{.op = MOp::VBcastMem, .def = nv, .zmm = o.zmm};
                 m.has_mem = true;
                 m.m = MMem{L.ctx, -1, 1, o.off};
                 seq.push_back(m);
@@ -7512,7 +7613,8 @@ private:
             }
             case Remat::CtxBcastSD: {
                 nv = vr(true);
-                MInst m{.op = MOp::VBcastMemSD, .def = nv};
+                L.vregs[size_t(nv)].zmm = o.zmm;
+                MInst m{.op = MOp::VBcastMemSD, .def = nv, .zmm = o.zmm};
                 m.has_mem = true;
                 m.m = MMem{L.ctx, -1, 1, o.off};
                 seq.push_back(m);
@@ -7683,7 +7785,7 @@ private:
             // the KernelCtx pointer stays in a register: from a slot every parameter re-read would take two loads
             const bool pointer = int(v) == L.ctx && strategy_ != Strategy::Range;
             if (A.spill && !r.no_spill && !r.counter && !f.extra && !pointer) {
-                const uint32_t size = !r.vec || r.narrow ? 8u : 32u;
+                const uint32_t size = !r.vec || r.narrow ? 8u : r.zmm ? 64u : 32u;
                 if ((slot_bytes + size - 1) / size * size + size > scratch_limit()) continue;
                 double cost = f.def_cost;
                 for (size_t u : f.uses) cost += freq[u];
@@ -8265,7 +8367,7 @@ inline void peephole(Lowerer& L, const Allocator& RA) {
             }
             if (src >= 0) {  // a register-to-register copy instead of the reload
                 const int from = held[c][size_t(src)].vreg;
-                MInst mv{.op = c ? MOp::VCopy : MOp::Mov, .def = m.def, .prov = m.prov, .loop = m.loop, .flags_dead = m.flags_dead};
+                MInst mv{.op = c ? MOp::VCopy : MOp::Mov, .def = m.def, .prov = m.prov, .loop = m.loop, .zmm = c && (L.vregs[size_t(m.def)].zmm || L.vregs[size_t(from)].zmm), .flags_dead = m.flags_dead};
                 mv.u[0] = from;
                 m = std::move(mv);
             }
@@ -8284,7 +8386,7 @@ inline void peephole(Lowerer& L, const Allocator& RA) {
         if (m.op == MOp::SpillStore) {
             for (auto& file : held) {
                 for (Fact& x : file) {
-                    if (x.kind == 1 && x.off < m.imm + 32 && m.imm < x.off + 32) x = Fact{};
+                    if (x.kind == 1 && x.off < m.imm + 64 && m.imm < x.off + 64) x = Fact{};
                 }
             }
             held[cls(m.u[0])][size_t(ph(m.u[0]))] = Fact{1, m.sub, m.imm, m.u[0]};
@@ -8373,11 +8475,13 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
             case MOp::SpillLoad:
                 if (m.sub == 0) a.mov_load_r64_rsp(R(m.def), slot_base + int32_t(m.imm));
                 else if (m.sub == 1) a.vmovsd_load_rsp(R(m.def), slot_base + int32_t(m.imm));
+                else if (m.sub == 3) a.vmovups_load_rsp_z(R(m.def), slot_base + int32_t(m.imm));
                 else a.vmovups_load_rsp(R(m.def), slot_base + int32_t(m.imm));
                 break;
             case MOp::SpillStore:
                 if (m.sub == 0) a.mov_store_rsp_r64(slot_base + int32_t(m.imm), R(m.u[0]));
                 else if (m.sub == 1) a.vmovsd_store_rsp(slot_base + int32_t(m.imm), R(m.u[0]));
+                else if (m.sub == 3) a.vmovups_store_rsp_z(slot_base + int32_t(m.imm), R(m.u[0]));
                 else a.vmovups_store_rsp(slot_base + int32_t(m.imm), R(m.u[0]));
                 break;
             case MOp::Mov:
@@ -8429,22 +8533,37 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
             case MOp::Dec: a.dec_r(R(m.def), true); break;
             case MOp::Inc: a.inc_r(R(m.def), true); break;
             case MOp::VCopy:
-                if (R(m.def) != R(m.u[0])) a.vmovaps_rr(R(m.def), R(m.u[0]), true);
+                if (R(m.def) != R(m.u[0])) {
+                    if (m.zmm) a.vmovaps_rr_z(R(m.def), R(m.u[0]));
+                    else a.vmovaps_rr(R(m.def), R(m.u[0]), true);
+                }
                 break;
             case MOp::VZero: a.vxorps(R(m.def), R(m.def), R(m.def), false); break;
             case MOp::LocalLea: a.lea_r64(R(m.def), Asm::rsp_mem(local_base + int32_t(m.imm))); break;
             case MOp::LocalStore: a.vmovups_store_rsp(local_base + int32_t(m.imm), R(m.u[0])); break;
             case MOp::VOnes: a.vpcmpeqd_allones(R(m.def)); break;
-            case MOp::VLoad: a.vmovups_load(R(m.def), M(m.m)); break;
+            case MOp::VLoad:
+                if (m.zmm) a.vmovups_load_z(R(m.def), M(m.m));
+                else a.vmovups_load(R(m.def), M(m.m));
+                break;
             case MOp::VLoadDQ: a.vmovdqu_load(R(m.def), M(m.m)); break;
-            case MOp::VStore: a.vmovups_store(M(m.m), R(m.u[0])); break;
+            case MOp::VStore:
+                if (m.zmm) a.vmovups_store_z(M(m.m), R(m.u[0]));
+                else a.vmovups_store(M(m.m), R(m.u[0]));
+                break;
             case MOp::VStoreNT: a.vmovntps_store(M(m.m), R(m.u[0])); break;
             case MOp::SFence: a.sfence(); break;
             case MOp::Prefetch: a.prefetcht0(M(m.m)); break;
             case MOp::VLoadSS: a.vmovss_load(R(m.def), M(m.m)); break;
             case MOp::VStoreSS: a.vmovss_store(M(m.m), R(m.u[0])); break;
-            case MOp::VBcastMem: a.vbroadcastss(R(m.def), M(m.m)); break;
-            case MOp::VBcastReg: a.vbroadcastss_rr(R(m.def), R(m.u[0])); break;
+            case MOp::VBcastMem:
+                if (m.zmm) a.vbroadcastss_z(R(m.def), RM::m(M(m.m)));
+                else a.vbroadcastss(R(m.def), M(m.m));
+                break;
+            case MOp::VBcastReg:
+                if (m.zmm) a.vbroadcastss_z(R(m.def), RM::r(R(m.u[0])));
+                else a.vbroadcastss_rr(R(m.def), R(m.u[0]));
+                break;
             case MOp::VMovD: a.vmovd_from_gp32(R(m.def), R(m.u[0])); break;
             case MOp::VPBcastD: a.vpbroadcastd(R(m.def), R(m.u[0])); break;
             case MOp::VCmpPS:
@@ -8464,8 +8583,14 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
             case MOp::VGather: a.vgatherdps(R(m.def), R(m.m.base), R(m.u[0]), 4, m.m.disp, R(m.clob), true); break;
             case MOp::VBin: {
                 const char* nm = op_name(m.sub, true, m.dbl);
-                if (m.dbl) a.vpd_op(nm, m.sub, R(m.def), R(m.u[0]), rm(m, 1), m.l);
-                else a.vps_op(nm, m.sub, R(m.def), R(m.u[0]), rm(m, 1), m.l);
+                if (m.zmm) {
+                    if (m.dbl) a.vpd_op_z(nm, m.sub, R(m.def), R(m.u[0]), rm(m, 1));
+                    else a.vps_op_z(nm, m.sub, R(m.def), R(m.u[0]), rm(m, 1));
+                } else if (m.dbl) {
+                    a.vpd_op(nm, m.sub, R(m.def), R(m.u[0]), rm(m, 1), m.l);
+                } else {
+                    a.vps_op(nm, m.sub, R(m.def), R(m.u[0]), rm(m, 1), m.l);
+                }
                 break;
             }
             case MOp::VBinSS: {
@@ -8475,7 +8600,10 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
                 break;
             }
             case MOp::VFma:
-                if (!m.dbl) a.vfmadd231(R(m.def), R(m.u[0]), rm(m, 1), m.sub == 1, m.l);
+                if (m.zmm) {
+                    if (m.dbl) a.vfmadd231pd_z(R(m.def), R(m.u[0]), rm(m, 1));
+                    else a.vfmadd231ps_z(R(m.def), R(m.u[0]), rm(m, 1));
+                } else if (!m.dbl) a.vfmadd231(R(m.def), R(m.u[0]), rm(m, 1), m.sub == 1, m.l);
                 else if (m.sub == 1) a.vfmadd231pd(R(m.def), R(m.u[0]), rm(m, 1), m.l);
                 else a.vfmadd231sd(R(m.def), R(m.u[0]), rm(m, 1));
                 break;
@@ -8484,6 +8612,7 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
                 else a.vblendvps(R(m.def), R(m.u[0]), rm(m, 1), R(m.u[2]));
                 break;
             case MOp::VExtract: a.vextractf128(R(m.def), R(m.u[0]), 1); break;
+            case MOp::VExtractZ: a.vextractf64x4(R(m.def), R(m.u[0]), 1); break;
             case MOp::VShuf:
                 if (m.dbl) a.vshufpd(R(m.def), R(m.u[0]), RM::r(R(m.u[0])), uint8_t(m.imm), false);
                 else a.vshufps(R(m.def), R(m.u[0]), R(m.u[0]), uint8_t(m.imm), false);
@@ -8557,8 +8686,14 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
                 break;
             case MOp::VLoadSD: a.vmovsd_load(R(m.def), M(m.m)); break;
             case MOp::VStoreSD: a.vmovsd_store(M(m.m), R(m.u[0])); break;
-            case MOp::VBcastMemSD: a.vbroadcastsd(R(m.def), RM::m(M(m.m))); break;
-            case MOp::VBcastRegSD: a.vbroadcastsd(R(m.def), RM::r(R(m.u[0]))); break;
+            case MOp::VBcastMemSD:
+                if (m.zmm) a.vbroadcastsd_z(R(m.def), RM::m(M(m.m)));
+                else a.vbroadcastsd(R(m.def), RM::m(M(m.m)));
+                break;
+            case MOp::VBcastRegSD:
+                if (m.zmm) a.vbroadcastsd_z(R(m.def), RM::r(R(m.u[0])));
+                else a.vbroadcastsd(R(m.def), RM::r(R(m.u[0])));
+                break;
             case MOp::VPBcastQ: a.vpbroadcastq(R(m.def), RM::r(R(m.u[0])), true); break;
             case MOp::VPCmpGtQ: a.vpcmpgtq(R(m.def), R(m.u[0]), rm(m, 1), true); break;
             case MOp::VPBcastB: a.vpbroadcastb(R(m.def), RM::r(R(m.u[0]))); break;
@@ -8566,12 +8701,21 @@ inline void emit_function(CodeBuffer& b, const Program& P, Lowerer& L, const All
             case MOp::VPMovMskB: a.vpmovmskb(R(m.def), R(m.u[0])); break;
             case MOp::VMovMskPS: a.vmovmskps(R(m.def), R(m.u[0])); break;
             case MOp::VPMovSxDQ: a.vpmovsxdq(R(m.def), RM::m(M(m.m)), true); break;
-            case MOp::VLoadPD: a.vmovupd_load(R(m.def), M(m.m), true); break;
-            case MOp::VStorePD: a.vmovupd_store(M(m.m), R(m.u[0]), true); break;
+            case MOp::VLoadPD:
+                if (m.zmm) a.vmovupd_load_z(R(m.def), M(m.m));
+                else a.vmovupd_load(R(m.def), M(m.m), true);
+                break;
+            case MOp::VStorePD:
+                if (m.zmm) a.vmovupd_store_z(M(m.m), R(m.u[0]));
+                else a.vmovupd_store(M(m.m), R(m.u[0]), true);
+                break;
             case MOp::VMaskLoadPD: a.vmaskmovpd_load(R(m.def), R(m.u[0]), M(m.m), true); break;
             case MOp::VMaskStorePD: a.vmaskmovpd_store(M(m.m), R(m.u[0]), R(m.u[1]), true); break;
             case MOp::VSqrt:
-                if (m.l) {
+                if (m.zmm) {
+                    if (m.dbl) a.vsqrtpd_z(R(m.def), RM::r(R(m.u[0])));
+                    else a.vsqrtps_z(R(m.def), RM::r(R(m.u[0])));
+                } else if (m.l) {
                     if (m.dbl) a.vsqrtpd(R(m.def), RM::r(R(m.u[0])), true);
                     else a.vsqrtps(R(m.def), RM::r(R(m.u[0])), true);
                 } else if (m.dbl) {

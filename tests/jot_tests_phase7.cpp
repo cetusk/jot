@@ -8,6 +8,7 @@
 #include "jot_ptx_tcb.hpp"
 #include "jot_runtime_win64.hpp"
 #include "jot_rv64_emit.hpp"
+#include "jot_silicon_probe.hpp"
 #include "jot_spirv_emit.hpp"
 #include "jot_wave_superopt.hpp"
 #include "jot_x64_encoder.hpp"
@@ -9042,14 +9043,20 @@ static void test_phase_7_43_v051() {
     fs::remove_all(tmp, ec);
     fs::create_directories(tmp, ec);
 
-    auto write_str = [](const fs::path& p, const std::string& s) {
+    auto path_to_utf8 = [](const fs::path& p) -> std::string {
+        const auto u8 = p.u8string();
+        std::string out(u8.size(), '\0');
+        for (size_t i = 0; i < u8.size(); ++i) out[i] = static_cast<char>(u8[i]);
+        return out;
+    };
+    auto write_str = [&](const fs::path& p, const std::string& s) {
         std::ofstream f(p, std::ios::binary);
-        check(f.good(), "write_str open failed: " + p.string());
+        if (!f.good()) check(false, "write_str open failed: " + path_to_utf8(p));
         f.write(s.data(), static_cast<std::streamsize>(s.size()));
     };
-    auto read_bytes = [](const fs::path& p) -> std::string {
+    auto read_bytes = [&](const fs::path& p) -> std::string {
         std::ifstream f(p, std::ios::binary);
-        check(f.good(), "read_bytes open failed: " + p.string());
+        if (!f.good()) check(false, "read_bytes open failed: " + path_to_utf8(p));
         return std::string(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
     };
     auto u8_path = [](std::string_view utf8) -> fs::path {
@@ -9058,12 +9065,6 @@ static void test_phase_7_43_v051() {
             u8[i] = static_cast<char8_t>(static_cast<unsigned char>(utf8[i]));
         }
         return fs::path(u8);
-    };
-    auto path_to_utf8 = [](const fs::path& p) -> std::string {
-        const auto u8 = p.u8string();
-        std::string out(u8.size(), '\0');
-        for (size_t i = 0; i < u8.size(); ++i) out[i] = static_cast<char>(u8[i]);
-        return out;
     };
 
     unsigned passed = 0;
@@ -10901,6 +10902,437 @@ void test_phase_7_45_v053() {
     std::printf("    [v0.5.3] G-2 PTX TensorCore/WarpShuffle, G-1 Pure/Standalone GPU Caps & M-5 jot morph --swap (%u passed, 0 failed)\n", passed);
 }
 
+// -----------------------------------------------------------------------------
+// Suite 118: v0.5.4 — M-3 (@silicon[...] Parameterization + Phased AVX-512F EVEX)
+//            & M-4 (jot specialize Stage 0 + Pure Toolchain)
+// -----------------------------------------------------------------------------
+void test_phase_7_46_v054() {
+    namespace fs = std::filesystem;
+    const fs::path root = repo_root();
+    const fs::path tmp = fs::temp_directory_path() / "jot_suite118_v054";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    auto& ptc = PureToolsCache::get();
+    const fs::path& jotverify_bin = ptc.ensure_tool("jotverify");
+    const fs::path& jotbuild_bin = ptc.ensure_tool("jotbuild");
+    const fs::path& jothybrid_bin = ptc.ensure_tool("jothybrid");
+    const fs::path& jotprobe_bin = ptc.ensure_jb_tool("jotprobe");
+    const fs::path& jot_pure_bin = ptc.ensure_unified_jot();
+
+#if defined(_WIN32)
+    const fs::path jot_s0 = root / "bin" / "jot.exe";
+    const std::string lib_fmt = "dll";
+    const std::string lib_ext = ".dll";
+#else
+    const fs::path jot_s0 = root / "bin" / "jot";
+    const std::string lib_fmt = "elf-so";
+    const std::string lib_ext = ".so";
+#endif
+
+    auto write_str = [](const fs::path& p, std::string_view s) {
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        check(bool(f), "cannot write " + p.string());
+        f.write(s.data(), std::streamsize(s.size()));
+    };
+    auto read_bytes = [](const fs::path& p) {
+        std::ifstream f(p, std::ios::binary);
+        check(bool(f), "cannot read " + p.string());
+        return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    };
+    auto mk_avx2 = [](std::string_view target) {
+        return std::string("@unit param_saxpy\n@cap.grant(none)\n"
+                           "@axiom spec(X:region<f32, 64>, Y:region_mut<f32, 64>, a:f32) -> void {\n"
+                           "  fp.mode(strict_ieee, ftz_daz=off)\n"
+                           "  axiom.grounding(saxpy_f32)\n"
+                           "  req proof.align(X, 32)\n"
+                           "  req proof.align(Y, 32)\n"
+                           "  req region.disjoint(X, Y)\n"
+                           "  ensures forall(i in 0..64: Y'[i] == fma(a, X[i], Y[i]))\n"
+                           "  ensures writes(Y)\n}\n"
+                           "@topology mem_layout(X, Y) {\n"
+                           "  tier.residency(X, l1_stream)\n"
+                           "  tier.residency(Y, l1_stream)\n}\n"
+                           "@wave pipe<W=8>(X, Y, a) verifies_algebraic(spec) {\n"
+                           "  %va:v<8,f32> = splat<8,f32>(a)\n"
+                           "  wave.for %i = 0 to 64 step 8 unroll(auto) {\n"
+                           "    proof.terminates(steps = 8)\n"
+                           "    proof.affine_bounds(%i + 7 < 64)\n"
+                           "    %vx:v<8,f32> = load.vec<8>(X, %i, align=32)\n"
+                           "    %vy:v<8,f32> = load.vec<8>(Y, %i, align=32)\n"
+                           "    %vr:v<8,f32> = ffma(%va, %vx, %vy)\n"
+                           "    store.vec<8>(Y, %i, %vr, align=32)\n"
+                           "  }\n  wave.return_void\n}\n"
+                           "@silicon[") +
+               std::string(target) +
+               "] lowers(pipe<W=8>) verifies_hybrid(spec) {\n"
+               "  abi.reg_graph in(X=>rcx, Y=>rdx, ctx=>r9) out(none) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) preserve(win64_nonvolatile)\n"
+               "  code.dsb_align(auto)\n"
+               "  uop.lower(wave_ssa)\n"
+               "  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)\n}\n";
+    };
+
+    const std::string zmm_saxpy_f32 = R"jots(@unit zmm_saxpy_f32
+@cap.grant(none)
+@axiom spec(X:region<f32, 64>, Y:region_mut<f32, 64>, a:f32) -> void {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(zmm_saxpy_f32)
+  req proof.align(X, 64)
+  req proof.align(Y, 64)
+  req region.disjoint(X, Y)
+  ensures forall(i in 0..64: Y'[i] == fma(a, X[i], Y[i]))
+  ensures writes(Y)
+}
+@topology mem_layout(X, Y) {
+  tier.residency(X, l1_stream)
+  tier.residency(Y, l1_stream)
+}
+@wave pipe<W=16>(X, Y, a) verifies_algebraic(spec) {
+  %va:v<16,f32> = splat<16,f32>(a)
+  wave.for %i = 0 to 64 step 16 unroll(auto) {
+    proof.terminates(steps = 4)
+    proof.affine_bounds(%i + 15 < 64)
+    %vx:v<16,f32> = load.vec<16>(X, %i, align=64)
+    %vy:v<16,f32> = load.vec<16>(Y, %i, align=64)
+    %vr:v<16,f32> = ffma(%va, %vx, %vy)
+    store.vec<16>(Y, %i, %vr, align=64)
+  }
+  wave.return_void
+}
+@silicon[x86_64.avx512_zen5] lowers(pipe<W=16>) verifies_hybrid(spec) {
+  abi.reg_graph in(X=>rcx, Y=>rdx, ctx=>r9) out(none) clobber(rax, rcx, rdx, r8, r9, r10, r11, zmm0..zmm5) preserve(win64_nonvolatile)
+  code.dsb_align(auto)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, evex_avx512f, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)jots";
+
+    const std::string zmm_dot_f32 = R"jots(@unit zmm_dot_f32
+@cap.grant(none)
+@axiom spec(X:region<f32, 64>, Y:region<f32, 64>) -> f32 {
+  fp.mode(bounded_reassoc, ftz_daz=off)
+  axiom.grounding(zmm_dot_f32)
+  req proof.align(X, 64)
+  req proof.align(Y, 64)
+  req region.disjoint(X, Y)
+  ensures abs(result - sum_real(i in 0..64: X[i] * Y[i])) <= gamma_f32(12) * sum_real(i in 0..64: abs(X[i] * Y[i]))
+}
+@topology mem_layout(X, Y) {
+  tier.residency(X, l1_stream)
+  tier.residency(Y, l1_stream)
+}
+@wave pipe<W=16>(X, Y) verifies_algebraic(spec) {
+  %z0:f32 = const.f32(0.0)
+  %acc0:v<16,f32> = splat<16,f32>(%z0)
+  wave.for %i = 0 to 64 step 16 unroll(1) iter(%acc = %acc0) -> (%acc_out) {
+    proof.terminates(steps = 4)
+    proof.affine_bounds(%i + 15 < 64)
+    %vx:v<16,f32> = load.vec<16>(X, %i, align=64)
+    %vy:v<16,f32> = load.vec<16>(Y, %i, align=64)
+    %acc1:v<16,f32> = ffma(%vx, %vy, %acc)
+    wave.yield(%acc1)
+  }
+  %res:f32 = reduce.add(%acc_out)
+  wave.return(%res)
+}
+@silicon[x86_64.avx512_zen5] lowers(pipe<W=16>) verifies_hybrid(spec) {
+  abi.reg_graph in(X=>rcx, Y=>rdx, ctx=>r9) out(result=>xmm0) clobber(rax, rcx, rdx, r8, r9, r10, r11, zmm0..zmm5) preserve(win64_nonvolatile)
+  code.dsb_align(auto)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, evex_avx512f, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)jots";
+
+    const std::string zmm_saxpy_f64 = R"jots(@unit zmm_saxpy_f64
+@cap.grant(none)
+@axiom spec(X:region<f64, 32>, Y:region_mut<f64, 32>, a:f64) -> void {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(zmm_saxpy_f64)
+  req proof.align(X, 64)
+  req proof.align(Y, 64)
+  req region.disjoint(X, Y)
+  ensures forall(i in 0..32: Y'[i] == fma(a, X[i], Y[i]))
+  ensures writes(Y)
+}
+@topology mem_layout(X, Y) {
+  tier.residency(X, l1_stream)
+  tier.residency(Y, l1_stream)
+}
+@wave pipe<W=8>(X, Y, a) verifies_algebraic(spec) {
+  %va:v<8,f64> = splat<8,f64>(a)
+  wave.for %i = 0 to 32 step 8 unroll(1) {
+    proof.terminates(steps = 4)
+    proof.affine_bounds(%i + 7 < 32)
+    %vx:v<8,f64> = load.vec<8>(X, %i, align=64)
+    %vy:v<8,f64> = load.vec<8>(Y, %i, align=64)
+    %vr:v<8,f64> = ffma(%va, %vx, %vy)
+    store.vec<8>(Y, %i, %vr, align=64)
+  }
+  wave.return_void
+}
+@silicon[x86_64.avx512_spr] lowers(pipe<W=8>) verifies_hybrid(spec) {
+  abi.reg_graph in(X=>rcx, Y=>rdx, ctx=>r9) out(none) clobber(rax, rcx, rdx, r8, r9, r10, r11, zmm0..zmm5) preserve(win64_nonvolatile)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, evex_avx512f, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)jots";
+
+    unsigned passed = 0;
+
+    // ---- 1. M-3a: @silicon[...] parameterization (avx2_generic vs avx2_golden_cove vs avx2_zen4 + unroll(auto) + code.dsb_align(auto)) ----
+    {
+        const std::string s_gen = mk_avx2("x86_64.avx2_generic");
+        const std::string s_gc = mk_avx2("x86_64.avx2_golden_cove");
+        const std::string s_z4 = mk_avx2("x86_64.avx2_zen4");
+        const std::string s_bad = mk_avx2("x86_64.unknown_cpu");
+
+        auto verify_s0 = [&](const std::string& src) -> std::vector<uint8_t> {
+            auto ir = parse_jots(src);
+            check(ir.has_value(), "M-3a parse_jots failed");
+            auto irc = verify_ir(*ir);
+            check(irc.ok, "M-3a verify_ir failed");
+            auto cu = compile_wave_unit(*ir);
+            check(cu.has_value(), "M-3a compile_wave_unit failed");
+            auto cert = certify_unit(*ir, cu->kernel.code, cu->fn_spans);
+            check(cert.verified && !cert.uses_evex, "M-3a JOT-CERT/6 failed");
+            auto hy = verify_hybrid(*ir, cu->kernel.code, cert);
+            check(hy.verified, "M-3a JOT-HYBRID/8 failed");
+            return cu->kernel.code;
+        };
+        const auto code_gen = verify_s0(s_gen);
+        const auto code_gc = verify_s0(s_gc);
+        const auto code_z4 = verify_s0(s_z4);
+        check(code_gen != code_z4, "M-3a avx2_generic and avx2_zen4 should emit distinct code under unroll(auto)/dsb_align(auto)");
+        check(!code_gc.empty(), "M-3a avx2_golden_cove code empty");
+
+        // Unknown target rejected in Stage 0
+        auto ir_bad = parse_jots(s_bad);
+        check(ir_bad.has_value() && !verify_ir(*ir_bad).ok, "M-3a Stage 0 should reject unknown @silicon target");
+
+        // Pure toolchain: jotverify + jotbuild + jothybrid
+        const fs::path p_gen = tmp / "m3_avx2_gen.jots";
+        const fs::path p_z4 = tmp / "m3_avx2_z4.jots";
+        const fs::path p_bad = tmp / "m3_avx2_bad.jots";
+        const fs::path b_gen = tmp / ("m3_avx2_gen" + lib_ext);
+        const fs::path b_z4 = tmp / ("m3_avx2_z4" + lib_ext);
+        write_str(p_gen, s_gen);
+        write_str(p_z4, s_z4);
+        write_str(p_bad, s_bad);
+        for (const auto& [jp, bp] : std::vector<std::pair<fs::path, fs::path>>{{p_gen, b_gen}, {p_z4, b_z4}}) {
+            auto [rv, ov] = quote_run_cmd(jotverify_bin.string(), {jp.string()});
+            check(rv == 0 && ov.contains("VERIFIED "), "M-3a pure jotverify failed: " + ov);
+            auto [rb, ob] = quote_run_cmd(jotbuild_bin.string(), {jp.string(), "--format", lib_fmt, "-o", bp.string()});
+            check(rb == 0 && fs::exists(bp), "M-3a pure jotbuild failed: " + ob);
+            auto [rh, oh] = quote_run_cmd(jothybrid_bin.string(), {jp.string(), "--binary", bp.string(), "--no-cache"});
+            check(rh == 0 && oh.contains("VERIFIED "), "M-3a pure jothybrid failed: " + oh);
+        }
+        check(read_bytes(b_gen) != read_bytes(b_z4), "M-3a pure jotbuild avx2_generic != avx2_zen4");
+        auto [rv_b, ov_b] = quote_run_cmd(jotverify_bin.string(), {p_bad.string()});
+        check(rv_b != 0, "M-3a pure jotverify should reject unknown target: " + ov_b);
+        auto [rb_b, ob_b] = quote_run_cmd(jotbuild_bin.string(), {p_bad.string(), "--format", lib_fmt, "-o", (tmp / ("bad" + lib_ext)).string()});
+        check(rb_b != 0, "M-3a pure jotbuild should reject unknown target: " + ob_b);
+        ++passed;
+    }
+
+    // ---- 2. M-3b: Phased AVX-512F EVEX (v<16,f32> SAXPY & dot, v<8,f64> SAXPY) + Zero-Trust Sabotage ----
+    {
+        const std::vector<std::pair<std::string, std::string>> evex_units = {
+            {"zmm_saxpy_f32", zmm_saxpy_f32},
+            {"zmm_dot_f32", zmm_dot_f32},
+            {"zmm_saxpy_f64", zmm_saxpy_f64},
+        };
+        fs::path first_evex_pure_lib;
+        for (const auto& [name, src] : evex_units) {
+            // Stage 0 verify_ir + compile + JOT-CERT/6 + JOT-HYBRID/8
+            auto ir = parse_jots(src);
+            check(ir.has_value(), "M-3b parse_jots " + name);
+            auto irc = verify_ir(*ir);
+            check(irc.ok && irc.contract.allow_evex, "M-3b verify_ir allow_evex " + name);
+            auto cu = compile_wave_unit(*ir);
+            check(cu.has_value(), "M-3b compile_wave_unit " + name);
+            check(std::find(cu->kernel.code.begin(), cu->kernel.code.end(), uint8_t{0x62}) != cu->kernel.code.end(),
+                  "M-3b Stage 0 code missing 0x62 EVEX byte for " + name);
+            auto cert = certify_unit(*ir, cu->kernel.code, cu->fn_spans);
+            check(cert.verified && cert.uses_evex, "M-3b JOT-CERT/6 failed for " + name);
+            auto hy = verify_hybrid(*ir, cu->kernel.code, cert);
+            check(hy.verified, "M-3b JOT-HYBRID/8 failed for " + name);
+
+            // Stage 0 CLI build + pure jotverify + pure jotbuild + pure jothybrid on BOTH Stage 0 and pure binaries!
+            const fs::path jp = tmp / (name + ".jots");
+            const fs::path s0_lib = tmp / (name + "_s0" + lib_ext);
+            const fs::path pu_lib = tmp / (name + "_pu" + lib_ext);
+            write_str(jp, src);
+            auto [rs0, os0] = quote_run_cmd(jot_s0.string(), {"build", jp.string(), "--format", lib_fmt, "-o", s0_lib.string(), "--no-cache"});
+            check(rs0 == 0 && fs::exists(s0_lib), "M-3b Stage 0 jot build failed for " + name + ": " + os0);
+            auto [rv, ov] = quote_run_cmd(jotverify_bin.string(), {jp.string()});
+            check(rv == 0 && ov.contains("VERIFIED "), "M-3b pure jotverify failed for " + name + ": " + ov);
+            auto [rb, ob] = quote_run_cmd(jotbuild_bin.string(), {jp.string(), "--format", lib_fmt, "-o", pu_lib.string()});
+            check(rb == 0 && fs::exists(pu_lib), "M-3b pure jotbuild failed for " + name + ": " + ob);
+            check(read_bytes(pu_lib).find('\x62') != std::string::npos, "M-3b pure jotbuild missing 0x62 EVEX for " + name);
+            auto [rh1, oh1] = quote_run_cmd(jothybrid_bin.string(), {jp.string(), "--binary", pu_lib.string(), "--no-cache"});
+            check(rh1 == 0 && oh1.contains("VERIFIED "), "M-3b pure jothybrid(pure) failed for " + name + ": " + oh1);
+            auto [rh2, oh2] = quote_run_cmd(jothybrid_bin.string(), {jp.string(), "--binary", s0_lib.string(), "--no-cache"});
+            check(rh2 == 0 && oh2.contains("VERIFIED "), "M-3b pure jothybrid(stage0) failed for " + name + ": " + oh2);
+            if (first_evex_pure_lib.empty()) first_evex_pure_lib = pu_lib;
+        }
+
+        // Zero-trust sabotage tests (MUST ALL REJECT):
+        // (a) v<16,f32> on x86_64.avx2_golden_cove -> ir.avx512_forbidden
+        std::string neg_zmm_avx2 = zmm_saxpy_f32;
+        neg_zmm_avx2.replace(neg_zmm_avx2.find("x86_64.avx512_zen5"), 18, "x86_64.avx2_golden_cove");
+        neg_zmm_avx2.replace(neg_zmm_avx2.find("evex_avx512f"), 12, "no_evex");
+        auto ir_neg = parse_jots(neg_zmm_avx2);
+        check(ir_neg.has_value() && !verify_ir(*ir_neg).ok, "M-3b Stage 0 must reject v<16,f32> on avx2_golden_cove");
+        const fs::path p_neg = tmp / "m3_neg_zmm_avx2.jots";
+        write_str(p_neg, neg_zmm_avx2);
+        auto [rv_n, ov_n] = quote_run_cmd(jotverify_bin.string(), {p_neg.string()});
+        check(rv_n != 0 && ov_n.contains("ir.avx512_forbidden"), "M-3b pure jotverify must emit ir.avx512_forbidden: " + ov_n);
+
+        // (b) Raw 0x62 EVEX byte rejected by JOT-CERT/6 when allow_evex == false (hazard.evex)
+        {
+            const std::vector<uint8_t> evex_mov = {0x62, 0xF1, 0x7C, 0x48, 0x10, 0x01, 0xC5, 0xF8, 0x77, 0xC3};
+            auto ir_noevex = parse_jots(mk_avx2("x86_64.avx2_golden_cove"));
+            check(ir_noevex.has_value(), "M-3b parse ir_noevex");
+            auto cert_rej = certify_unit(*ir_noevex, evex_mov);
+            check(!cert_rej.verified && std::any_of(cert_rej.diagnostics.begin(), cert_rej.diagnostics.end(),
+                                                    [](const auto& d) { return d.code == "hazard.evex"; }),
+                  "M-3b JOT-CERT/6 must reject 0x62 with hazard.evex when allow_evex=false");
+
+            // (c) Raw EVEX with zmm16 (P0 R'=0 -> 0xE1) or opmask k1 (P2=0x49) rejected even with allow_evex=true!
+            auto ir_evex = parse_jots(zmm_saxpy_f32);
+            check(ir_evex.has_value(), "M-3b parse ir_evex");
+            std::vector<uint8_t> k_z16 = evex_mov;
+            k_z16[1] = 0xE1;  // R'=0 (zmm16+)
+            check(!certify_unit(*ir_evex, k_z16).verified, "M-3b JOT-CERT/6 must reject EVEX zmm16+");
+            std::vector<uint8_t> k_km = evex_mov;
+            k_km[3] = 0x49;  // aaa=1 (opmask k1)
+            check(!certify_unit(*ir_evex, k_km).verified, "M-3b JOT-CERT/6 must reject EVEX opmask k1");
+        }
+
+        // (d) Pure jothybrid rejects EVEX binary when checked against avx2_golden_cove or avx512_zen5+no_evex
+        const fs::path p_gc = tmp / "m3_sab_gc.jots";
+        const fs::path p_z5ne = tmp / "m3_sab_z5ne.jots";
+        write_str(p_gc, mk_avx2("x86_64.avx2_golden_cove"));
+        write_str(p_z5ne, mk_avx2("x86_64.avx512_zen5"));
+        auto [rh_s1, oh_s1] = quote_run_cmd(jothybrid_bin.string(), {p_gc.string(), "--binary", first_evex_pure_lib.string(), "--no-cache"});
+        check(rh_s1 != 0 && oh_s1.contains("tcb.decode"), "M-3b pure jothybrid must reject EVEX binary vs avx2_golden_cove: " + oh_s1);
+        auto [rh_s2, oh_s2] = quote_run_cmd(jothybrid_bin.string(), {p_z5ne.string(), "--binary", first_evex_pure_lib.string(), "--no-cache"});
+        check(rh_s2 != 0 && oh_s2.contains("tcb.decode"), "M-3b pure jothybrid must reject EVEX binary vs avx512_zen5+no_evex: " + oh_s2);
+
+        // (e) Optional live AVX-512F silicon execution ONLY on Win64 when host OS enables AVX-512 (CI-safe!)
+#if defined(_WIN32)
+        if (auto pr = probe_silicon(); pr && pr->avx512_os_enabled) {
+            auto ir_d = parse_jots(zmm_dot_f32);
+            check(ir_d.has_value(), "M-3b live dot parse");
+            auto irc_d = verify_ir(*ir_d);
+            auto cu_d = compile_wave_unit(*ir_d);
+            check(irc_d.ok && cu_d.has_value(), "M-3b live dot compile");
+            auto cert_d = certify_unit(*ir_d, cu_d->kernel.code, cu_d->fn_spans);
+            check(cert_d.verified, "M-3b live dot certify");
+            auto loaded = ExecutableUnit::load(cu_d->kernel.code, cert_d, abi::KernelAbi::WaveGeneric, 64);
+            check(loaded.has_value(), "M-3b live dot ExecutableUnit::load");
+            alignas(64) float ax[64], ay[64];
+            float expected = 0.0f;
+            for (int i = 0; i < 64; ++i) {
+                ax[i] = float(i + 1);
+                ay[i] = 0.5f;
+                expected += ax[i] * ay[i];
+            }
+            using DotZmmFn = float (*)(const float*, const float*, const void*, const void*);
+            const float got = loaded->entry<DotZmmFn>()(ax, ay, nullptr, &abi::kRodata);
+            check(std::abs(got - expected) < 1e-3f, std::format("M-3b live AVX-512 dot mismatch: got={} exp={}", got, expected));
+        }
+#endif
+        ++passed;
+    }
+
+    // ---- 3. M-4: jot specialize (Stage 0 + Pure Toolchain + jotprobe recommended_silicon) ----
+    {
+        // Pure jotprobe emits recommended_silicon
+        auto [rpr, opr] = quote_run_cmd(jotprobe_bin.string(), {"--json"});
+        check(rpr == 0 && opr.contains("\"schema\":\"jot.silicon_probe/1\"") && opr.contains("\"recommended_silicon\":\"x86_64."),
+              "M-4 pure jotprobe missing recommended_silicon: " + opr);
+
+        const fs::path u_avx2 = tmp / "m4_saxpy.jots";
+        const fs::path u_evex = tmp / "m4_evex.jots";
+        const fs::path prof_z4 = tmp / "m4_zen4.json";
+        const fs::path prof_z5 = tmp / "m4_zen5.json";
+        write_str(u_avx2, mk_avx2("x86_64.avx2_generic"));
+        write_str(u_evex, zmm_saxpy_f32);
+        write_str(prof_z4,
+                  "{\"schema\":\"jot.silicon_probe/1\",\"vendor\":\"AuthenticAMD\",\"brand\":\"AMD Ryzen 9 7950X\","
+                  "\"avx2\":true,\"fma3\":true,\"avx512f_hw\":false,\"avx512_os_enabled\":false,"
+                  "\"l1d_bytes\":32768,\"l2_bytes\":1048576,\"cache_line_bytes\":64,"
+                  "\"recommended_silicon\":\"x86_64.avx2_zen4\"}");
+        write_str(prof_z5,
+                  "{\"schema\":\"jot.silicon_probe/1\",\"vendor\":\"AuthenticAMD\",\"brand\":\"AMD Ryzen 7 9800X3D\","
+                  "\"avx2\":true,\"fma3\":true,\"avx512f_hw\":true,\"avx512_os_enabled\":true,"
+                  "\"l1d_bytes\":49152,\"l2_bytes\":1048576,\"cache_line_bytes\":64,"
+                  "\"recommended_silicon\":\"x86_64.avx512_zen5\"}");
+
+        // Stage 0: --probe + --emit-source + --verify + --json
+        const fs::path s0_p_lib = tmp / ("m4_s0_probe" + lib_ext);
+        const fs::path s0_p_src = tmp / "m4_s0_probe.jots";
+        auto [r0p, o0p] = quote_run_cmd(
+            jot_s0.string(), {"specialize", u_avx2.string(), "--probe", "--verify", "--format", lib_fmt, "-o", s0_p_lib.string(),
+                              "--emit-source", s0_p_src.string(), "--json", "--no-cache"});
+        check(r0p == 0 && o0p.contains("\"schema\":\"jot.specialize/1\"") && o0p.contains("\"verdict\":\"VERIFIED\"") &&
+                  o0p.contains("\"axiom_preserved\":true") && o0p.contains("\"verified\":true"),
+              "M-4 Stage 0 specialize --probe failed: " + o0p);
+        check(fs::exists(s0_p_lib) && read_bytes(s0_p_lib).contains("silicon_profile="), "M-4 Stage 0 --probe artifact missing silicon_profile=");
+        check(fs::exists(s0_p_src) && read_bytes(s0_p_src).contains("@silicon[x86_64."), "M-4 Stage 0 --emit-source missing @silicon");
+
+        // Stage 0: --silicon-profile zen4.json
+        const fs::path s0_z4 = tmp / ("m4_s0_z4" + lib_ext);
+        auto [r0z, o0z] = quote_run_cmd(
+            jot_s0.string(), {"specialize", u_avx2.string(), "--silicon-profile", prof_z4.string(), "--verify", "--format", lib_fmt,
+                              "-o", s0_z4.string(), "--json", "--no-cache"});
+        check(r0z == 0 && o0z.contains("\"target\":\"x86_64.avx2_zen4\"") && read_bytes(s0_z4).contains("target=x86_64.avx2_zen4"),
+              "M-4 Stage 0 specialize --silicon-profile zen4 failed: " + o0z);
+
+        // Stage 0: negative (EVEX unit -> avx2_zen4 rejected, no output written)
+        const fs::path s0_bad = tmp / ("m4_s0_bad" + lib_ext);
+        auto [r0b, o0b] = quote_run_cmd(
+            jot_s0.string(), {"specialize", u_evex.string(), "--silicon-profile", prof_z4.string(), "--format", lib_fmt, "-o", s0_bad.string(), "--json"});
+        check(r0b != 0 && !fs::exists(s0_bad), "M-4 Stage 0 must reject EVEX unit -> avx2_zen4: " + o0b);
+
+        // Pure jot: --probe + --emit-source + --verify + --json
+        const fs::path pu_p_lib = tmp / ("m4_pu_probe" + lib_ext);
+        const fs::path pu_p_src = tmp / "m4_pu_probe.jots";
+        auto [rpp, opp] = quote_run_cmd(
+            jot_pure_bin.string(), {"specialize", u_avx2.string(), "--tools-dir", ptc.tools_dir.string(), "--probe", "--verify",
+                                    "--format", lib_fmt, "-o", pu_p_lib.string(), "--emit-source", pu_p_src.string(), "--json"});
+        check(rpp == 0 && opp.contains("\"schema\":\"jot.specialize/1\"") && opp.contains("\"toolchain\":\"pure-jots\"") &&
+                  opp.contains("\"verdict\":\"VERIFIED\"") && opp.contains("\"axiom_preserved\":true") && opp.contains("\"verified\":true"),
+              "M-4 Pure jot specialize --probe failed: " + opp);
+        check(fs::exists(pu_p_lib) && read_bytes(pu_p_lib).contains("silicon_profile="), "M-4 Pure jot --probe artifact missing silicon_profile=");
+        check(fs::exists(pu_p_src) && read_bytes(pu_p_src).contains("@silicon[x86_64."), "M-4 Pure jot --emit-source missing @silicon");
+
+        // Pure jot: --silicon-profile zen4.json & zen5.json (EVEX) + negative rejection
+        const fs::path pu_z4 = tmp / ("m4_pu_z4" + lib_ext);
+        const fs::path pu_z5 = tmp / ("m4_pu_z5" + lib_ext);
+        const fs::path pu_bad = tmp / ("m4_pu_bad" + lib_ext);
+        auto [rp4, op4] = quote_run_cmd(
+            jot_pure_bin.string(), {"specialize", u_avx2.string(), "--tools-dir", ptc.tools_dir.string(), "--silicon-profile", prof_z4.string(),
+                                    "--verify", "--format", lib_fmt, "-o", pu_z4.string(), "--json"});
+        check(rp4 == 0 && op4.contains("\"target\":\"x86_64.avx2_zen4\"") && fs::exists(pu_z4), "M-4 Pure jot zen4 failed: " + op4);
+        auto [rp5, op5] = quote_run_cmd(
+            jot_pure_bin.string(), {"specialize", u_evex.string(), "--tools-dir", ptc.tools_dir.string(), "--silicon-profile", prof_z5.string(),
+                                    "--verify", "--format", lib_fmt, "-o", pu_z5.string(), "--json"});
+        check(rp5 == 0 && op5.contains("\"target\":\"x86_64.avx512_zen5\"") && fs::exists(pu_z5), "M-4 Pure jot zen5 EVEX failed: " + op5);
+        auto [rpb, opb] = quote_run_cmd(
+            jot_pure_bin.string(), {"specialize", u_evex.string(), "--tools-dir", ptc.tools_dir.string(), "--silicon-profile", prof_z4.string(),
+                                    "--format", lib_fmt, "-o", pu_bad.string(), "--json"});
+        check(rpb != 0 && !fs::exists(pu_bad), "M-4 Pure jot must reject EVEX unit -> avx2_zen4: " + opb);
+        ++passed;
+    }
+
+    fs::remove_all(tmp, ec);
+    std::printf("    [v0.5.4] M-3 @silicon Parameterization + Phased AVX-512F EVEX & M-4 jot specialize (%u passed, 0 failed)\n", passed);
+}
+
 }  // namespace
 
 void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -11017,6 +11449,9 @@ void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(117, "v0.5.3 G-2 PTX TensorCore/WarpShuffle, G-1 Pure/Standalone GPU Caps & M-5 General-Purpose jot morph --swap", [] {
         test_phase_7_45_v053();
+    });
+    suite(118, "v0.5.4 M-3 @silicon Parameterization + Phased AVX-512F EVEX & M-4 jot specialize (Stage 0 + Pure)", [] {
+        test_phase_7_46_v054();
     });
 }
 

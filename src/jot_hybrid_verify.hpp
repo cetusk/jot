@@ -1241,6 +1241,38 @@ inline std::vector<ScalarLeaf> scalar_leaves(const TypeRegistry& T, const std::s
 // A wave.while with or without iter values (a loop without any has the bare head).
 inline bool is_while_head(std::string_view h) { return h == "wave.while" || h.starts_with("wave.while "); }
 
+// v0.5.4 (M-3): resolve `unroll(auto)` on wave.for statements using @silicon[<target>] SiliconSpec.
+inline bool has_unroll_auto(const UnitIR& ir) {
+    std::function<bool(const std::vector<Stmt>&)> go = [&](const std::vector<Stmt>& body) {
+        for (const Stmt& s : body) {
+            if (s.head.find(" unroll(auto)") != std::string::npos || go(s.body)) return true;
+        }
+        return false;
+    };
+    for (const Directive& d : ir.directives) {
+        if ((d.name == "wave" || d.name == "fn") && go(d.body)) return true;
+    }
+    return false;
+}
+inline void lower_unroll_auto(UnitIR& ir) {
+    uint32_t u = 4;
+    if (const Directive* si = ir.find("silicon")) {
+        if (const SiliconSpec* sp = lookup_silicon_target(si->target)) u = sp->default_fma_unroll;
+    }
+    const std::string rep = std::format(" unroll({})", u);
+    std::function<void(std::vector<Stmt>&)> go = [&](std::vector<Stmt>& body) {
+        for (Stmt& s : body) {
+            for (size_t p = s.head.find(" unroll(auto)"); p != std::string::npos; p = s.head.find(" unroll(auto)", p + rep.size())) {
+                s.head.replace(p, 13, rep);
+            }
+            go(s.body);
+        }
+    };
+    for (Directive& d : ir.directives) {
+        if (d.name == "wave" || d.name == "fn") go(d.body);
+    }
+}
+
 inline UnitModel build_model(const UnitIR& source) {
     UnitModel M;
     {
@@ -1255,7 +1287,7 @@ inline UnitModel build_model(const UnitIR& source) {
     // function of this IR); the model reasons about exactly that lowered program, every @fn body included.
     std::optional<inl::Result> inlined = inline_module_calls(source);
     if (inlined) M.inlined_sites = inlined->sites;
-    if (inlined || M.pool || has_elem_ops(source)) {
+    if (inlined || M.pool || has_elem_ops(source) || has_unroll_auto(source)) {
         auto own = std::make_shared<UnitIR>(inlined ? std::move(inlined->ir) : source);
         if (M.pool && !lower_const_len(*own, M.pool.get(), M.error)) return M;
         {  // Phase 4.3: an SSA element index needs its static bounds witness, exactly as the compilers require it
@@ -1266,6 +1298,7 @@ inline UnitModel build_model(const UnitIR& source) {
             if (!M.error.empty()) return M;
         }
         if (!lower_elem_ops(*own, M.error)) return M;
+        lower_unroll_auto(*own);
         M.lowered = std::move(own);
     }
     const UnitIR& ir = M.lowered ? *M.lowered : source;
@@ -1858,8 +1891,9 @@ struct XInst {
     Flow flow = Flow::Seq;
     int64_t target = -1;
     bool vex = false;
+    bool evex = false;
     uint8_t map = 0, pp = 0, opc = 0;
-    bool W = false, L = false;  // legacy: W <=> REX.W selects a 64-bit operand (false for the byte forms, which ignore REX.W)
+    bool W = false, L = false, L2 = false;  // L2: 512-bit ZMM EVEX; legacy: W <=> REX.W selects a 64-bit operand
     // legacy
     uint8_t op = 0, op2 = 0;
     bool two_byte = false, o66 = false, f3 = false;
@@ -1908,7 +1942,7 @@ struct Cursor {
     }
 };
 
-inline void modrm(Cursor& c, XInst& x, unsigned R, unsigned X, unsigned B, bool vsib) {
+inline void modrm(Cursor& c, XInst& x, unsigned R, unsigned X, unsigned B, bool vsib, int32_t disp8_scale = 1) {
     const uint8_t b = c.u8();
     const unsigned mod = b >> 6;
     x.has_modrm = true;
@@ -1940,7 +1974,38 @@ inline void modrm(Cursor& c, XInst& x, unsigned R, unsigned X, unsigned B, bool 
     } else {
         x.m.base = int(rm | (B << 3));
     }
-    x.m.disp = c.sdisp(disp);
+    x.m.disp = disp == 1 ? c.sdisp(1) * int64_t(disp8_scale) : c.sdisp(disp);
+}
+
+inline bool decode_evex(Cursor& c, XInst& x) {
+    const uint8_t esc = c.u8();
+    if (esc != 0x62) return false;
+    const uint8_t p0 = c.u8(), p1 = c.u8(), p2 = c.u8();
+    if (!c.ok || (p0 & 0x1Cu) != 0x10u || (p1 & 0x04u) == 0 || p2 != 0x48u) return false;
+    const unsigned R = ((p0 >> 7) & 1u) ^ 1u;
+    const unsigned X = ((p0 >> 6) & 1u) ^ 1u;
+    const unsigned B = ((p0 >> 5) & 1u) ^ 1u;
+    const unsigned map = p0 & 3u;
+    const unsigned W = (p1 >> 7) & 1u;
+    const unsigned vvvv = (~unsigned(p1) >> 3) & 15u;
+    const unsigned pp = p1 & 3u;
+    x.vex = true;
+    x.evex = true;
+    x.map = uint8_t(map);
+    x.pp = uint8_t(pp);
+    x.W = W != 0;
+    x.L = true;
+    x.L2 = true;
+    x.vvvv = int(vvvv);
+    x.opc = c.u8();
+    const tcb_detail::EvexOp* e = tcb_detail::find_evex(uint8_t(map), uint8_t(pp), uint8_t(W), x.opc);
+    if (!e) return false;
+    modrm(c, x, R, X, B, false, e->disp8_scale);
+    if (e->imm8) {
+        x.has_imm = true;
+        x.imm = c.u8();
+    }
+    return c.ok;
 }
 
 inline bool decode_vex(Cursor& c, XInst& x) {
@@ -2105,7 +2170,8 @@ inline std::expected<std::vector<XInst>, std::string> recover_operands(std::span
         uint8_t rex = 0;
         if (c.p < code.size() && (code[c.p] & 0xF0) == 0x40) rex = code[c.p++];
         bool ok = false;
-        if (c.p < code.size() && (code[c.p] == 0xC4 || code[c.p] == 0xC5)) ok = xdec::decode_vex(c, x);
+        if (c.p < code.size() && code[c.p] == 0x62) ok = xdec::decode_evex(c, x);
+        else if (c.p < code.size() && (code[c.p] == 0xC4 || code[c.p] == 0xC5)) ok = xdec::decode_vex(c, x);
         else ok = xdec::decode_legacy(c, x, rex, o66, f3);
         x.length = c.p - d.offset;
         if (!ok || x.length != d.length) {
@@ -8749,7 +8815,7 @@ private:
             }
             return finish(r);
         };
-        const int64_t packed = L ? 32 : 16;
+        const int64_t packed = x.L2 ? 64 : L ? 32 : 16;
         if (x.map == 1) {
             const uint8_t o = x.opc;
             if (o == 0x77) {  // vzeroupper
@@ -8999,7 +9065,7 @@ private:
                 access(i, s, x.m, packed, true, &act);
                 return;
             }
-            if (o == 0x59 || (o == 0x19 && !x.W)) {  // vpbroadcastq / vbroadcastsd
+            if (o == 0x59 || (o == 0x19 && (!x.W || x.evex))) {  // vpbroadcastq / vbroadcastsd
                 std::optional<uint64_t> q;
                 if (x.mem) q = qu(load_vec(i, s, x.m, 8, true), 0);
                 else q = qu(vreg(x.rm), 0);
@@ -9112,6 +9178,14 @@ private:
         }
         // map 3
         const uint8_t o = x.opc;
+        if (o == 0x1B && x.evex && x.pp == 1 && x.W) {  // vextractf64x4 ymm/m256, zmm, imm8
+            if (x.mem) {
+                access(i, s, x.m, 32, true);
+                return;
+            }
+            vreg(x.rm) = unknown_vec(true);
+            return;
+        }
         if (o == 0x19 || o == 0x39) {  // vextractf128 / vextracti128 r/m, ymm, imm
             if (x.mem) {
                 access(i, s, x.m, 16, true);
@@ -13666,9 +13740,9 @@ struct IVal {
     enum K : uint8_t { Int, F64, Vec, Region };
     K k = Int;
     uint64_t u = 0;                  // Int / F64 bits
-    std::array<uint64_t, 4> v{};     // Vec: 4 x 64-bit lanes (v<4,f64> bits, v<4,u64>, mask<4> all-ones / zero), or the
-                                     // 8 x 32-bit lanes of v<8,f32> / v<8,u32> / mask<8> in memory order (two per word)
+    std::array<uint64_t, 8> v{};     // Vec: up to 512 bits (v<16,f32> / v<8,f64> / v<8,f32> / v<4,f64> / masks)
     int region = -1;                 // Region: index into the region table
+    uint8_t vlanes = 0;              // v0.5.4 (M-3): 16 for v<16,f32>, 8 for v<8,f64>, 0 for <=256-bit
 };
 
 struct RegionBuf {
@@ -13998,14 +14072,14 @@ private:
         if (depth_mode) return x == 0 || y == 0 ? z : std::max(x + y - 1, z) + 1;
         return uint32_t(fbits(ffma_f(std::bit_cast<float>(x), std::bit_cast<float>(y), std::bit_cast<float>(z))));
     }
-    static bool is_vec8(std::string_view t) { return t == "v<8,f32>" || t == "v<8,u32>" || t == "v<8,i32>" || t == "mask<8>"; }
+    static bool is_vec8(std::string_view t) { return t == "v<8,f32>" || t == "v<8,u32>" || t == "v<8,i32>" || t == "mask<8>" || t == "v<16,f32>"; }
     // x86 / IR fmax and fmin: the second operand unless the first one is strictly greater / less
     static uint32_t max32(uint32_t x, uint32_t y) { return std::bit_cast<float>(x) > std::bit_cast<float>(y) ? x : y; }
     static uint32_t min32(uint32_t x, uint32_t y) { return std::bit_cast<float>(x) < std::bit_cast<float>(y) ? x : y; }
     // store.vec<W> / store.vec_nt<8> / store.masked<W>: every (active) lane in lane order
     bool store_vec(Frame& F, const std::string& name, const std::vector<std::string>& a) {
         const bool masked = name.starts_with("store.masked<"), nt = name == "store.vec_nt<8>";
-        const size_t lanes = name.ends_with("<8>") ? 8 : name.ends_with("<4>") ? 4 : 0;
+        const size_t lanes = name.ends_with("<16>") ? 16 : name.ends_with("<8>") ? 8 : name.ends_with("<4>") ? 4 : 0;
         // store.vec<W>(R, i, v[, align=K]) | store.vec_nt<8>(R, i, v) | store.masked<W>(R, i, mask, v)
         const bool arity = masked ? a.size() == 4 : nt ? a.size() == 3 : (a.size() == 3 || a.size() == 4);
         if (lanes == 0 || !arity) return bad(std::format("malformed {}", name));
@@ -14014,32 +14088,42 @@ private:
         auto m = masked ? val(F, a[2]) : std::optional<IVal>{};
         auto v = val(F, a[masked ? 3 : 2]);
         if (!r || !ix || !v || (masked && !m)) return false;
-        if (v->k != IVal::Vec || r->es * lanes != 32) return bad(std::format("{} of a value / region of another width", name));
+        const size_t total_bytes = r->es * lanes;
+        if (v->k != IVal::Vec || (total_bytes != 32 && total_bytes != 64)) return bad(std::format("{} of a value / region of another width", name));
         if (nt && *ix % 8 != 0) return bad(std::format("{}: element index {} of a 32-byte-aligned region is not a multiple of 8", name, *ix));
+        const bool is32 = r->es == 4;
         for (size_t l = 0; l < lanes; ++l) {
-            if (m && (lanes == 8 ? lane32(*m, l) >> 31 : m->v[l] >> 63) == 0) continue;
+            if (m && (is32 ? lane32(*m, l) >> 31 : m->v[l] >> 63) == 0) continue;
             bool ovf = false;
             const uint64_t off = mul_ck(*ix + l, r->es, ovf);
-            if (ovf || !wr_bytes(*r, off, r->es, lanes == 8 ? lane32(*v, l) : v->v[l])) return bad(err.empty() ? "vector store offset overflows" : err);
+            if (ovf || !wr_bytes(*r, off, r->es, is32 ? lane32(*v, l) : v->v[l])) return bad(err.empty() ? "vector store offset overflows" : err);
         }
         return true;
     }
-    // Definitions over v<8,f32> / v<8,u32> / mask<8> (nullopt: not an 8-lane operation).
+    // Definitions over v<8,f32> / v<16,f32> / v<8,u32> / mask<8> (nullopt: not an f32/u32/i32 vector operation).
     std::optional<bool> def8(const Def& d, Frame& F) {
         const std::string& op = d.op;
         const auto& a = d.args;
         const bool reduce = (op == "reduce.add" && (d.type == "f32" || d.type == "i32")) || op == "reduce.max";
         if (!is_vec8(d.type) && !reduce) return std::nullopt;
-        IVal r{IVal::Vec, 0, {}, -1};
+        const bool z16 = d.type == "v<16,f32>";
+        const size_t nl = z16 ? 16 : 8;
+        IVal r{IVal::Vec, 0, {}, -1, uint8_t(z16 ? 16 : 0)};
         auto put = [&] {
             F.env[d.lhs] = r;
             return true;
         };
-        if (op == "reduce.max" && d.type == "f64" && a.size() == 1) {  // Phase 4.3: fmax(fmax(v0, v2), fmax(v1, v3)), vmaxpd semantics
+        if (op == "reduce.max" && d.type == "f64" && a.size() == 1) {  // Phase 4.3 + M-3: 4-lane or 8-lane vmaxpd tree
             auto x = val(F, a[0]);
             if (!x || x->k != IVal::Vec) return bad("reduce.max of a non-vector");
             const auto mx = [](double p, double q) { return p > q ? p : q; };
-            const double v = mx(mx(bitsd(x->v[0]), bitsd(x->v[2])), mx(bitsd(x->v[1]), bitsd(x->v[3])));
+            std::array<double, 4> e{};
+            if (x->vlanes == 8) {
+                for (size_t l = 0; l < 4; ++l) e[l] = mx(bitsd(x->v[l]), bitsd(x->v[l + 4]));
+            } else {
+                for (size_t l = 0; l < 4; ++l) e[l] = bitsd(x->v[l]);
+            }
+            const double v = mx(mx(e[0], e[2]), mx(e[1], e[3]));
             F.env[d.lhs] = IVal{IVal::F64, dbits(v), {}, -1};
             return true;
         }
@@ -14068,7 +14152,7 @@ private:
             }
             return put();
         }
-        if (reduce && a.size() == 1) {  // the Tier 2 reduction window ((v0 + v4) + (v2 + v6)) + ((v1 + v5) + (v3 + v7))
+        if (reduce && a.size() == 1) {  // the Tier 2 reduction window (16->8->4->1 for v<16,f32>, 8->4->1 for v<8,f32>)
             auto x = val(F, a[0]);
             if (!x || x->k != IVal::Vec) return bad("reduce.add of a non-vector");
             if (d.type == "i32") {  // exact modulo 2^32
@@ -14079,8 +14163,14 @@ private:
             }
             if (op == "reduce.max" && depth_mode) return bad("'reduce.max' has no rounding-depth rule");
             const auto join = [&](uint32_t p, uint32_t q) { return op == "reduce.max" ? max32(p, q) : add32(p, q); };
+            std::array<uint32_t, 8> w8{};
+            if (x->vlanes == 16) {
+                for (size_t l = 0; l < 8; ++l) w8[l] = join(lane32(*x, l), lane32(*x, l + 8));
+            } else {
+                for (size_t l = 0; l < 8; ++l) w8[l] = lane32(*x, l);
+            }
             std::array<uint32_t, 4> e{};
-            for (size_t l = 0; l < 4; ++l) e[l] = join(lane32(*x, l), lane32(*x, l + 4));
+            for (size_t l = 0; l < 4; ++l) e[l] = join(w8[l], w8[l + 4]);
             F.env[d.lhs] = IVal{IVal::Int, join(join(e[0], e[2]), join(e[1], e[3])), {}, -1};
             return true;
         }
@@ -14091,7 +14181,7 @@ private:
         if (op == "splat" && a.size() == 1) {
             auto x = val(F, a[0]);
             if (!x) return false;
-            for (size_t l = 0; l < 8; ++l) put32(r, l, uint32_t(x->u));
+            for (size_t l = 0; l < nl; ++l) put32(r, l, uint32_t(x->u));
             return put();
         }
         // Phase 3.3: lane l = A[i + 2l] * B[j + 2l] + A[i + 2l + 1] * B[j + 2l + 1], exact over sign-extended bytes
@@ -14205,8 +14295,8 @@ private:
             const bool masked = op == "load.masked";
             auto m = masked && a.size() == 3 ? val(F, a[2]) : std::optional<IVal>{};
             if (!rb || !ix || (masked && !m)) return false;
-            if (rb->es != 4) return bad(std::format("{} <8> over a region of another element width", op));
-            for (size_t l = 0; l < 8; ++l) {
+            if (rb->es != 4) return bad(std::format("{} <{}> over a region of another element width", op, nl));
+            for (size_t l = 0; l < nl; ++l) {
                 if (m && lane32(*m, l) >> 31 == 0) continue;
                 uint64_t v = 0;
                 bool ovf = false;
@@ -14216,19 +14306,36 @@ private:
             }
             return put();
         }
-        if (d.type == "v<8,f32>" && (op == "fadd" || op == "fsub" || op == "fmul") && a.size() == 2) {
+        if ((d.type == "v<8,f32>" || d.type == "v<16,f32>") && (op == "fadd" || op == "fsub" || op == "fmul" || op == "fdiv") && a.size() == 2) {
             auto x = val(F, a[0]), y = val(F, a[1]);
             if (!x || !y) return false;
-            for (size_t l = 0; l < 8; ++l) {
+            for (size_t l = 0; l < nl; ++l) {
                 const uint32_t p = lane32(*x, l), q = lane32(*y, l);
-                put32(r, l, op == "fadd" ? add32(p, q) : op == "fsub" ? sub32(p, q) : mul32(p, q));
+                uint32_t res = 0;
+                if (op == "fadd") res = add32(p, q);
+                else if (op == "fsub") res = sub32(p, q);
+                else if (op == "fmul") res = mul32(p, q);
+                else res = uint32_t(fbits(x86_nan_bin(std::bit_cast<float>(p), std::bit_cast<float>(q), std::bit_cast<float>(p) / std::bit_cast<float>(q))));
+                put32(r, l, res);
             }
             return put();
         }
-        if (d.type == "v<8,f32>" && op == "ffma" && a.size() == 3) {
+        if ((d.type == "v<8,f32>" || d.type == "v<16,f32>") && (op == "fmax" || op == "fmin") && a.size() == 2 && !depth_mode) {
+            auto x = val(F, a[0]), y = val(F, a[1]);
+            if (!x || !y) return false;
+            for (size_t l = 0; l < nl; ++l) put32(r, l, op == "fmax" ? max32(lane32(*x, l), lane32(*y, l)) : min32(lane32(*x, l), lane32(*y, l)));
+            return put();
+        }
+        if ((d.type == "v<8,f32>" || d.type == "v<16,f32>") && op == "fsqrt" && a.size() == 1 && !depth_mode) {
+            auto x = val(F, a[0]);
+            if (!x) return false;
+            for (size_t l = 0; l < nl; ++l) put32(r, l, uint32_t(fbits(x86_sqrt(std::bit_cast<float>(lane32(*x, l))))));
+            return put();
+        }
+        if ((d.type == "v<8,f32>" || d.type == "v<16,f32>") && op == "ffma" && a.size() == 3) {
             auto x = val(F, a[0]), y = val(F, a[1]), z = val(F, a[2]);
             if (!x || !y || !z) return false;
-            for (size_t l = 0; l < 8; ++l) put32(r, l, fma32(lane32(*x, l), lane32(*y, l), lane32(*z, l)));
+            for (size_t l = 0; l < nl; ++l) put32(r, l, fma32(lane32(*x, l), lane32(*y, l), lane32(*z, l)));
             return put();
         }
         return bad(std::format("operation '{}' on {} is outside the interpreted subset", op, d.type));
@@ -14520,7 +14627,8 @@ private:
             for (const Stmt& b : s.body) {
                 const auto d = parse_def(b.head);
                 if (!d || trim(d->lhs) != trim(y->args[j])) continue;
-                if (d->type != "f32" && d->type != "f64" && d->type != "v<8,f32>" && d->type != "v<4,f64>") continue;
+                if (d->type != "f32" && d->type != "f64" && d->type != "v<8,f32>" && d->type != "v<4,f64>" &&
+                    d->type != "v<16,f32>" && d->type != "v<8,f64>") continue;
                 ++floats;
                 const bool sum = (d->op == "fadd" && d->args.size() == 2 && (trim(d->args[0]) == acc || trim(d->args[1]) == acc)) ||
                                  (d->op == "ffma" && d->args.size() == 3 && trim(d->args[2]) == acc);
@@ -14533,9 +14641,13 @@ private:
     IVal fp_sum(const IVal& a, const IVal& b, const std::string& t) const {
         if (t == "f32") return IVal{IVal::Int, add32(uint32_t(a.u), uint32_t(b.u)), {}, -1};
         if (t == "f64") return IVal{IVal::F64, dbits(bitsd(a.u) + bitsd(b.u)), {}, -1};
-        IVal r{IVal::Vec, 0, {}, -1};
-        if (t == "v<8,f32>") {
+        IVal r{IVal::Vec, 0, {}, -1, uint8_t(t == "v<16,f32>" ? 16 : t == "v<8,f64>" ? 8 : 0)};
+        if (t == "v<16,f32>") {
+            for (size_t l = 0; l < 16; ++l) put32(r, l, add32(lane32(a, l), lane32(b, l)));
+        } else if (t == "v<8,f32>") {
             for (size_t l = 0; l < 8; ++l) put32(r, l, add32(lane32(a, l), lane32(b, l)));
+        } else if (t == "v<8,f64>") {
+            for (size_t l = 0; l < 8; ++l) r.v[l] = dbits(bitsd(a.v[l]) + bitsd(b.v[l]));
         } else {
             for (size_t l = 0; l < 4; ++l) r.v[l] = dbits(bitsd(a.v[l]) + bitsd(b.v[l]));
         }
@@ -14549,7 +14661,7 @@ private:
         const uint64_t trips = ub > lb ? (ub - lb - 1) / st + 1 : 0;
         std::vector<std::vector<IVal>> part(U, it);  // part[u][j]: partial sum u of the split iter value j
         for (size_t u = 1; u < U; ++u) {
-            for (size_t j = 0; j < n; ++j) part[u][j] = IVal{it[j].k, 0, {}, -1};
+            for (size_t j = 0; j < n; ++j) part[u][j] = IVal{it[j].k, 0, {}, -1, it[j].vlanes};
         }
         auto once = [&](uint64_t k, size_t u) {  // one body execution; the iter values that are not split run on in `it`
             F.env[iv] = IVal{IVal::Int, lb + k * st, {}, -1};
@@ -15094,14 +15206,16 @@ private:
             if (depth_mode) return put(IVal{IVal::Int, v >= -(1 << 24) && v <= 1 << 24 ? 1u : 2u, {}, -1});  // an input, rounded at most once
             return put(IVal{IVal::Int, fbits(float(v)), {}, -1});
         }
-        // ---- binary64 scalar / v<4,f64> ----
+        // ---- binary64 scalar / v<4,f64> / v<8,f64> ----
+        const bool z8d = T == "v<8,f64>";
+        const size_t nd = z8d ? 8 : 4;
         if ((op == "fadd" || op == "fsub" || op == "fmul") && a.size() == 2) {
             auto x = val(F, a[0]), y = val(F, a[1]);
             if (!x || !y) return false;
             auto f = [&](double p, double q) { return x86_nan_bin(p, q, op == "fadd" ? p + q : op == "fsub" ? p - q : p * q); };
             if (!vec) return put(IVal{IVal::F64, dbits(f(bitsd(x->u), bitsd(y->u))), {}, -1});
-            IVal r{IVal::Vec, 0, {}, -1};
-            for (int l = 0; l < 4; ++l) r.v[size_t(l)] = dbits(f(bitsd(x->v[size_t(l)]), bitsd(y->v[size_t(l)])));
+            IVal r{IVal::Vec, 0, {}, -1, uint8_t(z8d ? 8 : 0)};
+            for (size_t l = 0; l < nd; ++l) r.v[l] = dbits(f(bitsd(x->v[l]), bitsd(y->v[l])));
             return put(r);
         }
         // Phase 2.4 scalar binary64 / cast extensions (vsubsd-family / vandpd / bit moves; strict IEEE).
@@ -15135,21 +15249,27 @@ private:
             auto x = val(F, a[0]), y = val(F, a[1]), z = val(F, a[2]);
             if (!x || !y || !z) return false;
             if (!vec) return put(IVal{IVal::F64, dbits(ffma_d(bitsd(x->u), bitsd(y->u), bitsd(z->u))), {}, -1});
-            IVal r{IVal::Vec, 0, {}, -1};
-            for (int l = 0; l < 4; ++l) r.v[size_t(l)] = dbits(ffma_d(bitsd(x->v[size_t(l)]), bitsd(y->v[size_t(l)]), bitsd(z->v[size_t(l)])));
+            IVal r{IVal::Vec, 0, {}, -1, uint8_t(z8d ? 8 : 0)};
+            for (size_t l = 0; l < nd; ++l) r.v[l] = dbits(ffma_d(bitsd(x->v[l]), bitsd(y->v[l]), bitsd(z->v[l])));
             return put(r);
         }
         if (op == "splat" && a.size() == 1) {
             auto x = val(F, a[0]);
             if (!x) return false;
-            IVal r{IVal::Vec, 0, {}, -1};
-            r.v.fill(x->u);
+            IVal r{IVal::Vec, 0, {}, -1, uint8_t(z8d ? 8 : 0)};
+            for (size_t l = 0; l < nd; ++l) r.v[l] = x->u;
             return put(r);
         }
-        if (op == "reduce.add" && a.size() == 1) {  // v<4,f64>: the Tier 2 reduction window (v0 + v2) + (v1 + v3)
+        if (op == "reduce.add" && a.size() == 1) {  // v<4,f64> or v<8,f64>: 8->4->1 / 4->1 reduction tree
             auto x = val(F, a[0]);
             if (!x || x->k != IVal::Vec) return bad("reduce.add of a non-vector");
-            const double r = (bitsd(x->v[0]) + bitsd(x->v[2])) + (bitsd(x->v[1]) + bitsd(x->v[3]));
+            std::array<double, 4> e{};
+            if (x->vlanes == 8) {
+                for (size_t l = 0; l < 4; ++l) e[l] = x86_nan_bin(bitsd(x->v[l]), bitsd(x->v[l + 4]), bitsd(x->v[l]) + bitsd(x->v[l + 4]));
+            } else {
+                for (size_t l = 0; l < 4; ++l) e[l] = bitsd(x->v[l]);
+            }
+            const double r = (e[0] + e[2]) + (e[1] + e[3]);
             return put(IVal{IVal::F64, dbits(r), {}, -1});
         }
         if (op == "iota" && (a.empty() || (a.size() == 1 && trim(a[0]).empty()))) return put(IVal{IVal::Vec, 0, {0, 1, 2, 3}, -1});
@@ -15176,14 +15296,14 @@ private:
                 m = val(F, a[2]);
                 if (!m) return false;
             }
-            IVal out2{IVal::Vec, 0, {}, -1};
-            for (int l = 0; l < 4; ++l) {
-                if (m && (m->v[size_t(l)] >> 63) == 0) continue;
+            IVal out2{IVal::Vec, 0, {}, -1, uint8_t(z8d ? 8 : 0)};
+            for (size_t l = 0; l < nd; ++l) {
+                if (m && (m->v[l] >> 63) == 0) continue;
                 uint64_t v = 0;
                 bool ovf = false;
                 const uint64_t off = mul_ck(*ix + uint64_t(l), r->es, ovf);
                 if (ovf || !rd_bytes(*r, off, r->es, v)) return bad(err.empty() ? "vector load offset overflows" : err);
-                out2.v[size_t(l)] = v;
+                out2.v[l] = v;
             }
             return put(out2);
         }
@@ -15309,14 +15429,21 @@ private:
             for (size_t l = 0; l < 4; ++l) r.v[l] = op == "fneg" ? x->v[l] ^ sign : x->v[l] & ~sign;
             return put(r);
         }
-        if ((op == "fdiv" || op == "fmin" || op == "fmax") && a.size() == 2 && T == "v<4,f64>") {
+        if ((op == "fdiv" || op == "fmin" || op == "fmax") && a.size() == 2 && (T == "v<4,f64>" || T == "v<8,f64>")) {
             auto x = val(F, a[0]), y = val(F, a[1]);
             if (!x || !y) return false;
-            IVal r{IVal::Vec, 0, {}, -1};
-            for (size_t l = 0; l < 4; ++l) {
+            IVal r{IVal::Vec, 0, {}, -1, uint8_t(z8d ? 8 : 0)};
+            for (size_t l = 0; l < nd; ++l) {
                 const double p = bitsd(x->v[l]), q = bitsd(y->v[l]);
                 r.v[l] = dbits(op == "fdiv" ? x86_nan_bin(p, q, p / q) : op == "fmin" ? (p < q ? p : q) : (p > q ? p : q));
             }
+            return put(r);
+        }
+        if (op == "fsqrt" && a.size() == 1 && (T == "v<4,f64>" || T == "v<8,f64>") && !depth_mode) {
+            auto x = val(F, a[0]);
+            if (!x) return false;
+            IVal r{IVal::Vec, 0, {}, -1, uint8_t(z8d ? 8 : 0)};
+            for (size_t l = 0; l < nd; ++l) r.v[l] = dbits(x86_sqrt(bitsd(x->v[l])));
             return put(r);
         }
         return bad(std::format("operation '{}' is outside the interpreted Phase 2.2 subset", op));
@@ -15395,7 +15522,7 @@ public:
     std::vector<Seg> segs;
     std::vector<Seg> tables;  // Phase 4.7B: every @const table as a read-only capability buffer (region: kTableRegionId + k)
     std::array<uint64_t, 16> g{};
-    std::array<std::array<uint64_t, 4>, 16> y{};
+    std::array<std::array<uint64_t, 8>, 16> y{};  // v0.5.4 (M-3): 512-bit ZMM0..ZMM15 (qwords 0..7)
     bool cf = false, zf = false, sf = false, of = false;
     // Phase 4.3: PF is modelled only as (v)ucomis* defines it (unordered); any other flag writer leaves it unknown, and a
     // condition that reads it then stops the run (setnp / jp of an f32 / f64 cmp.eq / cmp.ne)
@@ -15943,13 +16070,13 @@ private:
         return fail(std::format("'{}' (opcode {:02X}) outside the emulated subset", x.mnemonic, op));
     }
 
-    // ---- VEX ----
-    using Y = std::array<uint64_t, 4>;
+    // ---- VEX / EVEX (128 / 256 / 512-bit) ----
+    using Y = std::array<uint64_t, 8>;
     bool vld(const XInst& x, size_t bytes, Y& v) {
         v = Y{};
         if (!x.mem) {
             v = y[size_t(x.rm)];
-            for (size_t q = (bytes + 7) / 8; q < 4; ++q) v[q] = 0;  // a 1..7-byte source keeps its whole low qword
+            for (size_t q = (bytes + 7) / 8; q < 8; ++q) v[q] = 0;  // a 1..7-byte source keeps its whole low qword
             return true;
         }
         const uint64_t a = addr(x.m);
@@ -15966,8 +16093,12 @@ private:
         }
         return true;
     }
-    void put(int r, Y v, bool L) {
-        if (!L) v[2] = v[3] = 0;
+    void put(int r, Y v, bool L, bool L2 = false) {
+        if (!L && !L2) {
+            for (size_t q = 2; q < 8; ++q) v[q] = 0;
+        } else if (!L2) {
+            for (size_t q = 4; q < 8; ++q) v[q] = 0;
+        }
         y[size_t(r)] = v;
     }
     static float f32(uint64_t q, int h) { return std::bit_cast<float>(uint32_t(q >> (32 * h))); }
@@ -15978,13 +16109,16 @@ private:
 
     bool exec_vex(const XInst& x) {
         const bool L = x.L;
-        const size_t P = L ? 32 : 16;
-        const int lanes = L ? 4 : 2;
+        const bool L2 = x.L2;
+        const size_t P = L2 ? 64 : L ? 32 : 16;
+        const int lanes = L2 ? 8 : L ? 4 : 2;
         if (x.map == 1) {
             const uint8_t o = x.opc;
             if (o == 0x77) {
                 if (L) return fail("vzeroall outside the emulated subset");
-                for (auto& r : y) r[2] = r[3] = 0;
+                for (auto& r : y) {
+                    for (size_t q = 2; q < 8; ++q) r[q] = 0;
+                }
                 return true;
             }
             const bool scalar = x.pp >= 2;
@@ -16040,7 +16174,7 @@ private:
                 if (o == 0x28 && x.mem && (addr(x.m) % P) != 0) return fail("#GP: misaligned vmovaps / vmovapd");
                 Y v;
                 if (!vld(x, P, v)) return false;
-                put(x.reg, v, L);
+                put(x.reg, v, L, L2);
                 return true;
             }
             if (o == 0x2B && x.pp == 0 && x.mem) {  // vmovntps
@@ -16130,7 +16264,21 @@ private:
                 Y r = x.pp == 2 ? a : Y{};
                 if (x.pp == 2) r[0] = (a[0] & ~0xFFFFFFFFull) | (pick(0, 0) & 0xFFFFFFFFull);
                 for (size_t q = 0; x.pp == 0 && q < size_t(lanes); ++q) r[q] = (pick(q, 0) & 0xFFFFFFFFull) | (pick(q, 1) & ~0xFFFFFFFFull);
-                put(x.reg, r, x.pp == 2 ? false : L);
+                put(x.reg, r, x.pp == 2 ? false : L, x.pp == 2 ? false : L2);
+                return true;
+            }
+            if (o == 0x51 && (x.pp == 0 || x.pp == 1)) {  // vsqrtps / vsqrtpd (128 / 256 / 512-bit)
+                Y b;
+                if (!vld(x, P, b)) return false;
+                Y r{};
+                if (x.pp == 1) {
+                    for (int q = 0; q < lanes; ++q) r[size_t(q)] = dbits(x86_sqrt(bitsd(b[size_t(q)])));
+                } else {
+                    for (int q = 0; q < lanes; ++q) {
+                        r[size_t(q)] = set32(set32(0, 0, x86_sqrt(f32(b[size_t(q)], 0))), 1, x86_sqrt(f32(b[size_t(q)], 1)));
+                    }
+                }
+                put(x.reg, r, L, L2);
                 return true;
             }
             if ((o == 0x51 || o == 0x2A) && x.pp == 2) {  // vsqrtss / vcvtsi2ss
@@ -16170,7 +16318,7 @@ private:
                     if (o == 0x29 && (addr(x.m) % P) != 0) return fail("#GP: misaligned vmovaps / vmovapd store");
                     return vst(addr(x.m), y[size_t(x.reg)], P);
                 }
-                put(x.rm, y[size_t(x.reg)], L);
+                put(x.rm, y[size_t(x.reg)], L, L2);
                 return true;
             }
             if ((o == 0x10 || o == 0x11) && scalar) {
@@ -16204,8 +16352,8 @@ private:
                 if (!vld(x, P, b)) return false;
                 const Y& a = y[size_t(x.vvvv)];
                 Y r{};
-                for (int q = 0; q < 4; ++q) r[size_t(q)] = (o == 0x57 || o == 0xEF) ? a[size_t(q)] ^ b[size_t(q)] : (o == 0x54 || o == 0xDB) ? a[size_t(q)] & b[size_t(q)] : a[size_t(q)] | b[size_t(q)];
-                put(x.reg, r, L);
+                for (int q = 0; q < lanes; ++q) r[size_t(q)] = (o == 0x57 || o == 0xEF) ? a[size_t(q)] ^ b[size_t(q)] : (o == 0x54 || o == 0xDB) ? a[size_t(q)] & b[size_t(q)] : a[size_t(q)] | b[size_t(q)];
+                put(x.reg, r, L, L2);
                 return true;
             }
             if (o == 0x58 || o == 0x59 || o == 0x5C || o == 0x5E) {  // add / mul / sub / div ps pd ss sd
@@ -16223,13 +16371,13 @@ private:
                 } else if (x.pp == 1) {
                     Y r{};
                     for (int q = 0; q < lanes; ++q) r[size_t(q)] = dbits(f(bitsd(a[size_t(q)]), bitsd(b[size_t(q)])));
-                    put(x.reg, r, L);
+                    put(x.reg, r, L, L2);
                 } else {
                     Y r{};
                     for (int q = 0; q < lanes; ++q) {
                         r[size_t(q)] = set32(set32(0, 0, ff(f32(a[size_t(q)], 0), f32(b[size_t(q)], 0))), 1, ff(f32(a[size_t(q)], 1), f32(b[size_t(q)], 1)));
                     }
-                    put(x.reg, r, L);
+                    put(x.reg, r, L, L2);
                 }
                 return true;
             }
@@ -16314,7 +16462,7 @@ private:
                     const double p = bitsd(a[size_t(q)]), qq = bitsd(b[size_t(q)]);
                     r[size_t(q)] = (o == 0x5D ? p < qq : p > qq) ? a[size_t(q)] : b[size_t(q)];
                 }
-                put(x.reg, r, L);
+                put(x.reg, r, L, L2);
                 return true;
             }
             if (o == 0x2A && x.pp == 3) {  // vcvtsi2sd xmm, vvvv, r/m32|64
@@ -16361,14 +16509,18 @@ private:
             if ((o == 0x19 || o == 0x59) && x.pp == 1) {  // vbroadcastsd / vpbroadcastq
                 Y s;
                 if (!vld(x, 8, s)) return false;
-                put(x.reg, Y{s[0], s[0], s[0], s[0]}, L);
+                Y r;
+                r.fill(s[0]);
+                put(x.reg, r, L, L2);
                 return true;
             }
             if ((o == 0x18 || o == 0x58) && x.pp == 1) {  // vbroadcastss / vpbroadcastd
                 Y s;
                 if (!vld(x, 4, s)) return false;
                 const uint64_t d = (s[0] & 0xFFFFFFFFull) | ((s[0] & 0xFFFFFFFFull) << 32);
-                put(x.reg, Y{d, d, d, d}, L);
+                Y r;
+                r.fill(d);
+                put(x.reg, r, L, L2);
                 return true;
             }
             if (o == 0xF7 && x.pp != 0) {  // shlx (66) / sarx (F3) / shrx (F2) r, r/m, r: no flags
@@ -16477,7 +16629,7 @@ private:
                         for (int h = 0; h < (sc ? 1 : 2); ++h) d[size_t(q)] = set32(d[size_t(q)], h, ffma_f(f32(a[size_t(q)], h), f32(b[size_t(q)], h), f32(d[size_t(q)], h)));
                     }
                 }
-                put(x.reg, d, sc ? false : L);
+                put(x.reg, d, sc ? false : L, sc ? false : L2);
                 return true;
             }
             return fail(std::format("VEX map2 '{}' (opc {:02X}) outside the emulated subset", x.mnemonic, o));
@@ -16521,6 +16673,14 @@ private:
             Y r{};
             for (int q = 0; q < lanes; ++q) r[size_t(q)] = dbl ? rd(b[size_t(q)]) : (rf(b[size_t(q)], 0) | rf(b[size_t(q)], 1) << 32);
             put(x.reg, r, L);
+            return true;
+        }
+        if (x.map == 3 && x.opc == 0x1B && x.evex && x.pp == 1 && x.W) {  // vextractf64x4 ymm/m256, zmm, imm8
+            const Y& s = y[size_t(x.reg)];
+            const size_t hi = size_t(x.imm & 1) * 4;
+            const Y r{s[hi], s[hi + 1], s[hi + 2], s[hi + 3], 0, 0, 0, 0};
+            if (x.mem) return vst(addr(x.m), r, 32);
+            put(x.rm, r, true, false);
             return true;
         }
         if (x.map == 3 && (x.opc == 0x19 || x.opc == 0x39) && x.pp == 1) {  // vextractf128 / vextracti128 xmm/m128, ymm, imm8
@@ -17028,7 +17188,11 @@ inline void differential(const UnitModel& M, std::span<const XInst> X0, TierRepo
             if (host_mc) E.frames = map_locals(M, A);
             for (int r = 0; r < 16; ++r) E.g[size_t(r)] = 0x5A5A'0000'0000'0000ull ^ (uint64_t(r) * 0x0101'0101'0101ull) ^ g.next();
             for (auto& y : E.y) {
-                for (auto& q : y) q = g.next();
+                for (size_t qi = 0; qi < 4; ++qi) {
+                    const uint64_t v = g.next();
+                    y[qi] = v;
+                    y[qi + 4] = v ^ 0xA5A5'5A5A'A5A5'5A5Aull;
+                }
             }
             for (const auto& [name, reg] : M.reg_in) {
                 const int pi = M.param_index(name);
@@ -20945,7 +21109,11 @@ inline MRun run_machine(const UnitModel& M, std::span<const XInst> A, const Inpu
     if (host) E.frames = p22::map_locals(M, A);
     for (int r = 0; r < 16; ++r) E.g[size_t(r)] = 0x5A5A'0000'0000'0000ull ^ (uint64_t(r) * 0x0101'0101'0101ull) ^ g.next();
     for (auto& yv : E.y) {
-        for (auto& q : yv) q = g.next();
+        for (size_t qi = 0; qi < 4; ++qi) {
+            const uint64_t v = g.next();
+            yv[qi] = v;
+            yv[qi + 4] = v ^ 0xA5A5'5A5A'A5A5'5A5Aull;
+        }
     }
     for (const auto& [name, reg] : M.reg_in) {
         const int pi = M.param_index(name);

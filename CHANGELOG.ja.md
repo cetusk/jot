@@ -6,6 +6,27 @@
 
 ---
 
+## [v0.5.4] - 2027-01-02 — `@silicon[...]` 実パラメータ化＋AVX-512F EVEX 段階対応（`M-3`）＆ 現地数秒再合成 `jot specialize`（`M-4`）
+
+`v0.5.4` では、`v0.5.x` マイクロアーキテクチャ特化・`@silicon` 活用ロードマップの最終マイルストーン（**`M-3`**・**`M-4`**）を Stage 0（`src/`）および自己ホスト純 `.jots` ツール群（`tools/`）の双方で完遂するとともに、Windows CI（英語 CP1252 環境）での非 ASCII UTF-8 テストパス失敗を修正しました。ゼロトラスト Minimal TCB（`JOT-CERT/6`, `JOT-HYBRID/8`, `JOT-S1-CERT/1`）・Dual-OS 警告 0・Stage 1 クロス OS 不動点（`SHA-256(jotc2) == SHA-256(jotc3)`）を一切緩和せず維持しています。
+
+### 主な変更点
+
+- **`M-3` — `@silicon[...]` 実マイクロアーキテクチャパラメータ化 ＆ AVX-512F（EVEX / 512-bit ZMM）段階対応（`src/` + `tools/{verify,build,hybrid,jotprobe}/`）**:
+  - Stage 0（`src/jot_ir.hpp`, `src/jot_tcb.hpp`, `src/jot_wave_compiler.hpp`, `src/jot_x64_encoder.hpp`, `src/jot_hybrid_verify.hpp`）および純 `.jots` ツール群（`tools/jotprobe.jots`, `tools/verify/`, `tools/build/`, `tools/hybrid/`）へ 6 種の正規 `@silicon[...]` ターゲット（`x86_64.avx2_generic`, `x86_64.avx2_golden_cove`, `x86_64.avx2_zen4`, `x86_64.avx512_generic`, `x86_64.avx512_spr`, `x86_64.avx512_zen5`）を統合。
+  - ターゲット特性に応じて自動選択される `unroll(auto)`（FMA 並列幅に応じた 2/4/8 展開）および `code.dsb_align(auto)`（32B/64B ループ整列）を追加し、同一 L0/L2 IR からターゲット別ループ形状へ自動ローワリング可能に。
+  - 浮動小数点ホットループ向け **AVX-512F（EVEX / ZMM0..ZMM15・非マスク `k0`）** を段階導入（`v<16,f32>`, `v<8,f64>`, `load.vec<16>`, `store.vec<16>`, `f64` 向け `load.vec<8>`/`store.vec<8>`, `splat<16,f32>`, `splat<8,f64>`, `fadd`..`fsqrt`/`ffma`, `vextractf64x4` による `reduce.add`/`reduce.max`, 64B ZMM スピルスロット）。
+  - Stage 0 `JOT-CERT/6`（`JOT-EVEX512F/1`）・`JOT-HYBRID/8`（512-bit Tier 1 ZMM エミュレーション＋Tier 2 64B SMT 境界）・純 `jotverify`（`evex_avx512f XOR no_evex`, `ir.avx512_forbidden`）・純 `jotbuild`（`emit_exe.jots` 厳格 `evex_head` TCB）・純 `jothybrid`（`xd_evex`＋512-bit ZMM バンク）のすべてで厳格 EVEX ゲートを維持し、`avx2_*` ターゲットおよび `no_evex` 宣言下では `0x62` EVEX 命令を従来通りフェイルクローズ拒否（`hazard.evex`）。
+- **`M-4` — 公式現地再合成＆機械語証明コマンド `jot specialize`（`src/jot_main.cpp`, `tools/jot.jots`）**:
+  - Stage 0 および純 `.jots` 統合ドライバ `jot` の双方に `jot specialize <unit.jots> [--probe | --silicon-profile <host.json>] [--verify] [--format <dll|elf-so|pe-exe|elf-exe>] [-o <out>] [--emit-source <out.jots>] [--json] [--tools-dir <dir>]` を追加。
+  - ホスト実測（`jot probe`）または指定プロファイル（`jot.silicon_probe/1` JSON）を検証し、元ユニットの正規 `JOT-AXIOM/1` ダイジェストをピン留め → 使い捨て可能な `@silicon[...]` を書換え（必要に応じて `no_evex` ↔ `evex_avx512f` 切替）→ コンパイル前に `JOT-AXIOM/1` 不変を機械検査 → 検証＋プロファイル出自付き AOT ビルド（`--silicon-profile`）を実行し、`jot.specialize/1` JSON レシートを出力。
+- **Windows CI UTF-8 パス修正 ＆ 敵対的 Suite 118（全 `118 / 118` スイート）**:
+  - 英語 CP1252 の GitHub Actions Windows ランナーで発生した Suite 115 の日本語テストパス例外を修正（`tests/jot_tests_phase7.cpp` で `p.string()` ではなく `path_to_utf8(p)` を使用）。
+  - `M-3`（6 ターゲット・`unroll(auto)`・`code.dsb_align(auto)`・512-bit EVEX 検証＆`avx2_*` 妨害拒否・`probe_silicon().avx512_os_enabled` ガード付き実機 AVX-512F 内積）および `M-4`（Stage 0 / 純 `jot` 双方での `jot specialize`）を網羅する **Suite 118**（`tests/jot_tests_phase7.cpp`）を追加。
+  - Windows MSVC（`/W4 /WX` 警告 0）および Linux WSL2 GCC 14.3（`-Wall -Wextra -Werror` 警告 0）で全 `118 / 118` スイート PASS、`bootstrap_stage1` 不動点＆Linux Peak RSS 予算（`512 / 1,536 KiB`）無劣化、`bootstrap_pure` PASS（22 純 `.jots` プログラム・14 スイート `jottest`）。
+
+---
+
 ## [v0.5.3] - 2027-01-02 — 純ゼロトラスト GPU 実行基盤（`G-1`）・PTX TensorCore/WarpShuffle（`G-2`）・汎用 `jot morph --swap`（`M-5` / `D-2b`）
 
 `v0.5.3` では、純 `.jots` LLM 学習フィードバックから残っていた最優先 GPU 基盤と汎用ライブ換装 API（`G-1`, `G-2`, `D-2b` / `M-5`）を Stage 0 および自己ホスト純 `.jots` ツール群へ完全統合しました。ゼロトラスト Minimal TCB（`JOT-CERT/6`, `JOT-HYBRID/8`, `JOT-PTX-CERT/1`）・Dual-OS 警告 0・Stage 1 クロス OS 不動点（`SHA-256(jotc2) == SHA-256(jotc3)`）を一切緩和せず維持しています。
