@@ -46,11 +46,27 @@
 #include "jot_cli.hpp"
 #include "jot_morph.hpp"
 #include "jot_rv64_emit.hpp"
+#include "jot_specialize.hpp"
 
 namespace {
 
 using namespace jot;
 using namespace jot_cli;
+
+bool env_is_portable() {
+#ifdef _WIN32
+    char buf[64]{};
+    const DWORD n = GetEnvironmentVariableA("JOT_PORTABLE", buf, sizeof(buf));
+    if (n == 0 || n >= sizeof(buf)) return false;
+    const std::string_view v(buf, n);
+    return !v.empty() && v != "0" && v != "false" && v != "FALSE";
+#else
+    const char* v = std::getenv("JOT_PORTABLE");
+    if (!v || !*v) return false;
+    const std::string_view sv(v);
+    return sv != "0" && sv != "false" && sv != "FALSE";
+#endif
+}
 
 // =====================================================================================
 // Phase 4.2: PTX verification (`jot verify <unit> [--arch ptx]`)
@@ -910,7 +926,9 @@ void print_usage(FILE* f) {
     jot_io::println(f, "               [--max-parallel-threads <1..32>] [--ffi SLOT=add_u64|fnv1a64|fill_u8...]   (Phase 4.4 host policy; 0 = unlimited)");
     jot_io::println(f, "               [--record <trace.jotlog>]   |   jot run --replay <trace.jotlog> [<file.jots>]   (Phase 4.7C JOT-TRACE/1 deterministic replay)");
     jot_io::println(f, "           verify + W^X load + execute under the host CapPolicy sandbox and a SupervisoryWatchdog");
-    jot_io::println(f, "       jot build <file.jots> --format <coff|dll|elf-obj|elf-so|pe-exe|elf-exe|elf-kernel> [--arch x86_64|arm64] -o <out> [--emit-c-header <h>] [--emit-rs <rs>] [--emit-map] [--cpu portable|native] [--silicon-profile <host.json>] [--json]");
+    jot_io::println(f, "       jot build <file.jots> --format <coff|dll|elf-obj|elf-so|pe-exe|elf-exe|elf-kernel> [--arch x86_64|arm64] -o <out> [--emit-c-header <h>] [--emit-rs <rs>] [--emit-map] [--emit-source <out.jots>] [--portable | --cpu portable|native | --silicon-profile <host.json>] [--json]");
+    jot_io::println(f, "               DEFAULT (local native x86-64): automatically probes the host CPU, specializes @silicon[...], widens eligible 256-bit SIMD loops to 512-bit AVX-512F on AVX-512F CPUs, and verifies under pinned L0 @axiom;");
+    jot_io::println(f, "               pass --portable (or set JOT_PORTABLE=1) when building redistributable / reproducible cross-machine binaries; cross-OS and cross-ISA builds are always portable");
     jot_io::println(f, "               pe-exe / elf-exe: [--max-io-mb <MB> (256)] [--max-io-ops <N> (16777216)] [--max-alloc-mb <MB> (512)]   (0 = unlimited)");
     jot_io::println(f, "               [--sandbox <root>] [--net-loopback-only] [--env-allow <A,B,..>] [--max-parallel-threads <1..32>]   built into the program");
     jot_io::println(f, "           standalone AOT artifact of a verified pure unit (zero external assembler / linker) + C23 / Rust FFI bindings;");
@@ -941,7 +959,7 @@ void print_usage(FILE* f) {
     jot_io::println(f, "       jot probe [--json]");
     jot_io::println(f, "           Live Silicon Physics Auto-Prober (CPUID topology, FMA latency / throughput, GEMM blocking)");
     jot_io::println(f, "       jot specialize <unit.jots> [--probe | --silicon-profile <host.json>] [--verify] [--format <dll|elf-so|pe-exe|elf-exe>] [-o <out>] [--emit-source <out.jots>] [--json]");
-    jot_io::println(f, "           v0.5.4: pin L0 @axiom digest, rewrite disposable @silicon[...] to host target, re-verify (JOT-CERT/6 + JOT-HYBRID/8), emit specialized binary");
+    jot_io::println(f, "           v0.5.5: pin L0 @axiom digest, rewrite disposable @silicon[...] + widen eligible SIMD loops to AVX-512F on AVX-512F targets, re-verify (JOT-CERT/6 + JOT-HYBRID/8), emit specialized binary");
 }
 
 // Phase S2: the canonical text of ONE .jots file on stdout (LF line endings). @import directives are kept as they are and no
@@ -1460,9 +1478,9 @@ std::expected<std::string, std::string> probe_native_silicon_tag() {
 }
 
 int cmd_build(const std::vector<std::string>& args, bool json, const CacheOptions& copt) {
-    std::string file, out, c_header, rs, fmt_s, arch_s, sm_s, cpu_s, profile_path;
+    std::string file, out, c_header, rs, fmt_s, arch_s, sm_s, cpu_s, profile_path, emit_source;
     bool fmt_given = false, arch_given = false, out_given = false, h_given = false, rs_given = false, sm_given = false;
-    bool cpu_given = false, profile_given = false;
+    bool cpu_given = false, profile_given = false, portable_flag = false, emit_source_given = false;
     bool emit_map = false;  // Phase 4.7C: --emit-map writes the <out>.jotmap sidecar
     std::string bad;
     // Phase 4.4: standalone executable quotas (0: unlimited)
@@ -1474,6 +1492,11 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
         if (a == "--emit-map") {
             if (emit_map) bad = std::format("{} given twice", a);
             emit_map = true;
+            continue;
+        }
+        if (a == "--portable") {
+            if (portable_flag) bad = std::format("{} given twice", a);
+            portable_flag = true;
             continue;
         }
         if (a == "--net-loopback-only") {
@@ -1523,6 +1546,7 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
         else if (a == "-o" || a == "--output") dst = &out, seen = &out_given;
         else if (a == "--emit-c-header") dst = &c_header, seen = &h_given;
         else if (a == "--emit-rs") dst = &rs, seen = &rs_given;
+        else if (a == "--emit-source") dst = &emit_source, seen = &emit_source_given;
         else if (a == "--sm") dst = &sm_s, seen = &sm_given;
         else if (a == "--cpu") dst = &cpu_s, seen = &cpu_given;
         else if (a == "--silicon-profile") dst = &profile_path, seen = &profile_given;
@@ -1566,8 +1590,11 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
     if (bad.empty() && cpu_given && cpu_s != "native" && cpu_s != "portable") {
         bad = std::format("invalid --cpu '{}' (native|portable)", cpu_s);
     }
-    if (bad.empty() && cpu_given && cpu_s == "native" && profile_given) {
-        bad = "--cpu native and --silicon-profile are mutually exclusive";
+    if (bad.empty() && portable_flag && ((cpu_given && cpu_s == "native") || profile_given)) {
+        bad = "--portable cannot be combined with --cpu native or --silicon-profile";
+    }
+    if (bad.empty() && cpu_given && profile_given) {
+        bad = "--cpu and --silicon-profile are mutually exclusive";
     }
     if (bad.empty() && (max_io_mb || max_io_ops || max_alloc_mb) && fmt_given && fmt_s != "pe-exe" && fmt_s != "elf-exe") {
         bad = "--max-io-mb / --max-io-ops / --max-alloc-mb apply to --format pe-exe / elf-exe only";
@@ -1596,6 +1623,7 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
         std::vector<std::filesystem::path> outs{std::filesystem::absolute(out).lexically_normal()};
         if (h_given) outs.push_back(std::filesystem::absolute(c_header).lexically_normal());
         if (rs_given) outs.push_back(std::filesystem::absolute(rs).lexically_normal());
+        if (emit_source_given) outs.push_back(std::filesystem::absolute(emit_source).lexically_normal());
         if (emit_map) outs.push_back(std::filesystem::absolute(out + ".jotmap").lexically_normal());  // Phase 4.7.5B: the sidecar too
         const std::filesystem::path src = std::filesystem::absolute(file).lexically_normal();
         for (size_t i = 0; i < outs.size() && bad.empty(); ++i) {
@@ -1663,21 +1691,107 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
     Arm64Certificate arm_cert;
     aot::EmitInput in;
     std::string verify_line;
+    std::string cpu_mode = "portable";
+    std::string silicon_tag;
+    std::string silicon_target;
+    std::string emitted_source_text;
+    int widened_loops = 0;
     if (auto gir = load_jots_with_imports(file); gir && is_gpu_native_unit(*gir)) {
         return fail("aot.gpu_native_unit: a gpu.block(...) unit has no CPU lowering; build it with --format ptx");
     }
+    const bool is_local_native_fmt =
+#ifdef _WIN32
+        (*fmt == aot::Format::PeDll || *fmt == aot::Format::PeExe || *fmt == aot::Format::CoffObj);
+#else
+        (*fmt == aot::Format::ElfSo || *fmt == aot::Format::ElfExe || *fmt == aot::Format::ElfObj);
+#endif
+    const bool want_portable = portable_flag || (cpu_given && cpu_s == "portable") ||
+                               (!cpu_given && !profile_given && env_is_portable());
     if (*arch == aot::Arch::X86_64) {
-        auto p = run_pipeline(file);
-        if (!p) return fail(p.error());
-        P = std::move(*p);
-        if (!P->irc.ok) return fail("verify_ir rejected the IR: " + first_diag(P->irc.diagnostics));
-        if (!P->cert.verified) return fail(std::format("Minimal TCB ({}) rejected the machine code: {}", kCertSchema, first_diag(P->cert.diagnostics)));
-        if (!P->provenance_ok) return fail("the encoder's Silicon Provenance Map disagrees with the TCB's instruction boundaries");
-        const HybridRun H = run_hybrid(*P, copt);
-        if (!H.rep.verified) return fail(std::format("3-tier hybrid verifier ({}) verdict {}", hybrid_schema_tag(), H.rep.verdict()));
-        in = aot_input_x86(*P, true);
-        verify_line = std::format("verify_ir VERIFIED | {} VERIFIED ({} insts) | {} VERIFIED{}", kCertSchema, P->cert.inst_count, hybrid_schema_tag(),
-                                  H.hit ? " (proof cache hit)" : "");
+        if (profile_given) {
+            auto prof_txt = ir_detail::read_source(profile_path);
+            if (!prof_txt) return fail(std::format("silicon_profile.read_failed: {}", prof_txt.error()));
+            auto tag = parse_silicon_profile_json(*prof_txt);
+            if (!tag) return fail(tag.error());
+            silicon_tag = *tag;
+            cpu_mode = "profile";
+        } else if ((cpu_given && cpu_s == "native") || (!want_portable && is_local_native_fmt)) {
+            auto tag = probe_native_silicon_tag();
+            if (!tag) {
+                if (cpu_given && cpu_s == "native") return fail(tag.error());
+                cpu_mode = "portable";
+            } else {
+                silicon_tag = *tag;
+                cpu_mode = "native";
+            }
+        }
+        if (!silicon_tag.empty()) {
+            if (const size_t tpos = silicon_tag.rfind(":target="); tpos != std::string::npos) {
+                silicon_target = silicon_tag.substr(tpos + 8);
+            }
+        }
+
+        // v0.5.5: Under native/profile mode, attempt verified host specialization + AVX-512F loop widening
+        // under pinned L0 @axiom digest; gracefully fall back to @silicon-only or baseline if a custom unit
+        // constraint (e.g. tight WCET or legacy template) rejects the rewritten candidate.
+        bool built_specialized = false;
+        if (!silicon_target.empty() && lookup_silicon_target(silicon_target)) {
+            if (auto raw_src = read_file(file); raw_src) {
+                if (auto base_ir = load_jots_with_imports(file); base_ir) {
+                    const Digest base_axiom = compute_axiom_digest(*base_ir);
+                    auto try_candidate = [&](const SpecializeResult& sr) -> bool {
+                        if (!sr.error.empty()) return false;
+                        auto parsed = parse_jots(sr.text);
+                        if (!parsed) return false;
+                        auto resolved = resolve_imports(std::move(*parsed), file);
+                        if (!resolved) return false;
+                        if (compute_axiom_digest(*resolved) != base_axiom) return false;
+                        Pipeline P0;
+                        P0.path = file;
+                        P0.ir = std::move(*resolved);
+                        P0.canonical = format_jots(P0.ir);
+                        P0.jotb = serialize_jotb(P0.ir);
+                        P0.merkle = merkle_root(P0.ir);
+                        P0.irc = verify_ir(P0.ir);
+                        if (!P0.irc.ok) return false;
+                        auto P_res = finish_pipeline(std::move(P0), file, false);
+                        if (!P_res || !P_res->irc.ok || !P_res->cert.verified || !P_res->provenance_ok) return false;
+                        const HybridRun H = run_hybrid(*P_res, copt);
+                        if (!H.rep.verified) return false;
+                        P = std::move(*P_res);
+                        in = aot_input_x86(*P, true);
+                        widened_loops = sr.widened_loops;
+                        emitted_source_text = sr.text;
+                        verify_line = std::format("verify_ir VERIFIED | {} VERIFIED ({} insts) | {} VERIFIED{}", kCertSchema, P->cert.inst_count,
+                                                  hybrid_schema_tag(), H.hit ? " (proof cache hit)" : "");
+                        return true;
+                    };
+                    const SpecializeResult sr_wide = specialize_source_for_target(*raw_src, silicon_target, true);
+                    if (sr_wide.widened_loops > 0 && try_candidate(sr_wide)) {
+                        built_specialized = true;
+                    } else if (!emit_source.empty()) {
+                        const SpecializeResult sr_sil = (sr_wide.widened_loops > 0)
+                                                            ? specialize_source_for_target(*raw_src, silicon_target, false)
+                                                            : sr_wide;
+                        if (try_candidate(sr_sil)) built_specialized = true;
+                    }
+                }
+            }
+        }
+        if (!built_specialized) {
+            auto p = run_pipeline(file);
+            if (!p) return fail(p.error());
+            P = std::move(*p);
+            if (!P->irc.ok) return fail("verify_ir rejected the IR: " + first_diag(P->irc.diagnostics));
+            if (!P->cert.verified) return fail(std::format("Minimal TCB ({}) rejected the machine code: {}", kCertSchema, first_diag(P->cert.diagnostics)));
+            if (!P->provenance_ok) return fail("the encoder's Silicon Provenance Map disagrees with the TCB's instruction boundaries");
+            const HybridRun H = run_hybrid(*P, copt);
+            if (!H.rep.verified) return fail(std::format("3-tier hybrid verifier ({}) verdict {}", hybrid_schema_tag(), H.rep.verdict()));
+            in = aot_input_x86(*P, true);
+            if (emit_source_given) emitted_source_text = P->canonical;
+            verify_line = std::format("verify_ir VERIFIED | {} VERIFIED ({} insts) | {} VERIFIED{}", kCertSchema, P->cert.inst_count, hybrid_schema_tag(),
+                                      H.hit ? " (proof cache hit)" : "");
+        }
     } else {
         auto ir = load_jots_with_imports(file);
         if (!ir) {
@@ -1711,7 +1825,9 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
     }
 
     // ---- emit (in memory) -> write every artifact or none ----------------------------------------
-    if (profile_given) {
+    if (!silicon_tag.empty()) {
+        in.silicon_profile = silicon_tag;
+    } else if (profile_given) {
         auto prof_txt = ir_detail::read_source(profile_path);
         if (!prof_txt) return fail(std::format("silicon_profile.read_failed: {}", prof_txt.error()));
         auto tag = parse_silicon_profile_json(*prof_txt);
@@ -1748,6 +1864,14 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
         auto r = aot::emit_rust_ffi(in);
         if (!r) return fail(r.error());
         files.emplace_back(rs, std::move(*r));
+    }
+    if (emit_source_given) {
+        if (emitted_source_text.empty()) {
+            auto raw_src = read_file(file);
+            if (!raw_src) return fail(raw_src.error());
+            emitted_source_text = *raw_src;
+        }
+        files.emplace_back(emit_source, emitted_source_text);
     }
     std::string map_path;  // Phase 4.7C: the non-executable PC-to-line sidecar (never inside the PE / ELF image)
     size_t map_rows = 0;
@@ -1791,6 +1915,10 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
                                   .add("c_header", h_given ? jstr(c_header) : std::string("null"))
                                   .add("rust_ffi", rs_given ? jstr(rs) : std::string("null"))
                                   .add("jotmap", emit_map ? jstr(map_path) : std::string("null"))
+                                  .add("emit_source", emit_source_given ? jstr(emit_source) : std::string("null"))
+                                  .add("cpu_mode", jstr(cpu_mode))
+                                  .add("silicon_target", silicon_target.empty() ? std::string("null") : jstr(silicon_target))
+                                  .add("widened_loops", jnum(uint64_t(widened_loops)))
                                   .add("silicon_profile", in.silicon_profile.empty() ? std::string("null") : jstr(in.silicon_profile))
                                   .add("result", jstr("BUILT"))
                                   .str());
@@ -1804,7 +1932,9 @@ int cmd_build(const std::vector<std::string>& args, bool json, const CacheOption
     if (!ex.empty()) jot_io::println("  [exports]   {}", ex);
     jot_io::println("  [caps]      @cap.grant({})", granted);
     if (!policy_text.empty()) jot_io::println("  [policy]    {}", policy_text);
-    if (!in.silicon_profile.empty()) jot_io::println("  [silicon]   {}", in.silicon_profile);
+    if (!in.silicon_profile.empty()) {
+        jot_io::println("  [silicon]   {} (mode={}, widened_loops={})", in.silicon_profile, cpu_mode, widened_loops);
+    }
     jot_io::println("  [cert]      {}  cert_digest = {}", in.cert_schema, cert_digest);
     jot_io::println("  [ir_root]   {}", ir_root);
     if (h_given) jot_io::println("  [c_header]  {}  ({} B, C23 / C++23)", c_header, files[1].second.size());
@@ -2917,50 +3047,68 @@ int cmd_specialize(const std::vector<std::string>& args, bool json, const CacheO
     }
     const Digest base_axiom = compute_axiom_digest(*base_ir);
 
-    // 3. Rewrite disposable @silicon[<old>] -> @silicon[<target>] in source text
-    const size_t s_pos = src_lf.find("@silicon[");
-    if (s_pos == std::string::npos) return fail("specialize.no_silicon_block: unit has no @silicon[...] directive");
-    const size_t s_end = src_lf.find(']', s_pos + 9);
-    if (s_end == std::string::npos) return fail("specialize.malformed_silicon: missing ']' in @silicon[...]");
-    const std::string source_target = src_lf.substr(s_pos + 9, s_end - (s_pos + 9));
-    std::string rewritten = src_lf.substr(0, s_pos + 9) + target + src_lf.substr(s_end);
-
-    // 4. Re-parse rewritten source, resolve imports, and verify L0 @axiom invariance
-    auto spec_parsed = parse_jots(rewritten);
-    if (!spec_parsed) {
-        note_parse_error(spec_parsed.error(), file);
-        return fail(std::format("specialize.parse_error: {}", spec_parsed.error().str()));
-    }
-    auto spec_ir = resolve_imports(std::move(*spec_parsed), file);
-    if (!spec_ir) {
-        note_parse_error(spec_ir.error(), file);
-        return fail(std::format("specialize.import_error: {}", spec_ir.error().str()));
-    }
-    const Digest spec_axiom = compute_axiom_digest(*spec_ir);
-    if (spec_axiom != base_axiom) {
-        return fail(std::format("specialize.axiom_drift: L0 @axiom digest changed ({} != {})",
-                                to_hex(spec_axiom).substr(0, 16), to_hex(base_axiom).substr(0, 16)));
-    }
-
-    // 5. Full zero-trust verification: verify_ir + compile + JOT-CERT/6 + JOT-HYBRID/8
+    // 3-5. Rewrite disposable @silicon[...] + widen eligible 256-bit SIMD loops to 512-bit AVX-512F,
+    // verify L0 @axiom invariance, and run full zero-trust verification (verify_ir + JOT-CERT/6 + JOT-HYBRID/8).
     auto first_diag = [](const std::vector<Diagnostic>& d) {
         return d.empty() ? std::string("no diagnostic") : std::format("{} {}: {}", d.front().code, d.front().where, d.front().message);
     };
-    Pipeline P0;
-    P0.path = file;
-    P0.ir = std::move(*spec_ir);
-    P0.canonical = format_jots(P0.ir);
-    P0.jotb = serialize_jotb(P0.ir);
-    P0.merkle = merkle_root(P0.ir);
-    P0.irc = verify_ir(P0.ir);
-    auto P_res = finish_pipeline(std::move(P0), file, false);
-    if (!P_res) return fail(P_res.error());
-    Pipeline& P = *P_res;
-    if (!P.irc.ok) return fail("verify_ir rejected specialized IR: " + first_diag(P.irc.diagnostics));
-    if (!P.cert.verified) return fail(std::format("Minimal TCB ({}) rejected specialized code: {}", kCertSchema, first_diag(P.cert.diagnostics)));
-    if (!P.provenance_ok) return fail("encoder Silicon Provenance Map disagrees with TCB instruction boundaries");
-    const HybridRun H = run_hybrid(P, copt);
-    if (!H.rep.verified) return fail(std::format("3-tier hybrid verifier ({}) verdict {}", hybrid_schema_tag(), H.rep.verdict()));
+    auto verify_candidate = [&](const SpecializeResult& sr, std::optional<Pipeline>& out_P, std::optional<HybridRun>& out_H,
+                                Digest& out_axiom) -> std::string {
+        if (!sr.error.empty()) return sr.error;
+        auto spec_parsed = parse_jots(sr.text);
+        if (!spec_parsed) {
+            note_parse_error(spec_parsed.error(), file);
+            return std::format("specialize.parse_error: {}", spec_parsed.error().str());
+        }
+        auto spec_ir = resolve_imports(std::move(*spec_parsed), file);
+        if (!spec_ir) {
+            note_parse_error(spec_ir.error(), file);
+            return std::format("specialize.import_error: {}", spec_ir.error().str());
+        }
+        out_axiom = compute_axiom_digest(*spec_ir);
+        if (out_axiom != base_axiom) {
+            return std::format("specialize.axiom_drift: L0 @axiom digest changed ({} != {})",
+                               to_hex(out_axiom).substr(0, 16), to_hex(base_axiom).substr(0, 16));
+        }
+        Pipeline P0;
+        P0.path = file;
+        P0.ir = std::move(*spec_ir);
+        P0.canonical = format_jots(P0.ir);
+        P0.jotb = serialize_jotb(P0.ir);
+        P0.merkle = merkle_root(P0.ir);
+        P0.irc = verify_ir(P0.ir);
+        auto P_res = finish_pipeline(std::move(P0), file, false);
+        if (!P_res) return P_res.error();
+        if (!P_res->irc.ok) return "verify_ir rejected specialized IR: " + first_diag(P_res->irc.diagnostics);
+        if (!P_res->cert.verified) return std::format("Minimal TCB ({}) rejected specialized code: {}", kCertSchema, first_diag(P_res->cert.diagnostics));
+        if (!P_res->provenance_ok) return "encoder Silicon Provenance Map disagrees with TCB instruction boundaries";
+        HybridRun H0 = run_hybrid(*P_res, copt);
+        if (!H0.rep.verified) return std::format("3-tier hybrid verifier ({}) verdict {}", hybrid_schema_tag(), H0.rep.verdict());
+        out_P = std::move(*P_res);
+        out_H = std::move(H0);
+        return {};
+    };
+
+    SpecializeResult sr = specialize_source_for_target(src_lf, target, true);
+    std::optional<Pipeline> opt_P;
+    std::optional<HybridRun> opt_H;
+    Digest spec_axiom{};
+    std::string v_err = verify_candidate(sr, opt_P, opt_H, spec_axiom);
+    if (!v_err.empty() && sr.widened_loops > 0) {
+        // Safe fallback: if widening violates a custom tight contract (e.g. WCET), retry @silicon-only specialization
+        SpecializeResult sr_fb = specialize_source_for_target(src_lf, target, false);
+        std::string fb_err = verify_candidate(sr_fb, opt_P, opt_H, spec_axiom);
+        if (fb_err.empty()) {
+            sr = std::move(sr_fb);
+            v_err.clear();
+        }
+    }
+    if (!v_err.empty()) return fail(v_err);
+    const std::string& source_target = sr.source_target;
+    const std::string& rewritten = sr.text;
+    const int widened_loops = sr.widened_loops;
+    Pipeline& P = *opt_P;
+    const HybridRun& H = *opt_H;
 
     // 6. Emit rewritten source and/or verified binary atomically
     std::vector<std::pair<std::filesystem::path, std::string>> files;
@@ -2990,6 +3138,7 @@ int cmd_specialize(const std::vector<std::string>& args, bool json, const CacheO
                                   .add("emit_source", emit_source_given ? jstr(emit_source) : std::string("null"))
                                   .add("source_target", jstr(source_target))
                                   .add("target", jstr(target))
+                                  .add("widened_loops", jnum(uint64_t(widened_loops)))
                                   .add("silicon_profile", jstr(silicon_tag))
                                   .add("axiom_digest", jstr(axiom_hex))
                                   .add("axiom_preserved", "true")
@@ -3003,7 +3152,7 @@ int cmd_specialize(const std::vector<std::string>& args, bool json, const CacheO
         return 0;
     }
     jot_io::println("jot specialize {}  (jot.specialize/1)", file);
-    jot_io::println("  [target]    {} -> {}", source_target, target);
+    jot_io::println("  [target]    {} -> {}  (widened_loops={})", source_target, target, widened_loops);
     jot_io::println("  [silicon]   {}", silicon_tag);
     jot_io::println("  [axiom]     {}  (L0 preserved)", axiom_hex);
     jot_io::println("  [verify]    verify_ir VERIFIED | {} VERIFIED ({} insts) | {} VERIFIED{}",

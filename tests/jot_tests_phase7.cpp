@@ -4,11 +4,13 @@
 #include "jot_compositional.hpp"
 #include "jot_cross_isa_harness.hpp"
 #include "jot_kernel_emit.hpp"
+#include "jot_morph.hpp"
 #include "jot_ptx_compiler.hpp"
 #include "jot_ptx_tcb.hpp"
 #include "jot_runtime_win64.hpp"
 #include "jot_rv64_emit.hpp"
 #include "jot_silicon_probe.hpp"
+#include "jot_specialize.hpp"
 #include "jot_spirv_emit.hpp"
 #include "jot_wave_superopt.hpp"
 #include "jot_x64_encoder.hpp"
@@ -9910,13 +9912,14 @@ static void test_phase_7_43_v051() {
         auto [r2, o2] = quote_run_cmd(jot_pure_bin.string(), {"build", sample.string(), "--format", native_fmt, "--cpu", "portable", "-o", p_port.string(), "--tools-dir", ptc.tools_dir.string()});
         check(r1 == 0 && r2 == 0, "M-2 pure default/portable build failed: " + o1 + " / " + o2);
         const std::string b_def = read_bytes(p_def), b_port = read_bytes(p_port);
-        check(b_def == b_port && !b_def.contains("silicon_profile="), "M-2 pure default != portable or unexpected silicon_profile tag");
+        check(b_def.contains("silicon_profile=") && !b_port.contains("silicon_profile="),
+              "M-2 pure v0.5.5 default must auto-probe native while --cpu portable omits silicon_profile=");
 
         auto [r3, o3] = quote_run_cmd(jot_pure_bin.string(), {"build", sample.string(), "--format", native_fmt, "--cpu", "native", "-o", p_nat.string(), "--tools-dir", ptc.tools_dir.string()});
         check(r3 == 0 && o3.contains("BUILT "), "M-2 pure --cpu native build failed: " + o3);
         check(!fs::exists(fs::path(p_nat.string() + ".profile.json")), "M-2 pure --cpu native leaked temp .profile.json");
         const std::string b_nat = read_bytes(p_nat);
-        check(b_nat.contains("silicon_profile="), "M-2 pure --cpu native missing silicon_profile= in JOT-AOT/1");
+        check(b_nat.contains("silicon_profile=") && b_def == b_nat, "M-2 pure default != --cpu native or missing silicon_profile= in JOT-AOT/1");
         auto [rh3, oh3] = quote_run_cmd(jothybrid_bin.string(), {sample.string(), "--binary", p_nat.string(), "--no-cache"});
         check(rh3 == 0 && oh3.contains("VERIFIED "), "M-2 pure --cpu native failed jothybrid: " + oh3);
 
@@ -9943,10 +9946,12 @@ static void test_phase_7_43_v051() {
 
             auto [a1, oa1] = quote_run_cmd(jot_s0.string(), {"build", sample.string(), "--format", native_fmt, "-o", s0_def.string()});
             auto [a2, oa2] = quote_run_cmd(jot_s0.string(), {"build", sample.string(), "--format", native_fmt, "--cpu", "portable", "-o", s0_port.string()});
-            check(a1 == 0 && a2 == 0 && read_bytes(s0_def) == read_bytes(s0_port), "M-2 Stage 0 default != --cpu portable");
+            check(a1 == 0 && a2 == 0 && read_bytes(s0_def).contains("silicon_profile=") && !read_bytes(s0_port).contains("silicon_profile="),
+                  "M-2 Stage 0 v0.5.5 default must auto-probe native while --cpu portable omits silicon_profile=");
 
             auto [a3, oa3] = quote_run_cmd(jot_s0.string(), {"build", sample.string(), "--format", native_fmt, "--cpu", "native", "-o", s0_nat.string()});
-            check(a3 == 0 && read_bytes(s0_nat).contains("silicon_profile="), "M-2 Stage 0 --cpu native missing silicon_profile=: " + oa3);
+            check(a3 == 0 && read_bytes(s0_nat).contains("silicon_profile=") && read_bytes(s0_def) == read_bytes(s0_nat),
+                  "M-2 Stage 0 default != --cpu native or missing silicon_profile=: " + oa3);
             auto [rh_s0n, oh_s0n] = quote_run_cmd(jothybrid_bin.string(), {sample.string(), "--binary", s0_nat.string(), "--no-cache"});
             check(rh_s0n == 0 && oh_s0n.contains("VERIFIED "), "M-2 Stage 0 --cpu native failed jothybrid: " + oh_s0n);
 
@@ -11333,6 +11338,370 @@ void test_phase_7_46_v054() {
     std::printf("    [v0.5.4] M-3 @silicon Parameterization + Phased AVX-512F EVEX & M-4 jot specialize (%u passed, 0 failed)\n", passed);
 }
 
+// =====================================================================================
+// Phase 7.47 (v0.5.5): Default Native Host Auto-Probe & Specialization + Sound Zero-Trust
+// Automatic 256-bit -> 512-bit AVX-512F Loop Widening (Stage 0 + Pure Toolchain)
+// =====================================================================================
+void test_phase_7_47_v055() {
+    using namespace jot;
+    namespace fs = std::filesystem;
+    const fs::path root = repo_root();
+    const fs::path tmp = fs::temp_directory_path() / "jot_phase7_47_v055";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    auto& ptc = PureToolsCache::get();
+    const fs::path& jotverify_bin = ptc.ensure_tool("jotverify");
+    (void)ptc.ensure_tool("jotbuild");
+    const fs::path& jothybrid_bin = ptc.ensure_tool("jothybrid");
+    (void)ptc.ensure_jb_tool("jotprobe");
+    const fs::path& jot_pure_bin = ptc.ensure_unified_jot();
+
+#if defined(_WIN32)
+    const fs::path jot_s0 = root / "bin" / "jot.exe";
+    const std::string lib_fmt = "dll";
+    const std::string lib_ext = ".dll";
+    const std::string xos_fmt = "elf-so";
+    const std::string xos_ext = ".so";
+    const std::string exe_fmt = "pe-exe";
+    const std::string exe_ext = ".exe";
+#else
+    const fs::path jot_s0 = root / "bin" / "jot";
+    const std::string lib_fmt = "elf-so";
+    const std::string lib_ext = ".so";
+    const std::string xos_fmt = "dll";
+    const std::string xos_ext = ".dll";
+    const std::string exe_fmt = "elf-exe";
+    const std::string exe_ext = "";
+#endif
+
+    auto write_str = [](const fs::path& p, std::string_view s) {
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        check(bool(f), "cannot write " + p.string());
+        f.write(s.data(), std::streamsize(s.size()));
+    };
+    auto read_bytes = [](const fs::path& p) {
+        std::ifstream f(p, std::ios::binary);
+        check(bool(f), "cannot read " + p.string());
+        return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    };
+    auto set_env_portable = [](const char* val) {
+#if defined(_WIN32)
+        (void)_putenv_s("JOT_PORTABLE", val ? val : "");
+#else
+        if (val && *val)
+            (void)setenv("JOT_PORTABLE", val, 1);
+        else
+            (void)unsetenv("JOT_PORTABLE");
+#endif
+    };
+
+    unsigned passed = 0;
+
+    // Synthetic Zen 5 AVX-512F profile (ensures deterministic widening coverage even on non-AVX-512 CI runners!)
+    const fs::path prof_z5 = tmp / "v55_zen5.json";
+    write_str(prof_z5,
+              "{\"schema\":\"jot.silicon_probe/1\",\"vendor\":\"AuthenticAMD\",\"brand\":\"AMD Ryzen 7 9800X3D\","
+              "\"avx2\":true,\"fma3\":true,\"avx512f_hw\":true,\"avx512_os_enabled\":true,"
+              "\"l1d_bytes\":49152,\"l2_bytes\":1048576,\"cache_line_bytes\":64,"
+              "\"recommended_silicon\":\"x86_64.avx512_zen5\"}");
+
+    const fs::path axpy_src = root / "examples/axpy_f32.jots";
+    const fs::path dot_src = root / "examples/dot_f64.jots";
+    const fs::path norm_src = root / "examples/norm_l2_f64.jots";
+    const fs::path dot32_src = root / "examples/dot_f32.jots";
+    const fs::path hash_src = root / "examples/cli_file_hash.jots";
+
+    // ---- 1. Default Native vs --portable / --cpu portable / JOT_PORTABLE=1 / Cross-OS / Mutual Exclusion ----
+    {
+        const fs::path pu_p1 = tmp / ("v55_pu_p1" + lib_ext);
+        const fs::path pu_p2 = tmp / ("v55_pu_p2" + lib_ext);
+        const fs::path pu_p3 = tmp / ("v55_pu_p3" + lib_ext);
+        const fs::path pu_xos = tmp / ("v55_pu_xos" + xos_ext);
+        const fs::path pu_def = tmp / ("v55_pu_def" + exe_ext);
+        const fs::path pu_nat = tmp / ("v55_pu_nat" + exe_ext);
+
+        auto [rp1, op1] = quote_run_cmd(
+            jot_pure_bin.string(), {"build", axpy_src.string(), "--portable", "--format", lib_fmt, "-o", pu_p1.string(),
+                                    "--tools-dir", ptc.tools_dir.string()});
+        auto [rp2, op2] = quote_run_cmd(
+            jot_pure_bin.string(), {"build", axpy_src.string(), "--cpu", "portable", "--format", lib_fmt, "-o", pu_p2.string(),
+                                    "--tools-dir", ptc.tools_dir.string()});
+        set_env_portable("1");
+        auto [rp3, op3] = quote_run_cmd(
+            jot_pure_bin.string(), {"build", axpy_src.string(), "--format", lib_fmt, "-o", pu_p3.string(),
+                                    "--tools-dir", ptc.tools_dir.string()});
+        set_env_portable(nullptr);
+        check(rp1 == 0 && rp2 == 0 && rp3 == 0, "v0.5.5 pure portable builds failed: " + op1 + " / " + op2 + " / " + op3);
+        const std::string bp1 = read_bytes(pu_p1);
+        check(bp1 == read_bytes(pu_p2) && bp1 == read_bytes(pu_p3) && !bp1.contains("silicon_profile="),
+              "v0.5.5 pure --portable == --cpu portable == JOT_PORTABLE=1 violated");
+        auto [rhp, ohp] = quote_run_cmd(jothybrid_bin.string(), {axpy_src.string(), "--binary", pu_p1.string(), "--no-cache"});
+        check(rhp == 0 && ohp.contains("VERIFIED "), "v0.5.5 pure portable failed jothybrid: " + ohp);
+
+        // Cross-OS automatically stays portable (no silicon_profile=, verifies against original source)
+        auto [rx, ox] = quote_run_cmd(
+            jot_pure_bin.string(), {"build", axpy_src.string(), "--format", xos_fmt, "-o", pu_xos.string(),
+                                    "--tools-dir", ptc.tools_dir.string()});
+        check(rx == 0 && !read_bytes(pu_xos).contains("silicon_profile="), "v0.5.5 pure cross-OS must stay portable: " + ox);
+        auto [rhx, ohx] = quote_run_cmd(jothybrid_bin.string(), {axpy_src.string(), "--binary", pu_xos.string(), "--no-cache"});
+        check(rhx == 0 && ohx.contains("VERIFIED "), "v0.5.5 pure cross-OS failed jothybrid: " + ohx);
+
+        // Non-SIMD default native attaches silicon_profile= and matches --cpu native & original jothybrid
+        auto [rd, od] = quote_run_cmd(
+            jot_pure_bin.string(), {"build", hash_src.string(), "--format", exe_fmt, "-o", pu_def.string(),
+                                    "--tools-dir", ptc.tools_dir.string()});
+        auto [rn, on] = quote_run_cmd(
+            jot_pure_bin.string(), {"build", hash_src.string(), "--cpu", "native", "--format", exe_fmt, "-o", pu_nat.string(),
+                                    "--tools-dir", ptc.tools_dir.string()});
+        check(rd == 0 && rn == 0 && read_bytes(pu_def) == read_bytes(pu_nat) && read_bytes(pu_def).contains("silicon_profile="),
+              "v0.5.5 pure default native != --cpu native: " + od + " / " + on);
+        auto [rhd, ohd] = quote_run_cmd(jothybrid_bin.string(), {hash_src.string(), "--binary", pu_def.string(), "--no-cache"});
+        check(rhd == 0 && ohd.contains("VERIFIED "), "v0.5.5 pure default native non-SIMD failed jothybrid: " + ohd);
+
+        // Mutual exclusion fails closed
+        const fs::path pu_bad = tmp / ("v55_pu_bad" + lib_ext);
+        auto [rb1, ob1] = quote_run_cmd(
+            jot_pure_bin.string(), {"build", axpy_src.string(), "--portable", "--cpu", "native", "--format", lib_fmt,
+                                    "-o", pu_bad.string(), "--tools-dir", ptc.tools_dir.string()});
+        auto [rb2, ob2] = quote_run_cmd(
+            jot_pure_bin.string(), {"build", axpy_src.string(), "--portable", "--silicon-profile", prof_z5.string(), "--format", lib_fmt,
+                                    "-o", pu_bad.string(), "--tools-dir", ptc.tools_dir.string()});
+        check(rb1 != 0 && rb2 != 0 && !fs::exists(pu_bad), "v0.5.5 pure mutual exclusion must reject fail-closed");
+
+        // Stage 0 parity
+        if (fs::exists(jot_s0)) {
+            const fs::path s0_p1 = tmp / ("v55_s0_p1" + lib_ext);
+            const fs::path s0_p2 = tmp / ("v55_s0_p2" + lib_ext);
+            const fs::path s0_p3 = tmp / ("v55_s0_p3" + lib_ext);
+            const fs::path s0_xos = tmp / ("v55_s0_xos" + xos_ext);
+            const fs::path s0_bad = tmp / ("v55_s0_bad" + lib_ext);
+            auto [a1, oa1] = quote_run_cmd(jot_s0.string(), {"build", axpy_src.string(), "--portable", "--format", lib_fmt, "-o", s0_p1.string(), "--json"});
+            auto [a2, oa2] = quote_run_cmd(jot_s0.string(), {"build", axpy_src.string(), "--cpu", "portable", "--format", lib_fmt, "-o", s0_p2.string(), "--json"});
+            set_env_portable("1");
+            auto [a3, oa3] = quote_run_cmd(jot_s0.string(), {"build", axpy_src.string(), "--format", lib_fmt, "-o", s0_p3.string(), "--json"});
+            set_env_portable(nullptr);
+            check(a1 == 0 && a2 == 0 && a3 == 0 && oa1.contains("\"cpu_mode\":\"portable\"") && oa3.contains("\"cpu_mode\":\"portable\""),
+                  "v0.5.5 Stage 0 portable builds failed: " + oa1 + " / " + oa3);
+            check(read_bytes(s0_p1) == read_bytes(s0_p2) && read_bytes(s0_p1) == read_bytes(s0_p3),
+                  "v0.5.5 Stage 0 --portable == --cpu portable == JOT_PORTABLE=1 violated");
+            auto [ax, oax] = quote_run_cmd(jot_s0.string(), {"build", axpy_src.string(), "--format", xos_fmt, "-o", s0_xos.string(), "--json"});
+            check(ax == 0 && oax.contains("\"cpu_mode\":\"portable\"") && !read_bytes(s0_xos).contains("silicon_profile="),
+                  "v0.5.5 Stage 0 cross-OS must stay portable: " + oax);
+            auto [ab1, oab1] = quote_run_cmd(jot_s0.string(), {"build", axpy_src.string(), "--portable", "--cpu", "native", "--format", lib_fmt, "-o", s0_bad.string()});
+            auto [ab2, oab2] = quote_run_cmd(jot_s0.string(), {"build", axpy_src.string(), "--portable", "--silicon-profile", prof_z5.string(), "--format", lib_fmt, "-o", s0_bad.string()});
+            check(ab1 != 0 && ab2 != 0 && !fs::exists(s0_bad), "v0.5.5 Stage 0 mutual exclusion must reject fail-closed");
+        }
+        ++passed;
+    }
+
+    // ---- 2. Profile-Driven Automatic 256-bit -> 512-bit AVX-512F Loop Widening (Shape 1 & Shape 2) ----
+    const fs::path pu_axpy_w = tmp / ("v55_pu_axpy_w" + lib_ext);
+    const fs::path pu_dot_w = tmp / ("v55_pu_dot_w" + lib_ext);
+    {
+        struct Case {
+            const char* name;
+            fs::path src;
+            const char* expected_vec;
+            bool need_spill;
+            fs::path out_lib;
+        };
+        const std::array<Case, 3> cases = {{
+            {"axpy_f32", axpy_src, "v<16,f32>", false, pu_axpy_w},
+            {"dot_f64", dot_src, "v<8,f64>", true, pu_dot_w},
+            {"norm_l2_f64", norm_src, "v<8,f64>", true, tmp / ("v55_pu_norm_w" + lib_ext)},
+        }};
+
+        for (const auto& tc : cases) {
+            const auto orig_ir = parse_jots(read_bytes(tc.src));
+            check(orig_ir.has_value(), std::string("v0.5.5 parse orig ") + tc.name);
+            const Digest orig_ax = compute_axiom_digest(*orig_ir);
+
+            // Pure jot build --silicon-profile zen5.json --emit-source
+            const fs::path pu_src = tmp / (std::string("v55_pu_") + tc.name + ".jots");
+            auto [rb, ob] = quote_run_cmd(
+                jot_pure_bin.string(), {"build", tc.src.string(), "--silicon-profile", prof_z5.string(),
+                                        "--format", lib_fmt, "-o", tc.out_lib.string(), "--emit-source", pu_src.string(),
+                                        "--tools-dir", ptc.tools_dir.string()});
+            check(rb == 0 && fs::exists(tc.out_lib) && fs::exists(pu_src),
+                  std::string("v0.5.5 pure widened build failed for ") + tc.name + ": " + ob);
+            const std::string em = read_bytes(pu_src);
+            check(em.contains(tc.expected_vec) && em.contains("evex_avx512f") && em.contains("wave.if"),
+                  std::string("v0.5.5 pure widened IR missing expected 512-bit/EVEX constructs for ") + tc.name);
+            if (tc.need_spill) {
+                check(em.contains("abi.spill_frame("), std::string("v0.5.5 pure widened reduction missing spill_frame for ") + tc.name);
+            }
+            const auto spec_ir = parse_jots(em);
+            check(spec_ir.has_value() && compute_axiom_digest(*spec_ir) == orig_ax,
+                  std::string("v0.5.5 pure widened L0 @axiom digest mismatch for ") + tc.name);
+
+            // Independent zero-trust verification: pure jotverify + pure jothybrid + Stage 0 verify_ir/certify/hybrid
+            auto [rv, ov] = quote_run_cmd(jotverify_bin.string(), {pu_src.string()});
+            check(rv == 0 && ov.contains("VERIFIED "), std::string("v0.5.5 pure jotverify failed on widened ") + tc.name + ": " + ov);
+            auto [rh, oh] = quote_run_cmd(jothybrid_bin.string(), {pu_src.string(), "--binary", tc.out_lib.string(), "--no-cache"});
+            check(rh == 0 && oh.contains("VERIFIED "), std::string("v0.5.5 pure jothybrid failed on widened ") + tc.name + ": " + oh);
+
+            // Adversarial zero-trust check: original no_evex source MUST REJECT the widened EVEX binary!
+            auto [rh_rej, oh_rej] = quote_run_cmd(jothybrid_bin.string(), {tc.src.string(), "--binary", tc.out_lib.string(), "--no-cache"});
+            check(rh_rej != 0, std::string("v0.5.5 jothybrid must reject widened EVEX binary against original no_evex ") + tc.name);
+
+            // Pure jot specialize --silicon-profile zen5.json --json
+            const fs::path pu_sp_lib = tmp / (std::string("v55_pu_sp_") + tc.name + lib_ext);
+            auto [rsp, osp] = quote_run_cmd(
+                jot_pure_bin.string(), {"specialize", tc.src.string(), "--silicon-profile", prof_z5.string(),
+                                        "--verify", "--format", lib_fmt, "-o", pu_sp_lib.string(), "--json",
+                                        "--tools-dir", ptc.tools_dir.string()});
+            check(rsp == 0 && osp.contains("\"verdict\":\"VERIFIED\"") && osp.contains("\"widened_loops\":1"),
+                  std::string("v0.5.5 pure specialize missing widened_loops:1 for ") + tc.name + ": " + osp);
+
+            // Stage 0 jot build + jot specialize parity
+            if (fs::exists(jot_s0)) {
+                const fs::path s0_lib = tmp / (std::string("v55_s0_") + tc.name + lib_ext);
+                const fs::path s0_src = tmp / (std::string("v55_s0_") + tc.name + ".jots");
+                auto [a0, oa0] = quote_run_cmd(
+                    jot_s0.string(), {"build", tc.src.string(), "--silicon-profile", prof_z5.string(),
+                                      "--format", lib_fmt, "-o", s0_lib.string(), "--emit-source", s0_src.string(), "--json"});
+                check(a0 == 0 && oa0.contains("\"widened_loops\":1") && oa0.contains("\"silicon_target\":\"x86_64.avx512_zen5\""),
+                      std::string("v0.5.5 Stage 0 widened build failed for ") + tc.name + ": " + oa0);
+                const auto s0_ir = parse_jots(read_bytes(s0_src));
+                check(s0_ir.has_value() && compute_axiom_digest(*s0_ir) == orig_ax,
+                      std::string("v0.5.5 Stage 0 widened L0 @axiom mismatch for ") + tc.name);
+            }
+        }
+        ++passed;
+    }
+
+    // ---- 3. FP Soundness Invariant: strict_ieee Reduction MUST NOT Widen; Legacy uop.template Untouched ----
+    {
+        const fs::path strict_red = tmp / "v55_strict_red.jots";
+        write_str(strict_red, R"jots(@unit strict_red_f64
+@cap.grant(none)
+@axiom spec(N:u64, A:region<f64,N>, B:region<f64,N>) -> f64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: A*B -> scalar, oracle: spec(0,A,B) == +0.0)
+  req region.disjoint(A, B)
+  req proof.align(A, 32)
+  req proof.align(B, 32)
+  req proof.size(N <= u64_max / 8)
+  ensures abs(real(result) - sum_real(i in 0..N: real(A[i]) * real(B[i]))) <= gamma_f64(ceil_div(N, 16) + 8) * sum_real(i in 0..N: abs(real(A[i]) * real(B[i])))
+}
+@topology topo(N, A, B) {
+  tier.residency(A, l1_stream)
+  tier.residency(B, l1_stream)
+  tier.residency(lane_iota, l1_hot)
+  layout.synthesize(A, contiguous<align=32>)
+  layout.synthesize(B, contiguous<align=32>)
+  core.pin(pcore, efficiency_class > 0)
+}
+@wave pipe<W=4>(N, A, B) verifies_algebraic(spec) {
+  %z:f64 = const.f64(0.0)
+  %zv:v<4,f64> = splat<4,f64>(%z)
+  %n4:u64 = idx.align_down(N, 4)
+  wave.for %i = 0 to %n4 step 4 unroll(4) iter(%acc = %zv) -> (%acc1) {
+    proof.terminates(steps = N / 4)
+    proof.affine_bounds(%i + 3 < N)
+    %a:v<4,f64> = load.vec<4>(A, %i, align=32)
+    %b:v<4,f64> = load.vec<4>(B, %i, align=32)
+    %acc2:v<4,f64> = ffma(%a, %b, %acc)
+    wave.yield(%acc2)
+  }
+  %io:v<4,u64> = iota<4>()
+  %rem:u64 = idx.rem(N, 4)
+  %m:mask<4> = mask.lt_u64(%io, %rem)
+  proof.affine_bounds(masked(%m, %n4 + lane) < N)
+  %at:v<4,f64> = load.masked<4>(A, %n4, %m)
+  %bt:v<4,f64> = load.masked<4>(B, %n4, %m)
+  %acc3:v<4,f64> = ffma(%at, %bt, %acc1)
+  %s:f64 = reduce.add(%acc3)
+  wave.return(%s)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=4>) verifies_hybrid(spec) {
+  abi.reg_graph in(N=>rcx, A=>rdx, B=>r8, rodata=>r9) out(result=>xmm0) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) preserve(win64_nonvolatile)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)jots");
+        // Stage 0 pure unit check
+        const SpecializeResult sr_strict = specialize_source_for_target(read_bytes(strict_red), "x86_64.avx512_zen5", true);
+        check(sr_strict.error.empty() && sr_strict.widened_loops == 0 && !sr_strict.text.contains("evex_avx512f") &&
+                  sr_strict.text.contains("no_evex") && !sr_strict.text.contains("v<8,f64>"),
+              "v0.5.5 Stage 0 MUST NOT widen strict_ieee reduction!");
+        const SpecializeResult sr_tmpl = specialize_source_for_target(read_bytes(dot32_src), "x86_64.avx512_zen5", true);
+        check(sr_tmpl.error.empty() && sr_tmpl.widened_loops == 0 && sr_tmpl.text.contains("no_evex"),
+              "v0.5.5 Stage 0 MUST NOT widen legacy uop.template unit!");
+
+        // Pure toolchain: strict_ieee tree reduction is rejected fail-closed (never widened),
+        // and a valid strict_ieee unit with non-widening loop reports widened_loops:0 and preserves no_evex.
+        const fs::path pu_sr_out = tmp / "v55_pu_strict_red.jots";
+        auto [rsr, osr] = quote_run_cmd(
+            jot_pure_bin.string(), {"specialize", strict_red.string(), "--silicon-profile", prof_z5.string(),
+                                    "--emit-source", pu_sr_out.string(), "--json", "--tools-dir", ptc.tools_dir.string()});
+        check(rsr != 0 && osr.contains("\"verdict\":\"REJECTED\"") && !fs::exists(pu_sr_out),
+              "v0.5.5 pure specialize must reject strict_ieee tree reduction fail-closed: " + osr);
+
+        const fs::path pu_nw_out = tmp / "v55_pu_nowiden.jots";
+        auto [rnw, onw] = quote_run_cmd(
+            jot_pure_bin.string(), {"specialize", hash_src.string(), "--silicon-profile", prof_z5.string(),
+                                    "--emit-source", pu_nw_out.string(), "--json", "--tools-dir", ptc.tools_dir.string()});
+        check(rnw == 0 && onw.contains("\"verdict\":\"VERIFIED\"") && onw.contains("\"widened_loops\":0") && fs::exists(pu_nw_out),
+              "v0.5.5 pure specialize non-SIMD unit must report widened_loops:0: " + onw);
+        const std::string nw_em = read_bytes(pu_nw_out);
+        check(!nw_em.contains("evex_avx512f") && nw_em.contains("no_evex"),
+              "v0.5.5 pure specialize must keep no_evex when widened_loops == 0!");
+        ++passed;
+    }
+
+    // ---- 4. Conditional Live AVX-512F Execution Parity (only when host OS enables AVX-512; CI-safe!) ----
+#if defined(_WIN32)
+    if (auto pr = probe_silicon(); pr && pr->avx512_os_enabled) {
+        HMODULE h_axpy = LoadLibraryA(pu_axpy_w.string().c_str());
+        HMODULE h_dot = LoadLibraryA(pu_dot_w.string().c_str());
+        check(h_axpy != nullptr && h_dot != nullptr, "v0.5.5 live AVX-512 LoadLibraryA failed");
+        using AxpyFn = void (*)(uint64_t, const float*, float*, float);
+        using DotFn = double (*)(uint64_t, const double*, const double*);
+        auto fn_axpy = reinterpret_cast<AxpyFn>(GetProcAddress(h_axpy, "jot_axpy_f32"));
+        auto fn_dot = reinterpret_cast<DotFn>(GetProcAddress(h_dot, "jot_dot_f64"));
+        check(fn_axpy != nullptr && fn_dot != nullptr, "v0.5.5 live AVX-512 GetProcAddress failed");
+
+        const std::array<uint64_t, 18> lens = {0, 1, 3, 4, 7, 8, 9, 15, 16, 17, 24, 31, 32, 33, 63, 64, 65, 100};
+        alignas(64) std::array<float, 128> fx{}, fy{}, fy_ref{};
+        alignas(64) std::array<double, 128> da{}, db{};
+        const float alpha = 2.75f;
+        for (uint64_t n : lens) {
+            for (uint64_t i = 0; i < 128; ++i) {
+                fx[i] = float(int(i) - 37) * 0.25f;
+                fy[i] = float(i) * 0.125f - 1.5f;
+                fy_ref[i] = fy[i];
+                da[i] = double(int(i) - 41) * 0.125;
+                db[i] = double(i) * 0.0625 + 0.5;
+            }
+            for (uint64_t i = 0; i < n; ++i) fy_ref[i] = std::fma(alpha, fx[i], fy_ref[i]);
+            fn_axpy(n, fx.data(), fy.data(), alpha);
+            check(std::memcmp(fy.data(), fy_ref.data(), 128 * sizeof(float)) == 0,
+                  std::format("v0.5.5 live AVX-512 axpy_f32 0-ULP mismatch at N={}", n));
+
+            double d_ref = 0.0;
+            for (uint64_t i = 0; i < n; ++i) d_ref += da[i] * db[i];
+            const double d_got = fn_dot(n, da.data(), db.data());
+            if (n == 0) {
+                check(std::bit_cast<uint64_t>(d_got) == 0ULL, "v0.5.5 live AVX-512 dot_f64 N=0 must be +0.0");
+            } else {
+                check(std::abs(d_got - d_ref) <= 1e-11 * (1.0 + std::abs(d_ref)),
+                      std::format("v0.5.5 live AVX-512 dot_f64 mismatch at N={}: got={} ref={}", n, d_got, d_ref));
+            }
+        }
+        FreeLibrary(h_axpy);
+        FreeLibrary(h_dot);
+        ++passed;
+    }
+#endif
+
+    fs::remove_all(tmp, ec);
+    std::printf("    [v0.5.5] Default Native Host Auto-Probe & Specialization + Sound AVX-512F Auto-Widening (%u passed, 0 failed)\n", passed);
+}
+
 }  // namespace
 
 void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -11452,6 +11821,9 @@ void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(118, "v0.5.4 M-3 @silicon Parameterization + Phased AVX-512F EVEX & M-4 jot specialize (Stage 0 + Pure)", [] {
         test_phase_7_46_v054();
+    });
+    suite(119, "v0.5.5 Default Native Host Auto-Probe & Specialization + Sound AVX-512F Auto-Widening (Stage 0 + Pure)", [] {
+        test_phase_7_47_v055();
     });
 }
 

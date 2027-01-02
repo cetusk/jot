@@ -6,6 +6,29 @@
 
 ---
 
+## [v0.5.5] - 2027-01-02 — ホスト標準最適化ビルド ＆ ゼロトラスト AVX-512F 自動ループワイドニング
+
+`v0.5.5` では、`jot build` の既定動作をローカルホスト CPU 向けの自動計測・特化ビルドへ引き上げるとともに、256-bit SIMD ループを 512-bit AVX-512F へ自動昇格する健全・ゼロトラストなワイドニングパスを Stage 0（`src/`）および純 `.jots` ツール群（`tools/`）の双方に実装しました。Minimal TCB（`JOT-CERT/6`, `JOT-HYBRID/8`, `JOT-S1-CERT/1`）の緩和は一切なく、Dual-OS 警告 0・Stage 1 クロス OS 不動点（`SHA-256(jotc2) == SHA-256(jotc3)`）を維持しています。
+
+### 主な変更点
+
+- **`jot build` ホスト既定特化 ＆ ポータブル明示オプション（`src/jot_main.cpp`, `tools/jot.jots`, `tools/build/jb.jots`）**:
+  - ローカル x86-64 ユーザーモード向けビルド（Windows: `dll`/`pe-exe`/`coff`、Linux: `elf-so`/`elf-exe`/`elf-obj`）は、既定でホスト CPU を自動計測し、`L0 @axiom` ダイジェスト不変をピン留めしたまま `@silicon[...]` 特化＋適合 SIMD ループ自動ワイドニング＋`JOT-AOT/1` への `silicon_profile=` 束縛を実行。
+  - 他機種配布・再現ビルド向けに `--portable`（`--cpu portable` の別名）および環境変数 `JOT_PORTABLE=1`、変換後 IR を保存・監査できる `--emit-source <out.jots>` を追加（`--portable` と `--cpu` / `--silicon-profile` の併用はフェイルクローズ拒否）。
+  - クロス OS 出力・ベアメタル `elf-kernel`・クロス ISA（`arm64`, `rv64`, `ptx`, `spirv`, `wasm`）および低水準 `tools/jotbuild.jots` は自動的にポータブル＆決定論的を維持するため、`bootstrap_pure.{ps1,sh}` とリリースアーカイブの Win/Linux ビット一致は完全保持。
+  - 非ワイドニング（`widened_loops == 0`）のネイティブビルドでは原典 `source_sha256` を維持したまま `silicon_profile=` を束縛するため、既存の `jothybrid orig.jots --binary out` ワークフローとの後方互換性を完全保持。
+- **健全・ゼロトラスト 256-bit → 512-bit AVX-512F 自動ループワイドニング（`src/jot_specialize.hpp`, `tools/common/specialize.jots`, `src/jot_hybrid_verify.hpp`）**:
+  - Stage 0 および純 `.jots` の双方で同一のソース対ソース自動ワイドニングパスを実装し、`jot build`（ネイティブ／プロファイル指定時）および `jot specialize` から自動起動（JSON に `"widened_loops":<N>` を出力）：
+    - **Shape 1（要素別・`iter` 変数 0 個）**：`v<8,f32>` (`step 8`) → `v<16,f32>` (`step 16`, `unroll(auto)`)、`v<4,f64>` (`step 4`) → `v<8,f64>` (`step 8`, `unroll(auto)`)＋0/1 回 `wave.if` 余り処理。`strict_ieee`・`bounded_reassoc` の**双方で健全**（全 `N >= 0` で 0-ULP ビット完全一致）。
+    - **Shape 2（単一累算リダクション・`iter` 変数 1 個）**：`reduce.add` へ合流する `fadd`/`ffma` 累算ループを **`bounded_reassoc` 時のみ**昇格（`strict_ieee` では絶対に変換しない）。`reduce.add`＋0/1 回 `wave.if`/`wave.else` 余り＋スカラ `fadd` を生成し、`idx.align_down(N, W)` を 512-bit ループ後へ沈降、未指定時は `abi.spill_frame(auto, max_scratch=256)` を自動補完。
+    - `no_evex` → `evex_avx512f` の切替は **`widened_loops > 0` の場合のみ**実行。カスタム制約（厳しい `proof.wcet_cycles` 等）で昇格候補が弾かれた場合は `@silicon` のみ／ベースラインへ自動フォールバック（リグレッション 0）。
+  - Stage 0 `JOT-HYBRID/8`（`src/jot_hybrid_verify.hpp`）に 512-bit `reduce.add` の正確な Higham 丸め深さ、`DepthInterp` の `wave.if (...) -> (...)` / `wave.else` 対応、Tier 3 `zero_trip` の `hi256_zero`（`vextractf64x4`）追跡を追加。
+- **敵対的 Suite 119 ＆ Dual-OS 最終検証（全 `119 / 119` スイート）**:
+  - 既定ネイティブ vs `--portable` / `--cpu portable` / `JOT_PORTABLE=1` / クロス OS / 排他制御、合成 Zen 5 プロファイルでの `axpy_f32` / `dot_f64` / `norm_l2_f64` 自動ワイドニング（`L0 @axiom` 不変・`jotverify`＋`jothybrid` 通過・原典 `no_evex` に対する敵対的 EVEX 拒否）、`strict_ieee` リダクション非変換健全性、および実機 AVX-512 ホスト上での 18 境界長 `N ∈ {0..100}` ライブ DLL 実行（`axpy_f32` 0-ULP ビット完全一致・`dot_f64` `<= 1e-11` ＆ `N=0` `+0.0`）を網羅する **Suite 119**（`tests/jot_tests_phase7.cpp`）を追加。
+  - Windows MSVC（`/W4 /WX` 警告 0）および Linux WSL2 GCC 14.3（`-Wall -Wextra -Werror` 警告 0）で全 `119 / 119` スイート PASS、`bootstrap_stage1` 不動点＆Linux Peak RSS 予算（`512 / 1,536 KiB`）無劣化、`bootstrap_pure` PASS（22 純 `.jots` プログラム・14 スイート `jottest`）。
+
+---
+
 ## [v0.5.4] - 2027-01-02 — `@silicon[...]` 実パラメータ化＋AVX-512F EVEX 段階対応（`M-3`）＆ 現地数秒再合成 `jot specialize`（`M-4`）
 
 `v0.5.4` では、`v0.5.x` マイクロアーキテクチャ特化・`@silicon` 活用ロードマップの最終マイルストーン（**`M-3`**・**`M-4`**）を Stage 0（`src/`）および自己ホスト純 `.jots` ツール群（`tools/`）の双方で完遂するとともに、Windows CI（英語 CP1252 環境）での非 ASCII UTF-8 テストパス失敗を修正しました。ゼロトラスト Minimal TCB（`JOT-CERT/6`, `JOT-HYBRID/8`, `JOT-S1-CERT/1`）・Dual-OS 警告 0・Stage 1 クロス OS 不動点（`SHA-256(jotc2) == SHA-256(jotc3)`）を一切緩和せず維持しています。

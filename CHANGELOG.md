@@ -6,6 +6,29 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.5.5] - 2027-01-02 — Default Host-Native Specialization & Sound Zero-Trust AVX-512F Auto-Widening
+
+`v0.5.5` makes host-aware silicon optimization the default experience in `jot build` and adds a sound, zero-trust automatic 256-bit → 512-bit AVX-512F loop-widening pass across both Stage 0 (`src/`) and the pure-`.jots` toolchain (`tools/`) — without relaxing a single Minimal TCB check (`JOT-CERT/6`, `JOT-HYBRID/8`, `JOT-S1-CERT/1`), preserving Dual-OS zero warnings and the Stage 1 cross-OS fixed point (`SHA-256(jotc2) == SHA-256(jotc3)`).
+
+### Highlights
+
+- **Default Native Host Auto-Probe & Specialization in `jot build` (`src/jot_main.cpp`, `tools/jot.jots`, `tools/build/jb.jots`)**:
+  - Local native x86-64 user-mode builds (`dll`/`pe-exe`/`coff` on Windows; `elf-so`/`elf-exe`/`elf-obj` on Linux) now automatically probe the host CPU, specialize `@silicon[...]`, widen eligible SIMD loops under pinned `L0 @axiom`, and bind `silicon_profile=...` into `JOT-AOT/1`.
+  - Added `--portable` (alias for `--cpu portable`), `JOT_PORTABLE=1` environment override, and `--emit-source <out.jots>` (saves the exact specialized IR for auditing or `jothybrid` verification); mutual exclusion (`--portable` with `--cpu` or `--silicon-profile`) fails closed.
+  - Cross-OS builds, bare-metal `elf-kernel`, cross-ISA targets (`arm64`, `rv64`, `ptx`, `spirv`, `wasm`), and low-level `tools/jotbuild.jots` remain 100% deterministic and automatically portable so `bootstrap_pure.{ps1,sh}` and release archives stay bit-identical across Windows and Linux.
+  - Non-widened native builds keep original `source_sha256` while binding `silicon_profile=...`, preserving full compatibility with `jothybrid orig.jots --binary out`.
+- **Sound Zero-Trust Automatic 256-bit → 512-bit AVX-512F Loop Widening (`src/jot_specialize.hpp`, `tools/common/specialize.jots`, `src/jot_hybrid_verify.hpp`)**:
+  - Implemented matching canonical source-to-source loop wideners in Stage 0 and pure `.jots` (automatically invoked by both `jot build` native/profile mode and `jot specialize`, reporting `"widened_loops":<N>` in JSON):
+    - **Shape 1 (Elementwise, 0 `iter` vars)**: widens `v<8,f32>` (`step 8`) → `v<16,f32>` (`step 16`, `unroll(auto)`) and `v<4,f64>` (`step 4`) → `v<8,f64>` (`step 8`, `unroll(auto)`) with a 0/1-trip `wave.if` residual; sound under **both `strict_ieee` and `bounded_reassoc`** (0-ULP bit-for-bit identical for all `N >= 0`).
+    - **Shape 2 (Single-accumulator Reduction, 1 `iter` var)**: widens `fadd`/`ffma` accumulators feeding `reduce.add` **only under `bounded_reassoc`** (never under `strict_ieee`), emitting `reduce.add` + 0/1-trip `wave.if`/`wave.else` residual + scalar `fadd`, sinking `idx.align_down(N, W)` past the 512-bit loop, and inserting `abi.spill_frame(auto, max_scratch=256)` when absent.
+    - Switches `no_evex` → `evex_avx512f` **only when `widened_loops > 0`**; falls back cleanly to `@silicon`-only / baseline if any unit-specific constraint rejects the widened candidate.
+  - Extended Stage 0 `JOT-HYBRID/8` (`src/jot_hybrid_verify.hpp`) with exact Higham `reduce.add` depths for 512-bit vectors, `wave.if (...) -> (...)` / `wave.else` in `DepthInterp`, and Tier 3 `zero_trip` `hi256_zero` tracking across `vextractf64x4`.
+- **Adversarial Suite 119 & Dual-OS Verification (`119 / 119 suites`)**:
+  - Added **Suite 119** (`tests/jot_tests_phase7.cpp`) covering default native vs `--portable` / `--cpu portable` / `JOT_PORTABLE=1` / cross-OS / mutual exclusion, profile-driven AVX-512F auto-widening on `axpy_f32` / `dot_f64` / `norm_l2_f64` (pinned `L0 @axiom`, `jotverify` + `jothybrid` + adversarial EVEX rejection against original `no_evex` source), `strict_ieee` reduction non-widening soundness, and conditional live AVX-512F DLL execution across 18 edge lengths `N ∈ {0..100}` (0-ULP bit-exact on `axpy_f32`, `<= 1e-11` and `+0.0` at `N=0` on `dot_f64`).
+  - Verified on Windows MSVC (`/W4 /WX`, 0 warnings) and Linux WSL2 GCC 14.3 (`-Wall -Wextra -Werror`, 0 warnings): `119 / 119` suites PASS, `bootstrap_stage1` fixed point & Linux Peak RSS budgets (`512 / 1,536 KiB`) untouched, `bootstrap_pure` PASS (22 pure-`.jots` programs + 14-suite `jottest`).
+
+---
+
 ## [v0.5.4] - 2027-01-02 — `@silicon[...]` Parameterization + Phased AVX-512F EVEX (`M-3`) & Local Re-Synthesis `jot specialize` (`M-4`)
 
 `v0.5.4` completes the final milestones of the `v0.5.x` microarchitecture & specialization roadmap (**`M-3`** and **`M-4`**) across both Stage 0 (`src/`) and the self-hosted pure-`.jots` toolchain (`tools/`), plus fixes the Windows CP1252 CI path-encoding failure on non-ASCII test paths — preserving unchanged zero-trust Minimal TCBs (`JOT-CERT/6`, `JOT-HYBRID/8`, `JOT-S1-CERT/1`), Dual-OS zero warnings, and the Stage 1 cross-OS fixed point (`SHA-256(jotc2) == SHA-256(jotc3)`).

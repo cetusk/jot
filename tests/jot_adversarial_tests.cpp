@@ -5968,7 +5968,7 @@ void test_cli25(const Phase21& p, const Phase22& q, const StdlibKernels& k, cons
     const auto in = input25(p.vec);
     for (auto fmt : {Format25::CoffObj, Format25::PeDll, Format25::ElfObj, Format25::ElfSo}) {
         const std::string name = aot::format_name(fmt);
-        const auto [rc, json] = review_cli_json(dir.path, L"jot.exe build unit.jots --json --format " +
+        const auto [rc, json] = review_cli_json(dir.path, L"jot.exe build unit.jots --portable --json --format " +
             std::wstring(name.begin(), name.end()) + L" -o artifact --emit-c-header api.h --emit-rs api.rs");
         const auto bin = require(aot::emit_binary(in, fmt));
         check(!rc && ProjectionJson{json}.valid() && json.contains("jot.build/1") && json.contains("BUILT") &&
@@ -6604,7 +6604,7 @@ void cli(const fs::path& dir, const Example& source, const Entry& e) {
     for (auto fmt : formats) {
         const std::string name = aot::format_name(fmt);
         const auto out = image(e, fmt);
-        const auto [rc, json] = review_cli_json(dir, L"jot.exe build input.jots --no-cache --json --format " +
+        const auto [rc, json] = review_cli_json(dir, L"jot.exe build input.jots --portable --no-cache --json --format " +
             std::wstring(name.begin(), name.end()) + L" -o built.exe");
         check(rc == 0 && ProjectionJson{json}.valid() && json.contains("\"result\":\"BUILT\"") &&
               json.contains("\"format\":\"" + name + "\"") && json.contains("\"granted_caps\":\"" + cap_mask_text(e.cert.granted_caps) + "\"") &&
@@ -7134,8 +7134,8 @@ void greeting(const fs::path& dir) {
           e.cert.used_caps == (kCapArgs | kCapFsWrite | kCapStdio), "merged entry, helpers and gate");
     auto exe = dir / "greet.exe";
     const auto [rc, meta] = review_cli_json(dir, s1::native == F::PeExe
-        ? L"jot.exe build cli_multi_greet.jots --format pe-exe -o greet.exe --no-cache --json"
-        : L"jot.exe build cli_multi_greet.jots --format elf-exe -o greet.exe --no-cache --json");
+        ? L"jot.exe build cli_multi_greet.jots --portable --format pe-exe -o greet.exe --no-cache --json"
+        : L"jot.exe build cli_multi_greet.jots --portable --format elf-exe -o greet.exe --no-cache --json");
     const auto image = require(aot::emit_binary(in, s1::native));
     check(!rc && meta.contains(to_hex(in.ir_root)) && file25(exe) == Image25(image.bytes).bytes, "build merged CLI");
     const auto [bad, why] = review_cli_json(dir, L"jot.exe build cli_multi_greet.jots --format elf-exe -o ./cli_multi_lib.jots --no-cache --json");
@@ -7611,8 +7611,8 @@ void bootstrap(const fs::path& dir, std::string_view bench) {
     check(!rc && report.contains("[tcb.ir]") && report.contains("RESULT: VERIFIED") &&
           report.contains(to_hex(merkle_root(ir))), "S3 uncached Stage 0 verification");
     const auto [status, log] = review_cli_json(dir, windows ?
-        L"jot.exe build stage1/jotc.jots --no-cache --format pe-exe -o jotc1.exe" :
-        L"jot.exe build stage1/jotc.jots --no-cache --format elf-exe -o jotc1");
+        L"jot.exe build stage1/jotc.jots --portable --no-cache --format pe-exe -o jotc1.exe" :
+        L"jot.exe build stage1/jotc.jots --portable --no-cache --format elf-exe -o jotc1");
     check(!status && log.contains("verify_ir VERIFIED") && log.contains("JOT-CERT/6 VERIFIED") &&
           log.contains("JOT-HYBRID/8 VERIFIED"), "S3 certified Stage 0 build");
     const std::string first = windows ? "jotc1.exe" : "jotc1", third = windows ? "jotc3.exe" : "jotc3";
@@ -20801,7 +20801,7 @@ Samples artifacts(const Run& q) {
             const auto path=os ? std::string(pure ? "jot_os_pure.elf" : "jot_os.elf") :
                             unit+(pure ? "_s1." : "_s0.")+fmt;
             const auto [rc,msg]=pure ? q.run("jotbuild",{file,"--format",fmt,"-o",path}) :
-                phase43::cli(q.dir,"build "+file+" --no-cache --format "+fmt+" -o "+path);
+                phase43::cli(q.dir,"build "+file+" --portable --no-cache --format "+fmt+" -o "+path);
             const auto image=file25(q.dir/path);
             check(!rc && !image.empty(),"4.10B build "+path+" "+msg);
             Artifact a{file,path,fmt,pure ? "jotc-stage1" : "jot-stage0",unit,root,

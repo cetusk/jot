@@ -28,7 +28,7 @@ The compiler is untrusted: every emitted binary is independently re-verified fro
 | Supervised capability run | `jot run file.jots --allow <caps> [--timeout-ms N] [--json]` |
 | Deterministic record / replay | `jot run file.jots ... --record t.jotlog`, then `jot run --replay t.jotlog [file.jots]` (`JOT-TRACE/1`; exit 8 when the replay diverges; a log path that names an input of the run is refused) |
 | PC-to-line sidecar | `jot build file.jots ... --emit-map` writes `<out>.jotmap` (`JOT-MAP/1`, outside the image) |
-| Standalone AOT build (zero linker) | `jot build file.jots --format pe-exe\|elf-exe\|dll\|elf-so\|elf-obj\|coff\|ptx [--cpu portable\|native] [--silicon-profile host.json] -o out` |
+| Standalone AOT build (zero linker; host-native auto-probe + AVX-512F widening by default; use `--portable` / `JOT_PORTABLE=1` for distributable AVX2) | `jot build file.jots --format pe-exe\|elf-exe\|dll\|elf-so\|elf-obj\|coff\|ptx [--portable \| --cpu portable\|native \| --silicon-profile host.json] [--emit-source out.jots] -o out` |
 | Host silicon probe (`jot.silicon_probe/1`) | `jot probe [--json]` |
 | Local host specialization (`jot.specialize/1`) | `jot specialize file.jots [--probe \| --silicon-profile host.json] [--verify] [--format dll\|elf-so\|pe-exe\|elf-exe] [-o out] [--emit-source out.jots] [--json]` |
 | General-purpose certified live swap (`jot.morph.swap/1`) | `jot morph --swap base.jots cand.jots [--json]` |
@@ -286,7 +286,8 @@ All surface-syntax constructs below are lowered deterministically by the untrust
 - **Hardware Probe & Profile-Driven Build (`M-2`)**:
   - `cap.cpu_probe(Out, cap)` (`@cap.grant(none)` or any unit — read-only CPUID/topology query returning vendor, ISA mask, cores, and L1D/L2/L3 cache geometry).
   - `jot probe [--json]`: Pure-`.jots` microarchitectural probe emitting `jot.probe/1` JSON (CPUID features, cache sizes, live FMA latency/throughput & cache bandwidth, recommended GEMM tile and `@silicon[...]` target).
-  - `jot build unit.jots [--cpu native | --silicon-profile <host.json>]`: Opt-in host-tuned build (records profile digest in `JOT-AOT/1` provenance and verifies with `jothybrid`). Default `jot build` remains 100% deterministic portable AVX2.
+  - `jot build unit.jots [--portable | --cpu portable|native | --silicon-profile <host.json>] [--emit-source <out.jots>]`: As of `v0.5.5`, local native x86-64 builds (`dll`/`pe-exe`/`coff` on Windows; `elf-so`/`elf-exe`/`elf-obj` on Linux) automatically probe the host CPU, specialize `@silicon[...]`, and widen eligible SIMD loops (256-bit → 512-bit AVX-512F with `wave.if` residual) under pinned `L0 @axiom` + independent verification. Pass `--portable` (or set `JOT_PORTABLE=1`) whenever building redistributable / cross-machine / reproducible binaries; cross-OS formats, `elf-kernel`, and cross-ISA targets (`arm64`, `rv64`, `ptx`, `spirv`, `wasm`) remain automatically portable.
+  - **Auto-widening soundness**: Elementwise loops (`v<8,f32>` → `v<16,f32>`, `v<4,f64>` → `v<8,f64>`) widen under both `strict_ieee` and `bounded_reassoc` (0-ULP bit-exact); single-accumulator reductions (`reduce.add`) widen **only** under `bounded_reassoc` (never under `strict_ieee`), inserting `abi.spill_frame(auto, max_scratch=256)` if absent. Both `jot build` and `jot specialize` fall back cleanly to `@silicon`-only / baseline if any unit constraint (e.g. tight `proof.wcet_cycles`) rejects the widened candidate, and `--emit-source <out.jots>` writes the exact verified IR for `jothybrid`.
 
 ## v0.5.2 Additions (LLM/GPU Usability, PTX Parity & Modular Verification)
 

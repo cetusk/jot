@@ -169,9 +169,19 @@
   %is_sp:bool = bit.and(%is_sp0, %is_sp1)
   %k20:u64 = const.u64(20)
   %k_2b:u64 = select.scalar(%is_sp, %k20, %k_2c)
+  %is_p10:bool = cmp.eq(len, 10)
+  %kp_w0:u64 = const.u64(7089074072377044269)
+  %is_pw0:bool = cmp.eq(%w0, %kp_w0)
+  %is_pw1:bool = cmp.eq(%w1, 25964)
+  %is_pw2:bool = cmp.eq(%w2, 0)
+  %is_pt0:bool = bit.and(%is_p10, %is_pw0)
+  %is_pt1:bool = bit.and(%is_pw1, %is_pw2)
+  %is_pt:bool = bit.and(%is_pt0, %is_pt1)
+  %k4_pt:u64 = const.u64(4)
+  %k_2d:u64 = select.scalar(%is_pt, %k4_pt, %k_2b)
   %t19:bool = cmp.ne(%q, 0)
   %t20:u64 = iadd(20, %q)
-  %k1_1:u64 = select.scalar(%t19, %t20, %k_2b)
+  %k1_1:u64 = select.scalar(%t19, %t20, %k_2d)
   %t21:bool = cmp.eq(%k1_1, 0)
   %t22:bool = bit.and(%t21, %dash)
   %k99:u64 = const.u64(99)
@@ -625,7 +635,9 @@
             %c_cpu:bool = cmp.eq(%p, 19)
             wave.if (%c_cpu) {
               %prev_c:u64 = load.scalar<u64>(Work, 222001)
-              %dup_c:bool = cmp.ne(%prev_c, 0)
+              %prev_cs:u64 = load.scalar<u64>(Work, 222002)
+              %prev_cc:u64 = bit.or(%prev_c, %prev_cs)
+              %dup_c:bool = cmp.ne(%prev_cc, 0)
               wave.if (%dup_c) {
                 %k2_c:u64 = const.u64(2)
                 %tf_c:u64 = iadd(%f, 1)
@@ -659,7 +671,9 @@
               %c_sp:bool = cmp.eq(%p, 20)
               wave.if (%c_sp) {
                 %prev_s:u64 = load.scalar<u64>(Work, 222002)
-                %dup_s:bool = cmp.ne(%prev_s, 0)
+                %prev_sc:u64 = load.scalar<u64>(Work, 222001)
+                %prev_ss:u64 = bit.or(%prev_s, %prev_sc)
+                %dup_s:bool = cmp.ne(%prev_ss, 0)
                 %bad_s0:bool = cmp.eq(len, 0)
                 %bad_s1:bool = bit.or(%bad_s0, %dash2)
                 wave.if (%dup_s) {
@@ -735,7 +749,26 @@
                 store.scalar(Work, 200007, 1)
               }
               wave.else {
-                store.scalar(Work, 200021, 1)
+                %c_6p:bool = cmp.eq(%k, 4)
+                wave.if (%c_6p) {
+                  %prev_p1:u64 = load.scalar<u64>(Work, 222001)
+                  %prev_p2:u64 = load.scalar<u64>(Work, 222002)
+                  %prev_pp:u64 = bit.or(%prev_p1, %prev_p2)
+                  %dup_p:bool = cmp.ne(%prev_pp, 0)
+                  wave.if (%dup_p) {
+                    %k2_p:u64 = const.u64(2)
+                    %ti_p:u64 = iadd(i, 1)
+                    call.direct(jb_bad, Work, %k2_p, %ti_p)
+                  }
+                  wave.else {
+                    %ip1:u64 = iadd(i, 1)
+                    store.scalar(Work, 222001, %ip1)
+                    store.scalar(Work, 222003, 0)
+                  }
+                }
+                wave.else {
+                  store.scalar(Work, 200021, 1)
+                }
               }
             }
           }

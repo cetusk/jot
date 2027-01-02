@@ -2305,6 +2305,7 @@ public:
         n_ = n;
         result_.reset();
         err_.clear();
+        last_if_results_.clear();
         Env env;
         if (!exec(M_.wave->body, env, nullptr)) return std::nullopt;
         if (!result_) {
@@ -2329,6 +2330,7 @@ private:
     std::optional<int64_t> result_;
     std::string err_;
     std::map<std::string, std::string, std::less<>> def_types_;  // SSA name -> declared type
+    std::vector<std::string> last_if_results_;                   // v0.5.5: wave.if -> (...) binders for wave.else
 
     bool err(std::string m) {
         if (err_.empty()) err_ = std::move(m);
@@ -2396,7 +2398,8 @@ private:
         const std::string& op = d.op;
         // Phase 2.1: is the defined value binary32 / binary64 (scalar or SIMD)? Integer / bool / mask values carry no
         // rounding depth.
-        const bool fp_def = d.type == "f32" || d.type == "f64" || d.type.starts_with("v<8,f32") || d.type.starts_with("v<4,f64");
+        const bool fp_def = d.type == "f32" || d.type == "f64" || d.type.starts_with("v<8,f32") || d.type.starts_with("v<4,f64") ||
+                            d.type.starts_with("v<16,f32") || d.type.starts_with("v<8,f64");
         if (op == "const.f64" || op == "mask.lt_u64") return set_all(DVal{true, 0, std::nullopt});
         if (op == "struct.load_field" || op == "enum.payload") return set_all(DVal{fp_def, 0, std::nullopt});  // exact loads
         if (op == "enum.tag" || op == "const.bool" || op == "cmp.eq" || op == "cmp.ne" || op == "cmp.lt" || op == "cmp.le" ||
@@ -2498,6 +2501,9 @@ private:
             }
             return set_all(DVal{false, 0, r});
         }
+        if (op.starts_with("cmp.")) {
+            return set_all(DVal{false, 0, std::nullopt});
+        }
         if (op == "fadd" || op == "fsub") {
             if (!need(2)) return false;
             auto x = dep(a[0], env), y = dep(a[1], env);
@@ -2544,15 +2550,17 @@ private:
             if (!x || !y) return err(std::format("'{}': unknown operand", d.rhs));
             return set_all(DVal{true, std::max(*x, *y), std::nullopt});
         }
-        if (op == "reduce.add") {  // horizontal pairwise tree over W = 8 (f32) / 4 (f64) lanes: log2(W) roundings
+        if (op == "reduce.add") {  // horizontal pairwise tree over W lanes: log2(W) roundings (v<4,f64>:2, v<8,*>:3, v<16,f32>:4)
             if (!need(1)) return false;
             auto x = dep(a[0], env);
             if (!x) return err("reduce.add: unknown operand");
-            bool four = d.type == "f64";
+            int64_t rdepth = d.type == "f64" ? 2 : 3;
             if (const auto src = def_types_.find(trim(a[0])); src != def_types_.end()) {
-                four = src->second.starts_with("v<4,f64");
+                if (src->second.starts_with("v<4,f64")) rdepth = 2;
+                else if (src->second.starts_with("v<16,f32")) rdepth = 4;
+                else rdepth = 3;
             }
-            return set_all(DVal{true, *x + (four ? 2 : 3), std::nullopt});
+            return set_all(DVal{true, *x + rdepth, std::nullopt});
         }
         if (op == "tree_reduce") {  // over accumulators and then over W = 8 lanes
             if (!need(1)) return false;
@@ -2659,8 +2667,61 @@ private:
                 if (!loop(s, *L, env)) return false;
                 continue;
             }
-            if (h.starts_with("wave.if(")) {
-                if (!exec(s.body, env, yields)) return false;
+            if (h.starts_with("wave.if(") || h.starts_with("wave.if ")) {
+                // Parse optional `-> (%r0:T0, ...)` result binders
+                std::vector<std::string> res_names;
+                if (const size_t arrow = h.find("->"); arrow != std::string::npos) {
+                    const size_t lp = h.find('(', arrow + 2);
+                    const size_t rp = lp == std::string::npos ? std::string::npos : h.rfind(')');
+                    if (lp != std::string::npos && rp != std::string::npos && rp > lp) {
+                        const std::string_view inner(h.data() + lp + 1, rp - lp - 1);
+                        size_t pos = 0;
+                        while (pos < inner.size()) {
+                            int depth = 0;
+                            size_t sep = inner.size();
+                            for (size_t q = pos; q < inner.size(); ++q) {
+                                if (inner[q] == '<' || inner[q] == '(') ++depth;
+                                else if (inner[q] == '>' || inner[q] == ')') --depth;
+                                else if (inner[q] == ',' && depth == 0) {
+                                    sep = q;
+                                    break;
+                                }
+                            }
+                            std::string_view tok = trim(inner.substr(pos, sep - pos));
+                            if (const size_t col = tok.find(':'); col != std::string_view::npos) tok = trim(tok.substr(0, col));
+                            if (!tok.empty()) res_names.emplace_back(tok);
+                            pos = sep < inner.size() ? sep + 1 : inner.size();
+                        }
+                    }
+                }
+                if (res_names.empty()) {
+                    Env tmp = env;
+                    if (!exec(s.body, tmp, yields)) return false;
+                } else {
+                    Env t_env = env;
+                    std::vector<DVal> ys_then;
+                    if (!exec(s.body, t_env, &ys_then)) return false;
+                    for (size_t k = 0; k < res_names.size() && k < ys_then.size(); ++k) {
+                        env[res_names[k]] = ys_then[k];
+                    }
+                    last_if_results_ = std::move(res_names);
+                }
+                continue;
+            }
+            if (h == "wave.else") {
+                if (last_if_results_.empty()) {
+                    Env tmp = env;
+                    if (!exec(s.body, tmp, yields)) return false;
+                } else {
+                    Env e_env = env;
+                    std::vector<DVal> ys_else;
+                    if (!exec(s.body, e_env, &ys_else)) return false;
+                    for (size_t k = 0; k < last_if_results_.size() && k < ys_else.size(); ++k) {
+                        auto& cur = env[last_if_results_[k]];
+                        cur = DVal{cur.fp || ys_else[k].fp, std::max(cur.d, ys_else[k].d), std::nullopt};
+                    }
+                    last_if_results_.clear();
+                }
                 continue;
             }
             if (h.starts_with("wave.yield(")) {
@@ -2936,7 +2997,7 @@ inline void tier1_sum_shape(const UnitModel& M, const std::map<std::string, Def,
                 }
                 continue;
             }
-            if (h.starts_with("wave.if(")) {
+            if (h.starts_with("wave.if(") || h.starts_with("wave.if ") || h == "wave.else") {
                 block(s.body);
                 continue;
             }
@@ -7250,6 +7311,7 @@ struct GV {
 };
 struct VV {
     std::array<int64_t, 8> lane{-1, -1, -1, -1, -1, -1, -1, -1};  // -1 unknown, else the 32-bit lane
+    bool hi256_zero = false;                                       // v0.5.5: true iff ZMM upper bits [511:256] are proven zero
     std::optional<GV> gpr;                                         // value moved in by vmovq/vmovd (round trip)
     bool operator==(const VV&) const = default;
 };
@@ -8802,9 +8864,10 @@ private:
             return v;
         };
         auto finish = [&](VV v) {
-            if (!L) {
+            if (!L && !x.L2) {
                 for (int l = 4; l < 8; ++l) v.lane[size_t(l)] = 0;
             }
+            if (!x.L2) v.hi256_zero = true;
             v.gpr.reset();
             return v;
         };
@@ -8821,6 +8884,7 @@ private:
             if (o == 0x77) {  // vzeroupper
                 for (auto& v : s.v) {
                     for (int l = 4; l < 8; ++l) v.lane[size_t(l)] = 0;
+                    v.hi256_zero = true;
                 }
                 return;
             }
@@ -8901,6 +8965,7 @@ private:
             if ((o == 0x57 || o == 0xEF) && !x.mem && x.vvvv == x.rm) {  // xor self -> 0
                 VV v;
                 for (auto& l : v.lane) l = 0;
+                v.hi256_zero = true;
                 vreg(x.reg) = v;
                 return;
             }
@@ -8948,7 +9013,11 @@ private:
                     r = a;
                     put_d(r, 0, dop(qd(a, 0), qd(b, 0)));
                 } else {
-                    for (int q = 0; q < (L ? 4 : 2); ++q) put_d(r, q, dop(qd(a, q), qd(b, q)));
+                    for (int q = 0; q < ((L || x.L2) ? 4 : 2); ++q) put_d(r, q, dop(qd(a, q), qd(b, q)));
+                    if (x.L2) {
+                        if (o == 0x58 || o == 0x59 || o == 0x5C || o == 0x5D || o == 0x5F) r.hi256_zero = a.hi256_zero && b.hi256_zero;
+                        else if (o == 0x51) r.hi256_zero = b.hi256_zero;
+                    }
                 }
                 vreg(x.reg) = finish(r);
                 return;
@@ -9018,7 +9087,11 @@ private:
                     r.lane[0] = (a.lane[0] >= 0 && b.lane[0] >= 0) ? fop(a.lane[0], b.lane[0]) : -1;
                     vreg(x.reg) = finish(r);
                 } else {
-                    vreg(x.reg) = lanewise(a, b, fop);
+                    VV res = lanewise(a, b, fop);
+                    if (x.L2 && (o == 0x58 || o == 0x59 || o == 0x5C || o == 0x5D || o == 0x5F || o == 0x57)) {
+                        res.hi256_zero = a.hi256_zero && b.hi256_zero;
+                    }
+                    vreg(x.reg) = res;
                 }
                 return;
             }
@@ -9183,7 +9256,15 @@ private:
                 access(i, s, x.m, 32, true);
                 return;
             }
-            vreg(x.rm) = unknown_vec(true);
+            const VV src = vreg(x.reg);
+            VV r;
+            if ((x.imm & 1) == 0) {
+                r.lane = src.lane;
+            } else if (src.hi256_zero) {
+                for (int l = 0; l < 8; ++l) r.lane[size_t(l)] = 0;
+            }
+            r.hi256_zero = true;
+            vreg(x.rm) = r;
             return;
         }
         if (o == 0x19 || o == 0x39) {  // vextractf128 / vextracti128 r/m, ymm, imm
