@@ -649,8 +649,12 @@ inline std::expected<ExePlan, std::string> make_exe_plan(const EmitInput& in, bo
                         cfg.ext_ops_v033 |= uint64_t(1) << (o->id - kOpIoRingOpen);
                         continue;
                     }
-                    if (o->id >= kOpFfiOpen && o->id <= kOpCpuProbe) {
+                    if (o->id >= kOpFfiOpen && o->id <= kOpGpuUnload) {
                         cfg.ext_ops_v048 |= uint64_t(1) << (o->id - kOpFfiOpen);
+                        continue;
+                    }
+                    if (o->id >= kOpGpuInfo && o->id <= kOpGpuDispatchPtx) {
+                        cfg.ext_ops_v048 |= uint64_t(1) << (16u + (o->id - kOpGpuInfo));
                         continue;
                     }
                     if (o->id > kCapOpAotHiLast) {

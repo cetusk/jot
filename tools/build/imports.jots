@@ -737,7 +737,7 @@
     %go:bool = cmp.lt(%j, %words)
     wave.cond(%go)
     %clz_0:u64 = const.u64(0)
-    %clo_0:bool = cmp.lt(%j, 463)
+    %clo_0:bool = cmp.lt(%j, 484)
     %cli_0:u64 = select.scalar(%clo_0, %j, %clz_0)
     %clr_0:u64 = const.load<u64>(KEYWORDS, %cli_0)
     %v:u64 = select.scalar(%clo_0, %clr_0, %clz_0)

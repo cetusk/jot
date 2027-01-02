@@ -6,6 +6,28 @@
 
 ---
 
+## [v0.5.3] - 2027-01-02 — 純ゼロトラスト GPU 実行基盤（`G-1`）・PTX TensorCore/WarpShuffle（`G-2`）・汎用 `jot morph --swap`（`M-5` / `D-2b`）
+
+`v0.5.3` では、純 `.jots` LLM 学習フィードバックから残っていた最優先 GPU 基盤と汎用ライブ換装 API（`G-1`, `G-2`, `D-2b` / `M-5`）を Stage 0 および自己ホスト純 `.jots` ツール群へ完全統合しました。ゼロトラスト Minimal TCB（`JOT-CERT/6`, `JOT-HYBRID/8`, `JOT-PTX-CERT/1`）・Dual-OS 警告 0・Stage 1 クロス OS 不動点（`SHA-256(jotc2) == SHA-256(jotc3)`）を一切緩和せず維持しています。
+
+### 主な変更点
+
+- **`G-2` — 純 `jotc_ptx` TensorCore MMA・`cp.async`・Warp Shuffle（`src/` + `tools/ptx/`）**:
+  - 純 `tools/ptx/`（`ptx_ir.jots`, `ptx_codegen.jots`, `ptx_tcb.jots`）および Stage 0（`src/jot_tcb.hpp`, `src/jot_ptx_compiler.hpp`）に BF16/FP16 TensorCore MMA（`gpu.mma_m16n8k16_bf16`, `gpu.mma_m16n8k16_f16`）・非同期コピー同期（`gpu.cp_async_commit`, `gpu.cp_async_wait_all`）・Warp Shuffle（`gpu.shfl_xor`, `gpu.shfl_down`）を統合。
+  - 純 `jotc_ptx` で `kernels/gpu_tensorcore_gemm_bf16.jots` および `kernels/gpu_tensorcore_gemm_bf16_tiled.jots` が `sm_89` で `VERIFIED JOT-PTX-CERT/1` を通過、`sm_75` をフェイルクローズ拒否し、CPU CTA/ワープエミュレーションで Stage 0 と `cert_digest`・実行結果ともにビット完全一致。
+- **`G-1` — 純ツールチェイン＆単体実行ファイル `@cap.grant(gpu)` ＆ 事前検証 PTX ランタイム（`src/` + `tools/{verify,build,hybrid}/`）**:
+  - 既存の `cap.gpu_info`..`cap.gpu_dispatch_ptx`（`84..89`）に加え、事前検証ロード・低オーバーヘッド起動用の 5 GPU Capability 命令（`CapOpId 113..117`: `cap.gpu_load_ptx`, `cap.gpu_launch`, `cap.gpu_sync`, `cap.gpu_memset32`, `cap.gpu_unload`）を Stage 0・純 `jotverify`・純 `jotbuild`（`pe-exe`/`elf-exe` ゼロ libc `DISPATCH_EXT2`）・純 `jothybrid`（Tier 1/2/3）へ完全統合。
+  - 最大 **16 引数**・`f64` スカラ引数（kind `5`）・VRAM バイトオフセット渡し `(byte_off << 8) | kind` と重複エイリアス拒否（`cap.gpu_alias`）・世代付きモジュール／バッファハンドル・`JOT-PTX-CERT/1` / 単体 PTX ゲート拒否（`cap.gpu_cert_denied`）・動的 CUDA（`nvcuda.dll` / `libcuda.so.1`）＆決定的 CPU フォールバック（`CUDA_VISIBLE_DEVICES=-1`）を実装。
+  - Linux PIE `elf-exe` 起動時のゲート再配置マスク（`0x001FFFDF`）を `tools/build/jb.jots`・`tools/hybrid/bin_extract.jots` で修正し、`@cap.grant(gpu)` 単独バイナリの PIE ASLR 実行を完全安定化。
+- **`M-5`（`D-2b`）— 汎用 `jot morph --swap` API（`src/jot_morph.hpp`, `src/jot_main.cpp`, `tools/jotmorph.jots`, `tools/morph/engine.jots`）**:
+  - 任意のユーザー `@unit` 同士をライブ換装検証できる `jot morph --swap <baseline.jots> <candidate.jots> [--json]` を Stage 0・純 `jotmorph`・統合 `jot` ドライバに追加。
+  - ベースラインの正規 `JOT-AXIOM/1` ダイジェストをピン留めして第 1 世代を W^X 封印し、候補に対して `JOT-AXIOM/1` 一致検証（不一致時はコンパイル前に `morph.axiom_mismatch` でフェイルクローズ拒否）→ IR/TCB/Hybrid 全検証 → W^X `RW -> RX` 封印ロード → 原子的世代切替を実行（`jot.morph.swap/1` JSON 出力）。
+- **敵対的 Suite 117 ＆ Dual-OS 最終検証（全 `117 / 117` スイート）**:
+  - `G-2`・`G-1`・`M-5` を Stage 0・純ツール双方で網羅する **Suite 117**（`tests/jot_tests_phase7.cpp`、GPU 非使用の決定的 CPU 検証）を追加。
+  - Windows MSVC（`/W4 /WX` 警告 0）および Linux WSL2 GCC 14.3（`-Wall -Wextra -Werror` 警告 0）で全 `117 / 117` スイート PASS、`bootstrap_stage1` 不動点＆Linux Peak RSS 予算（`512 / 1,536 KiB`）無劣化、`bootstrap_pure` PASS（22 純 `.jots` プログラム・14 スイート `jottest`）。
+
+---
+
 ## [v0.5.2] - 2027-01-02 — LLM・GPU パイプライン実用強化・健全性・PTX 演算パリティ（`S-1`..`S-3`, `G-3`, `V-1`, `D-1`, `D-2a`, `D-3`, `D-4`）
 
 `v0.5.2` では、純 `.jots` LLM 学習・GPU パイプライン実証から得られたフィードバックのうち 9 項目（`S-1`..`S-3`, `G-3`, `V-1`, `D-1`, `D-2a`, `D-3`, `D-4`）を Stage 0 および自己ホスト純 `.jots` ツール群へ完全統合しました。ゼロトラスト Minimal TCB（`JOT-CERT/6`, `JOT-HYBRID/8`, `JOT-PTX-CERT/1`）・Dual-OS 警告 0・Stage 1 クロス OS 不動点（`SHA-256(jotc2) == SHA-256(jotc3)`）を一切緩和せず維持しています。

@@ -228,14 +228,14 @@ C++23 製 Stage 0 処理系から脱却し、**`jot` 自身で書かれた独立
 `v0.5.0` で整えた汎用最適化・SIMD 拡充（`M-1`）を土台に、`jot` 本来の強みである **Intent-to-Silicon（`L0 @axiom` → `L3 @silicon`）** と極小高速ビルド（4.24 MiB・全 29 ユニット 3 秒）を最大限に引き出すシリーズです。
 - **`v0.5.1` / `M-2`（完了・Suite 115）**：`v0.5.0` 実戦フィードバック 11 件（`F-1`..`F-5` `.cmd`/`.bat` 遮断・UTF-8 パス・`jotopt` 65K 行 / 4 MiB・権限 `ensures`・6 引数 C ABI コールバック、`R-1`..`R-4` 純ツール SIMD/キャスト・112+ リージョン/`@const` DCE/`call.table`・`--tree` 清掃・0-ULP 非正規化 `strconv`、`C-1`..`C-2` `@cap.grant(none)` exe・`region.slice -> cap.*`・厳格検証＆診断）を全完遂し、純 `.jots` 製 **`tools/jotprobe.jots`**（`cap.cpu_probe` `CapOpId 112`、`jot probe --json`）とオプトインの **`jot build --cpu native` / `--silicon-profile <host.json>`**（既定は決定的・ビット一致のポータブル AVX2 を維持、`JOT-AOT/1` `silicon_profile=` 束縛＋同一 `jothybrid` 機械語検証）を統合（**115 / 115 スイート Dual-OS 全通過・22 純 `.jots` プログラム**）。
 - **`v0.5.2`（完了・Suite 116：`S-1`..`S-3`, `G-3`, `V-1`, `D-1`, `D-2a`, `D-3`, `D-4`）**：純 `.jots` LLM 学習・GPU パイプライン実証からのフィードバック 9 項目を Stage 0・純ツール群へ統合。`jot verify --only <fn>` の標準 `lib/` 解決（`S-3`）、`proof.stack_bound(auto)` 保守上界＋`jotdesugar -I` / `$JOT_LIB_PATH`（`S-1`）、分岐跨ぎ SSA 重複 `(first defined at line L)` 診断パリティ（`S-2`）、全パーサ／`jotc_ptx` の UTF-8 BOM 透過スキップ（`D-1`）、`jotc_ptx` の `flog.fast`（0-ULP `strict_ieee`＋`bounded_reassoc` `lg2.approx.f32` `JOT-PTX-CERT/1` ゲート）・12 種キャスト・`true`/`false`/`const.bool` パリティ（`G-3`）、純 `jothybrid` の `--only` / `--step-limit` / `--allow-deferred` 整備（`V-1`）、リリース ZIP への `kernels/morph/` 同梱（`D-2a`）、副作用破棄構文 `_:T = <rhs>` / `wave.drop(...)`（`D-3`）、行番号保持の複数行 `@axiom`/`@fn` シグネチャ結合（`D-4`）を完了（**116 / 116 スイート Dual-OS 全通過・Stage 1 不動点無劣化**）。
-- **`v0.5.3`（進行予定：`G-1`, `G-2`, `D-2b` / `M-5`）**：ゼロトラスト Pure GPU 基盤＆汎用ライブ換装 API — 純ツールチェイン＋スタンドアロン実行ファイルでの `@cap.grant(gpu)`（事前検証ロード `cap.gpu_load_ptx`・低オーバーヘッド `cap.gpu_launch` [最大 16 引数・VRAM オフセット渡し]・非同期 `cap.gpu_sync`・`cap.gpu_memset32`）、純 `jotc_ptx` の TensorCore MMA（`bf16`/`f16`）・`cp_async`・Warp Shuffle（`gpu.shfl_xor`/`shfl_down`）、および一般 `.jots` ユニット向けの汎用 `jot morph` API（`M-5`）。
-- **`M-3`（高優先）：`@silicon[...]` の実パラメータ化と AVX-512（EVEX / ZMM）段階対応**
+- **`v0.5.3`（完了・Suite 117：`G-1`, `G-2`, `D-2b` / `M-5`）**：ゼロトラスト Pure GPU 基盤＆汎用ライブ換装 API — Stage 0・純ツールチェイン（`jotverify`/`jotbuild`/`jothybrid`）・単体ゼロ libc 実行ファイル（`pe-exe`/`elf-exe`）での `@cap.grant(gpu)` 完全対応（既存 `84..89`＋事前検証ロード `cap.gpu_load_ptx`・低オーバーヘッド `cap.gpu_launch` [最大 16 引数・`f64` kind `5`・VRAM オフセット渡し `(byte_off<<8)|kind`]・`cap.gpu_sync`・`cap.gpu_memset32`・`cap.gpu_unload`、`G-1`）、純 `jotc_ptx` の TensorCore MMA（`bf16`/`f16`）・`cp_async`・Warp Shuffle（`gpu.shfl_xor`/`shfl_down`）（`G-2`）、および一般 `.jots` ユニット向けの汎用 `jot morph --swap <baseline.jots> <candidate.jots> [--json]` API（`M-5` / `D-2b`、`jot.morph.swap/1`）を完了（**117 / 117 スイート Dual-OS 全通過・Stage 1 不動点＆RSS 予算無劣化**）。
+- **`M-3`（高優先・次期 `v0.5.4`）：`@silicon[...]` の実パラメータ化と AVX-512（EVEX / ZMM）段階対応**
   - `@silicon[x86_64.avx2_generic | avx2_golden_cove | avx512_zen5 | ...]` を注釈ではなくコード生成・検証パラメータへ接続し、ベクトル幅（256 / 512 bit）・FMA アキュムレータ展開数・キャッシュタイリング係数・分岐レス選択コストを自動切替。
   - 浮動小数点ホットループで効果最大の AVX-512 基本命令群（16-wide `f32` / 8-wide `f64` のロード／ストア・`vaddps`/`vmulps`/`vfmadd231ps`/`vmaxps`・水平縮約）から `jotbuild` と独立 `jothybrid` TCB へ段階導入する。
-- **`M-4`（中優先）：現地数秒再合成＆機械語証明ワークフロー（`jot specialize`）**
+- **`M-4`（中優先・次期 `v0.5.4`）：現地数秒再合成＆機械語証明ワークフロー（`jot specialize`）**
   - ポータブルに小さく配布し、ユーザー端末上で `L0 @axiom` を固定したまま数秒で `jot probe` → `L1..L3` ローカル再合成 → `jothybrid` 機械語証明を完結させる公式コマンド（`jot specialize <unit.jots> --probe --verify -o <local.exe>`）を整備する。
-- **`M-5`（中優先）：`jot morph` の汎用アプリ向け API 化**
-  - 組み込みデモ専用の `jot morph`（固定 `axiom_digest` 下での検証済みバリアント実行時ホットスワップ）を一般 `.jots` アプリから利用可能な標準機構へ昇格し、ストリーミング／可変バッチ推論／解像度切替等の実行時負荷変動へ安全に適応可能にする。
+- **`M-5`（完了・`v0.5.3` 統合済）：`jot morph` の汎用アプリ向け API 化（`jot morph --swap`）**
+  - 固定 `JOT-AXIOM/1` ダイジェスト下での検証済みバリアント換装を一般 `.jots` ユニットへ開放する `jot morph --swap <baseline.jots> <candidate.jots> [--json]`（Stage 0 / 純 `jotmorph` 双方）を完了。
 
 ---
 

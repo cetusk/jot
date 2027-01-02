@@ -3567,7 +3567,7 @@ JOT_TCB_NOINLINE inline void check_s6_frontend_parity(const UnitIR& ir, const Ir
         "bitcast.f32_u32", "bitcast.u32_f32", "bitcast.f64_u64", "bitcast.u64_f64",
         "gpu.tid_x", "gpu.tid_y", "gpu.tid_z", "gpu.bid_x", "gpu.bid_y", "gpu.bid_z",
         "gpu.bdim_x", "gpu.bdim_y", "gpu.bdim_z", "gpu.gdim_x", "gpu.gdim_y", "gpu.gdim_z",
-        "gpu.warp_reduce_add", "gpu.warp_reduce_max", "gpu.lane_id",
+        "gpu.warp_reduce_add", "gpu.warp_reduce_max", "gpu.shfl_xor", "gpu.shfl_down", "gpu.lane_id",
         "shared.load", "shared.alloc",
     };
 

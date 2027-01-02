@@ -3798,7 +3798,11 @@
         }
       }
       wave.else {
-        call.direct(cg_effect_o183, H, W, E, hpk)
+        %r_eg:u64 = call.direct(cg_effect_gpu, H, W, E, X)
+        %c_eg0:bool = cmp.eq(%r_eg, 0)
+        wave.if (%c_eg0) {
+          call.direct(cg_effect_o183, H, W, E, hpk)
+        }
       }
     }
   }
@@ -3838,6 +3842,226 @@
     call.direct(px_em, H, W, E, 7, 3995, 32, hpk, 0, 0)
   }
   wave.return_void
+}
+@fn cg_effect_gpu(H:region_mut<u8,4194304>, W:region_mut<u64,4194304>, E:region_mut<u8,65536>, X:region_mut<u64,4194304>) -> u64 {
+  proof.stack_bound(4608)
+  %hk1599424:u64 = const.u64(1599424)
+  %hk1073741824:u64 = const.u64(1073741824)
+  %op_o:u64 = load.scalar<u64>(W, 343)
+  %op_n:u64 = load.scalar<u64>(W, 344)
+  %r_c1:u64 = call.direct(px_heqt, H, W, %op_o, %op_n, 15308, 19)
+  %r_c2:u64 = call.direct(px_heqt, H, W, %op_o, %op_n, 15327, 21)
+  %c_c1:bool = cmp.eq(%r_c1, 1)
+  %c_c2:bool = cmp.eq(%r_c2, 1)
+  %c_cp:bool = bit.or(%c_c1, %c_c2)
+  store.scalar(W, 720, 0)
+  wave.if (%c_cp) {
+    store.scalar(W, 720, 1)
+    %n_cp:u64 = load.scalar<u64>(W, 346)
+    %c_ncp:bool = cmp.ne(%n_cp, 0)
+    wave.if (%c_ncp) {
+      call.direct(px_eml, W, E, 7, 15893, 29)
+    }
+    %cr_cp:u64 = load.scalar<u64>(W, 340)
+    %c_crcp:bool = cmp.ne(%cr_cp, 0)
+    wave.if (%c_crcp) {
+      call.direct(px_eml, W, E, 7, 3854, 35)
+    }
+    %sm_cp:u64 = load.scalar<u64>(W, 309)
+    %c_smcp:bool = cmp.eq(%sm_cp, 0)
+    wave.if (%c_smcp) {
+      call.direct(px_eml, W, E, 7, 15578, 23)
+    }
+    %er_cp:u64 = load.scalar<u64>(W, 66)
+    %c_okcp:bool = cmp.eq(%er_cp, 0)
+    wave.if (%c_okcp) {
+      wave.if (%c_c1) {
+        call.direct(cg_begin, H, W, E, X, 15414, 21, %hk1073741824)
+      }
+      wave.else {
+        call.direct(cg_i_l, H, W, E, X, 15435, 19, %hk1073741824, 1350, 1)
+      }
+    }
+  }
+  %r_m1:u64 = call.direct(px_heqt, H, W, %op_o, %op_n, 15348, 21)
+  %r_m2:u64 = call.direct(px_heqt, H, W, %op_o, %op_n, 15369, 20)
+  %c_m1:bool = cmp.eq(%r_m1, 1)
+  %c_m2:bool = cmp.eq(%r_m2, 1)
+  %c_mm:bool = bit.or(%c_m1, %c_m2)
+  wave.if (%c_mm) {
+    store.scalar(W, 720, 1)
+    %n_mm:u64 = load.scalar<u64>(W, 346)
+    %c_nmm:bool = cmp.ne(%n_mm, 12)
+    wave.if (%c_nmm) {
+      call.direct(px_eml, W, E, 7, 15893, 29)
+    }
+    %cr_mm:u64 = load.scalar<u64>(W, 340)
+    %c_crmm:bool = cmp.ne(%cr_mm, 0)
+    wave.if (%c_crmm) {
+      call.direct(px_eml, W, E, 7, 3854, 35)
+    }
+    %sm_mm:u64 = load.scalar<u64>(W, 309)
+    %c_smmm:bool = cmp.eq(%sm_mm, 0)
+    wave.if (%c_smmm) {
+      call.direct(px_eml, W, E, 7, 15578, 23)
+    }
+    %bx_m:u64 = load.scalar<u64>(W, 318)
+    %by_m:u64 = load.scalar<u64>(W, 319)
+    %bz_m:u64 = load.scalar<u64>(W, 320)
+    %bxy_m:u64 = imul(%bx_m, %by_m)
+    %bt_m:u64 = imul(%bxy_m, %bz_m)
+    %brem_m:u64 = bit.and(%bt_m, 31)
+    %c_brem:bool = cmp.ne(%brem_m, 0)
+    wave.if (%c_brem) {
+      call.direct(px_eml, W, E, 7, 15679, 53)
+    }
+    %er0_m:u64 = load.scalar<u64>(W, 66)
+    %c_ok0m:bool = cmp.eq(%er0_m, 0)
+    wave.if (%c_ok0m) {
+      %z_m:u64 = const.u64(0)
+      wave.while iter(%wi_m = %z_m) -> (%wi_me) {
+        proof.terminates(max_steps = 16)
+        %c_lm:bool = cmp.lt(%wi_m, 10)
+        %er_lm:u64 = load.scalar<u64>(W, 66)
+        %c_elm:bool = cmp.eq(%er_lm, 0)
+        %c_glm:bool = bit.and(%c_lm, %c_elm)
+        wave.cond(%c_glm)
+        %ai_m:u64 = iadd(%wi_m, 2)
+        %apk_m:u64 = call.direct(px_arg, X, 4096, %ai_m)
+        %c_u32m:bool = cmp.lt(%wi_m, 6)
+        %wt_m:u64 = select.scalar(%c_u32m, 2, 4)
+        call.direct(cg_get, H, W, E, X, %hk1599424, %apk_m, %wt_m)
+        %er_am:u64 = load.scalar<u64>(W, 66)
+        %c_eam:bool = cmp.eq(%er_am, 0)
+        wave.if (%c_eam) {
+          %vr_m:u64 = call.direct(cg_reg, H, W, E, X, %hk1599424)
+          %ws_m:u64 = iadd(704, %wi_m)
+          %wsi_m:u64 = bit.and(%ws_m, 4194303)
+          store.scalar(W, %wsi_m, %vr_m)
+        }
+        %wn_m:u64 = iadd(%wi_m, 1)
+        wave.yield(%wn_m)
+      }
+      %er1_m:u64 = load.scalar<u64>(W, 66)
+      %c_ok1m:bool = cmp.eq(%er1_m, 0)
+      wave.if (%c_ok1m) {
+        wave.while iter(%wd_m = %z_m) -> (%wd_me) {
+          proof.terminates(max_steps = 8)
+          %c_dm:bool = cmp.lt(%wd_m, 4)
+          wave.cond(%c_dm)
+          %dv_m:u64 = call.direct(cg_newv, W, E, X, 3)
+          %wds_m:u64 = iadd(700, %wd_m)
+          %wdsi_m:u64 = bit.and(%wds_m, 4194303)
+          store.scalar(W, %wdsi_m, %dv_m)
+          %wdn_m:u64 = iadd(%wd_m, 1)
+          wave.yield(%wdn_m)
+        }
+        %mo_o:u64 = select.scalar(%c_m1, 15454, 15505)
+        %mo_l:u64 = select.scalar(%c_m1, 51, 49)
+        call.direct(cg_begin, H, W, E, X, %mo_o, %mo_l, %hk1073741824)
+        %rec_m:u64 = load.scalar<u64>(W, 288)
+        %rn_m:u64 = iadd(%rec_m, 1)
+        %rni_m:u64 = bit.and(%rn_m, 4194303)
+        store.scalar(X, %rni_m, 14)
+        wave.while iter(%wk_m = %z_m) -> (%wk_me) {
+          proof.terminates(max_steps = 16)
+          %c_km:bool = cmp.lt(%wk_m, 14)
+          wave.cond(%c_km)
+          %wsk_m:u64 = iadd(700, %wk_m)
+          %wski_m:u64 = bit.and(%wsk_m, 4194303)
+          %rvk_m:u64 = load.scalar<u64>(W, %wski_m)
+          %rp_m:u64 = iadd(%rec_m, 6)
+          %rpk_m:u64 = iadd(%rp_m, %wk_m)
+          %rpi_m:u64 = bit.and(%rpk_m, 4194303)
+          store.scalar(X, %rpi_m, %rvk_m)
+          %wkn_m:u64 = iadd(%wk_m, 1)
+          wave.yield(%wkn_m)
+        }
+        %a0_m:u64 = call.direct(px_arg, X, 4096, 0)
+        %a1_m:u64 = call.direct(px_arg, X, 4096, 1)
+        %ti_m:u64 = call.direct(cg_tfind, H, W, X, %a0_m)
+        %c_sh:bool = cmp.ne(%ti_m, 1073741824)
+        wave.if (%c_sh) {
+          call.direct(cg_saddr, H, W, E, X, %a0_m, %a1_m, 4, 0)
+          %er_sh:u64 = load.scalar<u64>(W, 66)
+          %c_ersh:bool = cmp.eq(%er_sh, 0)
+          wave.if (%c_ersh) {
+            %k_hi:u64 = const.u64(1599541)
+            %i_hi:u64 = bit.and(%k_hi, 4194303)
+            %v_hi:u64 = load.scalar<u64>(X, %i_hi)
+            %v_hi3:u64 = iadd(%v_hi, 3)
+            %tb_m:u64 = imul(%ti_m, 8)
+            %tc_a:u64 = iadd(1598914, %tb_m)
+            %tc_i:u64 = bit.and(%tc_a, 4194303)
+            %t_cnt:u64 = load.scalar<u64>(X, %tc_i)
+            %c_oob:bool = cmp.ge(%v_hi3, %t_cnt)
+            wave.if (%c_oob) {
+              call.direct(px_eml, W, E, 7, 15922, 54)
+            }
+            wave.else {
+              %bo_sh:u64 = load.scalar<u64>(W, 349)
+              wave.while iter(%ws_k = %z_m) -> (%ws_ke) {
+                proof.terminates(max_steps = 8)
+                %c_sk:bool = cmp.lt(%ws_k, 4)
+                wave.cond(%c_sk)
+                %dk_off:u64 = imul(%ws_k, 4)
+                %no_sh:u64 = iadd(%bo_sh, %dk_off)
+                store.scalar(W, 349, %no_sh)
+                call.direct(cg_i_, H, W, E, X, 3985, 10, 4)
+                call.direct(cg_oaddr, W, X)
+                %dw_k:u64 = iadd(700, %ws_k)
+                %dwi_k:u64 = bit.and(%dw_k, 4194303)
+                %dr_k:u64 = load.scalar<u64>(W, %dwi_k)
+                call.direct(cg_op, W, X, 0, %dr_k)
+                %ws_kn:u64 = iadd(%ws_k, 1)
+                wave.yield(%ws_kn)
+              }
+            }
+          }
+        }
+        wave.else {
+          %el_g:u64 = call.direct(cg_gaddr, H, W, E, X, %a0_m, %a1_m)
+          %pf_g:u64 = call.direct(cg_pfind, H, W, X, %a0_m)
+          %er_g:u64 = load.scalar<u64>(W, 66)
+          %c_erg:bool = cmp.eq(%er_g, 0)
+          wave.if (%c_erg) {
+            %pfi_g:u64 = bit.and(%pf_g, 63)
+            %pfo_g:u64 = imul(%pfi_g, 12)
+            %pfk_g:u64 = iadd(1598145, %pfo_g)
+            %pfki:u64 = bit.and(%pfk_g, 4194303)
+            %pkind:u64 = load.scalar<u64>(X, %pfki)
+            %c_k7:bool = cmp.ne(%pkind, 7)
+            %c_e4:bool = cmp.ne(%el_g, 4)
+            %c_badg:bool = bit.or(%c_k7, %c_e4)
+            wave.if (%c_badg) {
+              call.direct(px_eml, W, E, 7, 15922, 54)
+            }
+            wave.else {
+              %bo_g:u64 = load.scalar<u64>(W, 349)
+              wave.while iter(%wg_k = %z_m) -> (%wg_ke) {
+                proof.terminates(max_steps = 8)
+                %c_gk:bool = cmp.lt(%wg_k, 4)
+                wave.cond(%c_gk)
+                %gk_off:u64 = imul(%wg_k, 4)
+                %no_g:u64 = iadd(%bo_g, %gk_off)
+                store.scalar(W, 349, %no_g)
+                call.direct(cg_i_, H, W, E, X, 3938, 10, 4)
+                call.direct(cg_oaddr, W, X)
+                %gdw_k:u64 = iadd(700, %wg_k)
+                %gdwi_k:u64 = bit.and(%gdw_k, 4194303)
+                %gdr_k:u64 = load.scalar<u64>(W, %gdwi_k)
+                call.direct(cg_op, W, X, 0, %gdr_k)
+                %wg_kn:u64 = iadd(%wg_k, 1)
+                wave.yield(%wg_kn)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  %rv_eg:u64 = load.scalar<u64>(W, 720)
+  wave.return(%rv_eg)
 }
 @fn cg_effect_o182(H:region_mut<u8,4194304>, W:region_mut<u64,4194304>, E:region_mut<u8,65536>, X:region_mut<u64,4194304>) -> void {
   proof.stack_bound(1280)
@@ -5833,6 +6057,11 @@
       }
       wave.else {
         call.direct(cg_def3b_o112, H, W, E, X)
+        %t_shc:u64 = load.scalar<u64>(W, 372)
+        %c_shc:bool = cmp.eq(%t_shc, 0)
+        wave.if (%c_shc) {
+          call.direct(cg_def3b_shfl, H, W, E, X)
+        }
       }
     }
   }
@@ -6044,6 +6273,122 @@
   }
   wave.else {
     store.scalar(W, 372, 0)
+  }
+  wave.return_void
+}
+@fn cg_def3b_shfl(H:region_mut<u8,4194304>, W:region_mut<u64,4194304>, E:region_mut<u8,65536>, X:region_mut<u64,4194304>) -> void {
+  proof.stack_bound(4096)
+  %hk1599424:u64 = const.u64(1599424)
+  %hk1599432:u64 = const.u64(1599432)
+  %hk1073741824:u64 = const.u64(1073741824)
+  %so_o:u64 = load.scalar<u64>(W, 343)
+  %so_n:u64 = load.scalar<u64>(W, 344)
+  %r_sx:u64 = call.direct(px_heqt, H, W, %so_o, %so_n, 15389, 12)
+  %r_sd:u64 = call.direct(px_heqt, H, W, %so_o, %so_n, 15401, 13)
+  %c_sx:bool = cmp.eq(%r_sx, 1)
+  %c_sd:bool = cmp.eq(%r_sd, 1)
+  %c_shfl:bool = bit.or(%c_sx, %c_sd)
+  wave.if (%c_shfl) {
+    store.scalar(W, 372, 1)
+    call.direct(cg_nargs, H, W, E, 2)
+    %k_ot:u64 = const.u64(1599488)
+    %i_ot:u64 = bit.and(%k_ot, 4194303)
+    %rty_s:u64 = load.scalar<u64>(X, %i_ot)
+    %c_t2:bool = cmp.eq(%rty_s, 2)
+    %c_t3:bool = cmp.eq(%rty_s, 3)
+    %c_t4:bool = cmp.eq(%rty_s, 4)
+    %c_t23:bool = bit.or(%c_t2, %c_t3)
+    %c_tok:bool = bit.or(%c_t23, %c_t4)
+    %c_tbad:bool = bit.xor(%c_tok, 1)
+    wave.if (%c_tbad) {
+      call.direct(px_eml, W, E, 7, 15843, 50)
+    }
+    %cr_s:u64 = load.scalar<u64>(W, 340)
+    %c_crs:bool = cmp.ne(%cr_s, 0)
+    wave.if (%c_crs) {
+      call.direct(px_eml, W, E, 7, 3854, 35)
+    }
+    %bx_s:u64 = load.scalar<u64>(W, 318)
+    %by_s:u64 = load.scalar<u64>(W, 319)
+    %bz_s:u64 = load.scalar<u64>(W, 320)
+    %bxy_s:u64 = imul(%bx_s, %by_s)
+    %bt_s:u64 = imul(%bxy_s, %bz_s)
+    %br_s:u64 = bit.and(%bt_s, 31)
+    %c_brs:bool = cmp.ne(%br_s, 0)
+    wave.if (%c_brs) {
+      call.direct(px_eml, W, E, 7, 15679, 53)
+    }
+    %er0_s:u64 = load.scalar<u64>(W, 66)
+    %c_ok0s:bool = cmp.eq(%er0_s, 0)
+    wave.if (%c_ok0s) {
+      %a0_s:u64 = call.direct(px_arg, X, 4096, 0)
+      %a1_s:u64 = call.direct(px_arg, X, 4096, 1)
+      call.direct(cg_get, H, W, E, X, %hk1599424, %a0_s, %rty_s)
+      %er1_s:u64 = load.scalar<u64>(W, 66)
+      %c_ok1s:bool = cmp.eq(%er1_s, 0)
+      wave.if (%c_ok1s) {
+        %sr_s:u64 = call.direct(cg_reg, H, W, E, X, %hk1599424)
+        %a1t_s:u64 = call.direct(px_trimp, H, W, %a1_s)
+        %uv_s:u64 = call.direct(px_uintp, H, W, %a1t_s)
+        %c_uimm:bool = cmp.le(%uv_s, 31)
+        store.scalar(W, 721, 0)
+        store.scalar(W, 722, %uv_s)
+        %c_noimm:bool = bit.xor(%c_uimm, 1)
+        wave.if (%c_noimm) {
+          call.direct(cg_get, H, W, E, X, %hk1599432, %a1_s, %hk1073741824)
+          %er2_s:u64 = load.scalar<u64>(W, 66)
+          %c_ok2s:bool = cmp.eq(%er2_s, 0)
+          wave.if (%c_ok2s) {
+            %i_dt:u64 = bit.and(%hk1599432, 4194303)
+            %dty_s:u64 = load.scalar<u64>(X, %i_dt)
+            %c_d2:bool = cmp.eq(%dty_s, 2)
+            %c_d3:bool = cmp.eq(%dty_s, 3)
+            %c_d32:bool = bit.or(%c_d2, %c_d3)
+            wave.if (%c_d32) {
+              %dr_32:u64 = call.direct(cg_reg, H, W, E, X, %hk1599432)
+              store.scalar(W, 721, 1)
+              store.scalar(W, 722, %dr_32)
+            }
+            wave.else {
+              %c_d0:bool = cmp.eq(%dty_s, 0)
+              %c_d1:bool = cmp.eq(%dty_s, 1)
+              %c_d64:bool = bit.or(%c_d0, %c_d1)
+              wave.if (%c_d64) {
+                %dr_64:u64 = call.direct(cg_reg, H, W, E, X, %hk1599432)
+                %d32_v:u64 = call.direct(cg_newv, W, E, X, 1)
+                %cv_o:u64 = select.scalar(%c_d0, 3816, 15567)
+                call.direct(cg_i_rr, H, W, E, X, %cv_o, 11, %hk1073741824, %d32_v, %dr_64)
+                store.scalar(W, 721, 1)
+                store.scalar(W, 722, %d32_v)
+              }
+              wave.else {
+                call.direct(px_eml, W, E, 7, 15976, 35)
+              }
+            }
+          }
+        }
+        %er3_s:u64 = load.scalar<u64>(W, 66)
+        %c_ok3s:bool = cmp.eq(%er3_s, 0)
+        wave.if (%c_ok3s) {
+          %dst_s:u64 = call.direct(cg_def, W, E, X)
+          %sop_o:u64 = select.scalar(%c_sx, 4704, 10658)
+          call.direct(cg_begin, H, W, E, X, %sop_o, 18, %hk1073741824)
+          call.direct(cg_op, W, X, 0, %dst_s)
+          call.direct(cg_op, W, X, 0, %sr_s)
+          %dk_s:u64 = load.scalar<u64>(W, 721)
+          %dv_s:u64 = load.scalar<u64>(W, 722)
+          %c_dk0:bool = cmp.eq(%dk_s, 0)
+          wave.if (%c_dk0) {
+            call.direct(cg_odec, H, W, X, %dv_s)
+          }
+          wave.else {
+            call.direct(cg_op, W, X, 0, %dv_s)
+          }
+          call.direct(cg_otl, H, W, X, 4722, 2)
+          call.direct(cg_otl, H, W, X, 4724, 2)
+        }
+      }
+    }
   }
   wave.return_void
 }
@@ -7982,25 +8327,42 @@
   %i29:u64 = bit.and(%t28, 4194303)
   %t30:u64 = load.scalar<u64>(X, %i29)
   %z31:u64 = const.u64(0)
-  wave.while iter(%w32 = %z31) -> (%w32e) {
-    proof.terminates(max_steps = 1099511627776)
-    %c33:bool = cmp.lt(%w32, %t30)
-    wave.cond(%c33)
-    %t34:u64 = iadd(q_t15, 6)
-    %t35:u64 = imul(%w32, 4)
-    %t36:u64 = iadd(%t34, %t35)
-    %i37:u64 = bit.and(%t36, 4194303)
-    %t38:u64 = load.scalar<u64>(X, %i37)
-    %t39:u64 = bit.and(%t38, 15)
-    %c40:bool = cmp.eq(%t39, 0)
-    wave.if (%c40) {
-      %t41:u64 = iadd(%t36, 1)
-      %i42:u64 = bit.and(%t41, 4194303)
-      %t43:u64 = load.scalar<u64>(X, %i42)
-      call.direct(cg_touch, X, %t43, q_w12)
+  %c_m14:bool = cmp.eq(%t30, 14)
+  wave.if (%c_m14) {
+    wave.while iter(%wm32 = %z31) -> (%wm32e) {
+      proof.terminates(max_steps = 16)
+      %cm33:bool = cmp.lt(%wm32, 14)
+      wave.cond(%cm33)
+      %tm34:u64 = iadd(q_t15, 6)
+      %tm35:u64 = iadd(%tm34, %wm32)
+      %im36:u64 = bit.and(%tm35, 4194303)
+      %tm37:u64 = load.scalar<u64>(X, %im36)
+      call.direct(cg_touch, X, %tm37, q_w12)
+      %wm38:u64 = iadd(%wm32, 1)
+      wave.yield(%wm38)
     }
-    %w45:u64 = iadd(%w32, 1)
-    wave.yield(%w45)
+  }
+  wave.else {
+    wave.while iter(%w32 = %z31) -> (%w32e) {
+      proof.terminates(max_steps = 1099511627776)
+      %c33:bool = cmp.lt(%w32, %t30)
+      wave.cond(%c33)
+      %t34:u64 = iadd(q_t15, 6)
+      %t35:u64 = imul(%w32, 4)
+      %t36:u64 = iadd(%t34, %t35)
+      %i37:u64 = bit.and(%t36, 4194303)
+      %t38:u64 = load.scalar<u64>(X, %i37)
+      %t39:u64 = bit.and(%t38, 15)
+      %c40:bool = cmp.eq(%t39, 0)
+      wave.if (%c40) {
+        %t41:u64 = iadd(%t36, 1)
+        %i42:u64 = bit.and(%t41, 4194303)
+        %t43:u64 = load.scalar<u64>(X, %i42)
+        call.direct(cg_touch, X, %t43, q_w12)
+      }
+      %w45:u64 = iadd(%w32, 1)
+      wave.yield(%w45)
+    }
   }
   wave.return_void
 }
@@ -8404,23 +8766,56 @@
   %i137:u64 = bit.and(%t136, 4194303)
   %t138:u64 = load.scalar<u64>(X, %i137)
   %z139:u64 = const.u64(0)
-  wave.while iter(%w140 = %z139) -> (%w140e) {
-    proof.terminates(max_steps = 1099511627776)
-    %c141:bool = cmp.lt(%w140, %t138)
-    wave.cond(%c141)
-    %c142:bool = cmp.eq(%w140, 0)
-    wave.if (%c142) {
-      call.direct(jc_obyte, O, W, 32)
+  %cp_m14:bool = cmp.eq(%t138, 14)
+  wave.if (%cp_m14) {
+    call.direct(px_olit, O, W, 16038, 2)
+    wave.while iter(%wpm = %z139) -> (%wpme) {
+      proof.terminates(max_steps = 16)
+      %cpm_k:bool = cmp.lt(%wpm, 14)
+      wave.cond(%cpm_k)
+      %c_g4:bool = cmp.eq(%wpm, 4)
+      %c_g8:bool = cmp.eq(%wpm, 8)
+      %c_g10:bool = cmp.eq(%wpm, 10)
+      %c_g48:bool = bit.or(%c_g4, %c_g8)
+      %c_gsep:bool = bit.or(%c_g48, %c_g10)
+      wave.if (%c_gsep) {
+        call.direct(px_olit, O, W, 16034, 4)
+      }
+      wave.else {
+        %c_gt0:bool = cmp.gt(%wpm, 0)
+        wave.if (%c_gt0) {
+          call.direct(px_olit, O, W, 973, 2)
+        }
+      }
+      %tpm_a:u64 = iadd(q_t112, 6)
+      %tpm_b:u64 = iadd(%tpm_a, %wpm)
+      %ipm_b:u64 = bit.and(%tpm_b, 4194303)
+      %vpm_r:u64 = load.scalar<u64>(X, %ipm_b)
+      call.direct(cg_oreg, O, W, X, %vpm_r)
+      %wpm_n:u64 = iadd(%wpm, 1)
+      wave.yield(%wpm_n)
     }
-    wave.else {
-      call.direct(px_olit, O, W, 973, 2)
+    call.direct(jc_obyte, O, W, 125)
+  }
+  wave.else {
+    wave.while iter(%w140 = %z139) -> (%w140e) {
+      proof.terminates(max_steps = 1099511627776)
+      %c141:bool = cmp.lt(%w140, %t138)
+      wave.cond(%c141)
+      %c142:bool = cmp.eq(%w140, 0)
+      wave.if (%c142) {
+        call.direct(jc_obyte, O, W, 32)
+      }
+      wave.else {
+        call.direct(px_olit, O, W, 973, 2)
+      }
+      %t145:u64 = iadd(q_t112, 6)
+      %t146:u64 = imul(%w140, 4)
+      %t147:u64 = iadd(%t145, %t146)
+      call.direct(cg_oop, O, H, W, X, %t147)
+      %w149:u64 = iadd(%w140, 1)
+      wave.yield(%w149)
     }
-    %t145:u64 = iadd(q_t112, 6)
-    %t146:u64 = imul(%w140, 4)
-    %t147:u64 = iadd(%t145, %t146)
-    call.direct(cg_oop, O, H, W, X, %t147)
-    %w149:u64 = iadd(%w140, 1)
-    wave.yield(%w149)
   }
   call.direct(px_olit, O, W, 6305, 2)
   wave.return_void
@@ -8470,7 +8865,7 @@
     %c6:bool = bit.and(%c3, %c5)
     wave.cond(%c6)
     %t7:u64 = load.scalar<u64>(W, 422)
-    %c8:bool = cmp.lt(%t7, 15308)
+    %c8:bool = cmp.lt(%t7, 16040)
     %t9:u64 = select.scalar(%c8, %t7, 0)
     %b10:u8 = const.load<u8>(PX_TEXT, %t9)
     %t11:u64 = cast.zext<u64>(%b10)

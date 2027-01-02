@@ -299,3 +299,18 @@ All surface-syntax constructs below are lowered deterministically by the untrust
   - `flog.fast` lowers to 0-ULP `strict_ieee` (matching CPU `LogFast`) or `lg2.approx.f32 * ln2` under `bounded_reassoc` (strictly gated by `allow_approx` in `JOT-PTX-CERT/1`).
   - Full PTX support for `cast.u32_to_f32`, `cast.u64_to_f32`, `cast.u64_to_f64`, `cast.i64_to_f32`, `cast.u32_to_f64`, `cast.f32_to_u32_trunc`, `cast.f32_to_u64_trunc`, `cast.f64_to_u64_trunc`, `cast.bitcast_{f32_to_u32,u32_to_f32,f64_to_u64,u64_to_f64}`, and `true` / `false` / `const.bool` literals.
 
+## v0.5.3 Additions (Pure Zero-Trust GPU Runtime, PTX TensorCore/WarpShuffle & General `jot morph --swap`)
+
+- **`G-2` — Pure `jotc_ptx` TensorCore MMA, `cp.async` & Warp Shuffle**:
+  - Both Stage 0 and pure `jotc_ptx` support `gpu.mma_m16n8k16_bf16`, `gpu.mma_m16n8k16_f16` (requiring `sm_80+` / `sm_89`), `gpu.cp_async_commit()`, `gpu.cp_async_wait_all()` (`cp.async.wait_group 0;`), `gpu.shfl_xor(%v, lane_mask)`, and `gpu.shfl_down(%v, delta)`, independently certified by `JOT-PTX-CERT/1`.
+- **`G-1` — Pure-Toolchain & Standalone `@cap.grant(gpu)` + Pre-Loaded PTX Runtime**:
+  - `@cap.grant(gpu)` is supported end-to-end across Stage 0, pure `jotverify`, pure `jotbuild` (`pe-exe`/`elf-exe`), and pure `jothybrid` (Tier 1/2/3).
+  - Pre-loaded low-overhead GPU ops (`CapOpId 113..117`):
+    - `cap.gpu_load_ptx(PtxBuf, len) -> mod_handle` (verifies once with `JOT-PTX-CERT/1` / standalone PTX gate; fails closed with `~0ULL` / `cap.gpu_cert_denied`).
+    - `cap.gpu_launch(mod_handle, ArgsBuf, arg_count, grid_packed, block_packed) -> threads` (up to **16 args**; `kind 0=u64, 1=RO buf, 2=RW buf, 3=f32, 4=u32, 5=f64`; VRAM byte sub-slice offsets via `(byte_off << 8) | kind`; rejects overlapping same-offset RO/RW with `cap.gpu_alias`).
+    - `cap.gpu_sync() -> 0`, `cap.gpu_memset32(buf_handle, elem_off, u32_val, elem_count) -> elem_count`, `cap.gpu_unload(mod_handle) -> 0`.
+  - Dynamic CUDA (`nvcuda.dll` / `libcuda.so.1`) with deterministic CPU fallback when `CUDA_VISIBLE_DEVICES=-1`.
+- **`M-5` (`D-2b`) — General-Purpose `jot morph --swap`**:
+  - `jot morph --swap <baseline.jots> <candidate.jots> [--json]` works for any self-contained user `@unit` in both Stage 0 and pure `jotmorph` / `jot`: pins `L0 @axiom` (`JOT-AXIOM/1` digest), rejects axiom changes before compiling (`morph.axiom_mismatch`), runs full IR + TCB + Hybrid verification + W^X `RW -> RX` sealing, and emits `jot.morph.swap/1` JSON.
+
+

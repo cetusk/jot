@@ -1886,6 +1886,12 @@ enum CapOpId : uint32_t {
     kOpSelfExePath = 111,
     // v0.5.1 (M-2): unprivileged Ring-3 CPUID / XCR0 / cache-hierarchy probe (128-byte record)
     kOpCpuProbe = 112,
+    // v0.5.3 (G-1): zero-trust pre-loaded PTX module, low-overhead launch (up to 16 args + VRAM offset), sync, memset32, unload
+    kOpGpuLoadPtx = 113,
+    kOpGpuLaunch = 114,
+    kOpGpuSync = 115,
+    kOpGpuMemset32 = 116,
+    kOpGpuUnload = 117,
 };
 // The Phase 2.4 / S2 range (the standalone S1 permission mask and the Stage 1 runtime are defined over it) ...
 inline constexpr uint32_t kCapOpMin = kOpStdioWrite;
@@ -1899,9 +1905,9 @@ inline constexpr uint32_t kCapOpHalMin = kOpHalSerialWrite;
 inline constexpr uint32_t kCapOpHalLast = kOpHalHalt;
 inline constexpr uint32_t kCapOpHiMin = kOpProcSpawn;
 inline constexpr uint32_t kCapOpAotHiLast = kOpExecFree;  // last hi op supported by standalone zero-linker pe-exe/elf-exe
-inline constexpr uint32_t kCapOpLast = kOpCpuProbe;
+inline constexpr uint32_t kCapOpLast = kOpGpuUnload;
 static_assert(kCapOpHostedLast == 54 && kCapOpHalMin == kCapOpHostedLast + 1 && kCapOpHalLast == 63 && kCapOpHiMin == 64 &&
-              kCapOpAotHiLast == 71 && kCapOpLast == 112);
+              kCapOpAotHiLast == 71 && kCapOpLast == 117);
 inline constexpr bool cap_op_is_hal(uint32_t op) noexcept {
     return (op >= kCapOpHalMin && op <= kCapOpHalLast) || op == kOpHalRing3Exec ||
            op == kOpHalBlkRw || op == kOpHalFbBlit || op == kOpHalNetTx || op == kOpHalNetRx ||
@@ -2078,6 +2084,12 @@ inline constexpr CapOpInfo kCapOps[] = {
     {kOpSelfExePath, "self_exe_path", kCapFsRead, "Wu"},
     // v0.5.1 (M-2): unprivileged Ring-3 CPUID / XCR0 / cache-hierarchy probe
     {kOpCpuProbe, "cpu_probe", kCapClock, "Wu"},
+    // v0.5.3 (G-1): zero-trust pre-loaded PTX module, launch, sync, memset32, unload
+    {kOpGpuLoadPtx, "gpu_load_ptx", kCapGpu, "Ru"},
+    {kOpGpuLaunch, "gpu_launch", kCapGpu, "uRuuu"},
+    {kOpGpuSync, "gpu_sync", kCapGpu, ""},
+    {kOpGpuMemset32, "gpu_memset32", kCapGpu, "uuuu"},
+    {kOpGpuUnload, "gpu_unload", kCapGpu, "u"},
 };
 static_assert([] {
     uint32_t id = kCapOpMin;
@@ -2120,6 +2132,7 @@ inline constexpr CapExtent cap_extent(uint32_t op_id, std::string_view sig, size
     if (op_id == kOpWinPresent && k == 1) return {.len = 2, .shift = 2u};       // u32 pixels (4 B each)
     if (op_id == kOpWinAudioWrite && k == 1) return {.len = 2, .shift = 1u};    // i16 PCM samples (2 B each)
     if (op_id == kOpGpuDispatchPtx && k == 2) return {.len = 3, .shift = 4u};   // u64[2] (kind, val) arg records (16 B each)
+    if (op_id == kOpGpuLaunch && k == 1) return {.len = 2, .shift = 4u};       // u64[2] (kind|off<<8, val) arg records (16 B each)
     if (op_id == kOpIoRingWait && k == 1) return {.len = 2, .shift = 4u};       // u64[2] (tag, bytes_or_err) completion events (16 B each)
     if ((op_id == kOpAtomicAdd || op_id == kOpAtomicCas) && k == 0) return {.off = 1, .fixed = 8};  // aligned u64 at byte off
     if ((op_id == kOpFfiCallEx || op_id == kOpFfiCallPtr) && k == 1) return {.len = 2, .shift = 3u};  // u64[argc] args (8 B each)

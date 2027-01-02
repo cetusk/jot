@@ -677,6 +677,22 @@ struct V048Sym {
     uint64_t pad[3];    // +40..+63
 };
 static_assert(sizeof(V048Sym) == 64);
+struct V048GpuBuf {
+    uint64_t live;    // +0   0 = free, 1 = host_buf, 2 = cuda_devptr
+    uint64_t closes;  // +8   generation = closes + 1
+    uint64_t ptr;     // +16  host pointer or CUdeviceptr
+    uint64_t size;    // +24  allocated byte size
+};
+static_assert(sizeof(V048GpuBuf) == 32);
+struct V048GpuMod {
+    uint64_t live;    // +0   0 = free, 1 = verified_no_driver, 2 = cuda_loaded
+    uint64_t closes;  // +8   generation = closes + 1
+    uint64_t cu_mod;  // +16  CUmodule
+    uint64_t cu_fn;   // +24  CUfunction
+};
+static_assert(sizeof(V048GpuMod) == 32);
+inline constexpr uint32_t kV048GpuBufSlots = 32;
+inline constexpr uint32_t kV048GpuModSlots = 32;
 struct V048State {
     V048Lib libs[kV048LibSlots];       // 2048 B
     V048Sym syms[kV048SymSlots];       // 32768 B
@@ -684,27 +700,46 @@ struct V048State {
     uint64_t fn_get_mod_w;             // cached kernel32!GetModuleFileNameW
     uint64_t fn_wc2mb;                 // cached kernel32!WideCharToMultiByte
     uint64_t saved_ctx;                // &KernelCtx for user @fn C ABI callbacks
-    uint64_t cb_targets[kFfiUserCbMax];// resolved code addresses for user @fn callbacks 0..15
+    uint64_t cb_targets[kFfiUserCbMax];// resolved code addresses for user @fn callbacks 0..63
     uint64_t args[6];                  // 48 B
     uint8_t path[4104];                // NUL-terminated library / self-exe UTF-8 path (<= 4095 B)
     uint16_t wpath[4104];              // UTF-16LE self-exe path scratch
     uint8_t sym[264];                  // NUL-terminated symbol name (<= 256 B)
+    // v0.5.3 (G-1): standalone @cap.grant(gpu) runtime state (appended so all prior offsets are unchanged)
+    V048GpuBuf gpu_bufs[kV048GpuBufSlots]; // 1024 B
+    V048GpuMod gpu_mods[kV048GpuModSlots]; // 1024 B
+    uint64_t gpu_fns[16];              // [0..12]=CUDA Driver API, [13]=GetEnvA, [14]=VirtualAlloc, [15]=VirtualFree
+    uint64_t gpu_state;                // 0=uninit, 1=host_fallback, 2=cuda_ready
+    uint64_t gpu_ctx;                  // CUcontext
+    uint64_t gpu_dev;                  // CUdevice
+    uint64_t gpu_bytes;                // live allocated bytes
+    uint64_t gpu_dispatches;           // completed dispatches/launches
+    uint64_t gpu_arg_vals[16];         // scalar or CUdeviceptr+off values for cuLaunchKernel
+    uint64_t gpu_arg_ptrs[16];         // &gpu_arg_vals[i] array for cuLaunchKernel
+    uint64_t gpu_seen_slot[16];        // non-aliasing check scratch
+    uint64_t gpu_seen_off[16];         // non-aliasing check scratch
+    uint64_t gpu_seen_rw[16];          // non-aliasing check scratch
+    uint8_t gpu_entry[256];            // NUL-terminated .entry name
 };
 static_assert(std::is_standard_layout_v<V048State> && sizeof(V048State) % 8 == 0);
 struct ExeConstV048 {
-    uint64_t allowed_ops = 0;  // bit k - 103 set: CapOpId k (103..111)
+    uint64_t allowed_ops = 0;  // bits 0..14: CapOpId 103..117; bits 16..21: CapOpId 84..89
     uint64_t reserved = 0;     // v0.5.0 (P-3): (cb_count << 32) | rel_off_from_ro_v048 to uint64_t cb_offsets[cb_count]
 };
 static_assert(sizeof(ExeConstV048) == 16);
 inline constexpr uint64_t allowed_v048_ops(uint32_t granted_caps) noexcept {
     uint64_t m = 0;
-    for (uint32_t op = kOpFfiOpen; op <= kOpCpuProbe; ++op) {
+    for (uint32_t op = kOpFfiOpen; op <= kOpGpuUnload; ++op) {
         if ((required_cap_bit(op) & granted_caps) != 0) m |= uint64_t(1) << (op - kOpFfiOpen);
+    }
+    for (uint32_t op = kOpGpuInfo; op <= kOpGpuDispatchPtx; ++op) {
+        if ((required_cap_bit(op) & granted_caps) != 0) m |= uint64_t(1) << (16u + (op - kOpGpuInfo));
     }
     return m;
 }
 static_assert(allowed_v048_ops(kCapFfi) == 0xFFu && allowed_v048_ops(kCapFsRead) == 0x100u &&
               allowed_v048_ops(kCapClock) == 0x200u &&
+              allowed_v048_ops(kCapGpu) == 0x003F7C00u &&
               allowed_v048_ops(kCapFfi | kCapFsRead | kCapClock) == 0x3FFu && allowed_v048_ops(kCapStdio) == 0u);
 
 // ---- Phase 4.5 §3: the persistent cap.parallel_for pool (an extended image with cfg.persistent_pool) ----------------------
@@ -12288,7 +12323,11 @@ inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
     const Layout L = exe_layout(os, cfg);
     const LayoutScope scope(L);
     const bool win = os == Os::Windows;
-    const auto has = [&](uint32_t op) { return ((cfg.ext_ops_v048 >> (op - kOpFfiOpen)) & 1u) != 0; };
+    const auto has = [&](uint32_t op) {
+        const uint32_t bit = (op >= kOpGpuInfo && op <= kOpGpuDispatchPtx) ? (16u + (op - kOpGpuInfo)) : (op - kOpFfiOpen);
+        return ((cfg.ext_ops_v048 >> bit) & 1u) != 0;
+    };
+    const bool has_gpu = (cfg.ext_ops_v048 & 0x003F7C00u) != 0;
     const auto fs = [&](size_t field, int index = -1, int scale = 8) { return M{rbx, int32_t(L.v048_at + field), index, scale}; };
     const auto xs = [&](size_t field, int index = -1, int scale = 1) { return M{rbx, int32_t(L.ext_at + field), index, scale}; };
     const auto at = [](Reg r, size_t field) { return M{r, int32_t(field)}; };
@@ -12334,9 +12373,15 @@ inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
     };
 
     // ---- entry: ecx = op id, rdx = &KernelCtx -----------------------------------------------------------------------
+    const Asm::Label op_in_range = a.label();
     a.lea(rax, M{rcx, -int32_t(kOpFfiOpen)});
     a.mov32(rax, rax);
-    cmp_j(rax, int32_t(kOpCpuProbe - kOpFfiOpen), CC::A, next_disp);
+    cmp_j(rax, int32_t(kOpGpuUnload - kOpFfiOpen), CC::BE, op_in_range);
+    a.lea(rax, M{rcx, -int32_t(kOpGpuInfo)});
+    a.mov32(rax, rax);
+    cmp_j(rax, int32_t(kOpGpuDispatchPtx - kOpGpuInfo), CC::A, next_disp);
+    a.alu(Alu::Add, rax, 16);
+    a.bind(op_in_range);
     for (Reg r : kSaved) a.push(r);
     a.alu(Alu::Sub, rsp, kFrame);
     a.lea(rbx, Sym::Data, kCtxAt);
@@ -12390,10 +12435,16 @@ inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         a.store(fs(offsetof(S, args) + 8 * k), rax);
     }
 
-    std::array<Asm::Label, kOpCpuProbe - kOpFfiOpen + 1> op{};
-    for (uint32_t k = kOpFfiOpen; k <= kOpCpuProbe; ++k) {
-        op[k - kOpFfiOpen] = a.label();
-        if (has(k)) cmp_j(rbp, int32_t(k - kOpFfiOpen), CC::E, op[k - kOpFfiOpen]);
+    std::array<Asm::Label, 22> op{};
+    for (uint32_t k = kOpFfiOpen; k <= kOpGpuUnload; ++k) {
+        const uint32_t bit = k - kOpFfiOpen;
+        op[bit] = a.label();
+        if (has(k)) cmp_j(rbp, int32_t(bit), CC::E, op[bit]);
+    }
+    for (uint32_t k = kOpGpuInfo; k <= kOpGpuDispatchPtx; ++k) {
+        const uint32_t bit = 16u + (k - kOpGpuInfo);
+        op[bit] = a.label();
+        if (has(k)) cmp_j(rbp, int32_t(bit), CC::E, op[bit]);
     }
     a.jmp(fail_as(kErrPermissionDenied));
 
@@ -13486,6 +13537,1007 @@ inline void emit_dispatch_v048(Asm& a, Os os, const ExeConfig& cfg, Asm::Label n
         a.jmp(scan_loop);
         a.bind(scan_end);
         a.ret();
+    }
+
+    // ========================================================================= v0.5.3 (G-1): standalone @cap.grant(gpu)
+    // Ops 84..89 (bits 16..21) and 113..117 (bits 10..14).
+    // Windows: lazy nvcuda.dll init (skipped when CUDA_VISIBLE_DEVICES="-1") + host VirtualAlloc fallback.
+    // Linux: static zero-libc mmap/munmap host fallback + zero-trust PTX verifier gate.
+    if (has_gpu) {
+        const Asm::Label gpu_init = a.label(), gpu_find_buf = a.label(), gpu_find_mod = a.label(),
+                         gpu_ptx_gate = a.label(), gpu_prep_args = a.label(), gpu_unpack = a.label(),
+                         gpu_io_err = fail_as(kErrIoError), gpu_perm_err = fail_as(kErrPermissionDenied),
+                         gpu_quota_err = fail_as(kErrQuotaExceeded);
+
+        // ---- cap.gpu_info (84 -> bit 16): (Out:u64[4]) -> 0
+        if (has(kOpGpuInfo)) {
+            a.bind(op[16]);
+            a.load(r12, fs(offsetof(S, args) + 0));
+            a.imm(r13, 32);
+            check_buf(r12, r13, true);
+            a.call(gpu_init);
+            a.load(rax, fs(offsetof(S, gpu_state)));
+            a.imm(rcx, 0);
+            a.imm(rdx, 1);
+            a.alu(Alu::Cmp, rax, 2);
+            a.cmov(CC::E, rcx, rdx);
+            a.store(M{r12, 0}, rcx);
+            a.load(rax, fs(offsetof(S, gpu_bytes)));
+            a.store(M{r12, 8}, rax);
+            a.imm(rax, kGpuMaxBufBytes);
+            a.store(M{r12, 16}, rax);
+            a.load(rax, fs(offsetof(S, gpu_dispatches)));
+            a.store(M{r12, 24}, rax);
+            a.jmp(done);
+        }
+
+        // ---- cap.gpu_alloc (85 -> bit 17): (bytes) -> handle
+        if (has(kOpGpuAlloc)) {
+            a.bind(op[17]);
+            const Asm::Label find_lp = a.label(), found = a.label(), do_host = a.label(), store_slot = a.label();
+            a.load(r12, fs(offsetof(S, args) + 0));  // bytes
+            zero_j(r12, invalid);
+            a.imm(rax, kGpuMaxBufBytes);
+            a.alu(Alu::Cmp, r12, rax);
+            a.jcc(CC::A, invalid);
+            a.imm(rax, kGpuMaxTotalBytes);
+            a.load(rcx, fs(offsetof(S, gpu_bytes)));
+            a.alu(Alu::Sub, rax, rcx);
+            a.alu(Alu::Cmp, r12, rax);
+            a.jcc(CC::A, gpu_quota_err);
+            a.call(gpu_init);
+            a.imm(r13, 0);
+            a.bind(find_lp);
+            cmp_j(r13, int32_t(kV048GpuBufSlots), CC::AE, gpu_quota_err);
+            a.mov(rax, r13);
+            a.shl(rax, 5);
+            a.lea(r14, fs(offsetof(S, gpu_bufs)));
+            a.alu(Alu::Add, r14, rax);
+            a.load(rcx, M{r14, 0});
+            zero_j(rcx, found);
+            a.inc(r13);
+            a.jmp(find_lp);
+            a.bind(found);
+            if (win) {
+                a.load(rax, fs(offsetof(S, gpu_state)));
+                cmp_j(rax, 2, CC::NE, do_host);
+                a.lea(rcx, M{r14, 16});  // &devptr
+                a.mov(rdx, r12);
+                a.call_mem(fs(offsetof(S, gpu_fns) + 3 * 8));  // cuMemAlloc_v2
+                a.test32(rax, rax);
+                a.jcc(CC::NE, gpu_io_err);
+                a.imm(r15, 2);
+                a.jmp(store_slot);
+                a.bind(do_host);
+                a.imm(rcx, 0);
+                a.mov(rdx, r12);
+                a.imm(r8, 0x3000);  // MEM_COMMIT | MEM_RESERVE
+                a.imm(r9, 0x04);    // PAGE_READWRITE
+                a.call_mem(fs(offsetof(S, gpu_fns) + 14 * 8));  // VirtualAlloc
+                zero_j(rax, gpu_io_err);
+                a.store(M{r14, 16}, rax);
+                a.imm(r15, 1);
+            } else {
+                a.bind(do_host);
+                a.imm(rdi, 0);
+                a.mov(rsi, r12);
+                a.imm(rdx, 3);     // PROT_READ | PROT_WRITE
+                a.imm(r10, 0x22);  // MAP_PRIVATE | MAP_ANONYMOUS
+                a.imm(r8, UINT64_MAX);
+                a.imm(r9, 0);
+                sys(9);  // mmap
+                a.imm(rcx, UINT64_C(0xFFFFFFFFFFFFF000));
+                a.alu(Alu::Cmp, rax, rcx);
+                a.jcc(CC::AE, gpu_io_err);
+                a.store(M{r14, 16}, rax);
+                a.imm(r15, 1);
+            }
+            a.bind(store_slot);
+            a.store(M{r14, 0}, r15);
+            a.store(M{r14, 24}, r12);
+            a.load(rax, fs(offsetof(S, gpu_bytes)));
+            a.alu(Alu::Add, rax, r12);
+            a.store(fs(offsetof(S, gpu_bytes)), rax);
+            a.load(rax, M{r14, 8});  // closes
+            a.inc(rax);
+            a.shl(rax, kCapHandleGenShift);
+            a.lea(rcx, M{r13, 1});
+            a.alu(Alu::Or, rax, rcx);
+            a.jmp(leave);
+        }
+
+        // ---- cap.gpu_upload (86 -> bit 18) & cap.gpu_download (87 -> bit 19): (h, off, HostBuf, len) -> len
+        if (has(kOpGpuUpload) || has(kOpGpuDownload)) {
+            const Asm::Label up_dl = a.label(), cp_lp = a.label(), cp_done = a.label(),
+                             do_cuda = a.label(), is_dl_c = a.label();
+            if (has(kOpGpuUpload)) {
+                a.bind(op[18]);
+                a.imm(r15, 0);  // 0 = upload
+                a.jmp(up_dl);
+            }
+            if (has(kOpGpuDownload)) {
+                a.bind(op[19]);
+                a.imm(r15, 1);  // 1 = download
+            }
+            a.bind(up_dl);
+            a.load(rdi, fs(offsetof(S, args) + 0));   // handle
+            a.call(gpu_find_buf);
+            zero_j(rax, bad_handle);
+            a.mov(r14, rax);                          // &V048GpuBuf
+            a.load(r12, fs(offsetof(S, args) + 16));  // HostBuf
+            a.load(r13, fs(offsetof(S, args) + 24));  // len
+            a.mov(rdi, r12);
+            a.mov(rsi, r13);
+            a.mov(rdx, r15);  // writable iff download
+            a.call(bounds);
+            false_j(check_buf_fail);
+            a.load(rcx, fs(offsetof(S, args) + 8));   // off
+            a.load(rax, M{r14, 24});                  // buf.size
+            a.alu(Alu::Cmp, rcx, rax);
+            a.jcc(CC::A, check_buf_fail);
+            a.alu(Alu::Sub, rax, rcx);
+            a.alu(Alu::Cmp, r13, rax);
+            a.jcc(CC::A, check_buf_fail);
+            zero_j(r13, cp_done);
+            a.load(r8, M{r14, 16});                   // buf.ptr
+            a.alu(Alu::Add, r8, rcx);                 // buf.ptr + off
+            if (win) {
+                a.load(rax, M{r14, 0});
+                cmp_j(rax, 2, CC::E, do_cuda);
+            }
+            // host memcpy loop
+            a.imm(rcx, 0);
+            a.bind(cp_lp);
+            a.alu(Alu::Cmp, rcx, r13);
+            a.jcc(CC::AE, cp_done);
+            {
+                const Asm::Label dl_b = a.label(), nxt_b = a.label();
+                a.test(r15, r15);
+                a.jcc(CC::NE, dl_b);
+                a.load8(rax, M{r12, 0, rcx, 1});
+                a.store8(M{r8, 0, rcx, 1}, rax);
+                a.jmp(nxt_b);
+                a.bind(dl_b);
+                a.load8(rax, M{r8, 0, rcx, 1});
+                a.store8(M{r12, 0, rcx, 1}, rax);
+                a.bind(nxt_b);
+            }
+            a.inc(rcx);
+            a.jmp(cp_lp);
+            if (win) {
+                a.bind(do_cuda);
+                a.test(r15, r15);
+                a.jcc(CC::NE, is_dl_c);
+                a.mov(rcx, r8);
+                a.mov(rdx, r12);
+                a.mov(r8, r13);
+                a.call_mem(fs(offsetof(S, gpu_fns) + 5 * 8));  // cuMemcpyHtoD_v2
+                a.test32(rax, rax);
+                a.jcc(CC::NE, gpu_io_err);
+                a.jmp(cp_done);
+                a.bind(is_dl_c);
+                a.mov(rcx, r12);
+                a.mov(rdx, r8);
+                a.mov(r8, r13);
+                a.call_mem(fs(offsetof(S, gpu_fns) + 6 * 8));  // cuMemcpyDtoH_v2
+                a.test32(rax, rax);
+                a.jcc(CC::NE, gpu_io_err);
+            }
+            a.bind(cp_done);
+            a.mov(rax, r13);
+            a.jmp(leave);
+        }
+
+        // ---- cap.gpu_free (88 -> bit 20): (h) -> 0
+        if (has(kOpGpuFree)) {
+            a.bind(op[20]);
+            const Asm::Label free_host = a.label(), free_fin = a.label();
+            a.load(rdi, fs(offsetof(S, args) + 0));
+            a.call(gpu_find_buf);
+            zero_j(rax, bad_handle);
+            a.mov(r14, rax);
+            if (win) {
+                a.load(rax, M{r14, 0});
+                cmp_j(rax, 2, CC::NE, free_host);
+                a.load(rcx, M{r14, 16});
+                a.call_mem(fs(offsetof(S, gpu_fns) + 4 * 8));  // cuMemFree_v2
+                a.jmp(free_fin);
+                a.bind(free_host);
+                a.load(rcx, M{r14, 16});
+                a.imm(rdx, 0);
+                a.imm(r8, 0x8000);  // MEM_RELEASE
+                a.call_mem(fs(offsetof(S, gpu_fns) + 15 * 8));  // VirtualFree
+            } else {
+                a.bind(free_host);
+                a.load(rdi, M{r14, 16});
+                a.load(rsi, M{r14, 24});
+                sys(11);  // munmap
+            }
+            a.bind(free_fin);
+            a.load(rax, fs(offsetof(S, gpu_bytes)));
+            a.load(rcx, M{r14, 24});
+            a.alu(Alu::Sub, rax, rcx);
+            a.store(fs(offsetof(S, gpu_bytes)), rax);
+            a.imm(rax, 0);
+            a.store(M{r14, 0}, rax);
+            a.store(M{r14, 16}, rax);
+            a.store(M{r14, 24}, rax);
+            a.load(rax, M{r14, 8});
+            a.inc(rax);
+            a.store(M{r14, 8}, rax);
+            a.jmp(done);
+        }
+
+        // ---- cap.gpu_memset32 (116 -> bit 13): (h, off_bytes, val_u32, count) -> count
+        if (has(kOpGpuMemset32)) {
+            a.bind(op[13]);
+            const Asm::Label ms_lp = a.label(), ms_done = a.label(), ms_cuda = a.label();
+            a.load(rdi, fs(offsetof(S, args) + 0));
+            a.call(gpu_find_buf);
+            zero_j(rax, bad_handle);
+            a.mov(r14, rax);
+            a.load(r12, fs(offsetof(S, args) + 8));   // off
+            a.load(r13, fs(offsetof(S, args) + 16));  // val_u32
+            a.load(r15, fs(offsetof(S, args) + 24));  // count
+            a.mov(rax, r12);
+            a.alu(Alu::And, rax, 3);
+            a.test(rax, rax);
+            a.jcc(CC::NE, check_buf_fail);
+            a.load(rax, M{r14, 24});                  // size
+            a.alu(Alu::Cmp, r12, rax);
+            a.jcc(CC::A, check_buf_fail);
+            a.alu(Alu::Sub, rax, r12);
+            a.shr(rax, 2);                            // max count
+            a.alu(Alu::Cmp, r15, rax);
+            a.jcc(CC::A, check_buf_fail);
+            zero_j(r15, ms_done);
+            a.load(r8, M{r14, 16});
+            a.alu(Alu::Add, r8, r12);                 // dst ptr
+            if (win) {
+                a.load(rax, M{r14, 0});
+                cmp_j(rax, 2, CC::E, ms_cuda);
+            }
+            a.imm(rcx, 0);
+            a.bind(ms_lp);
+            a.alu(Alu::Cmp, rcx, r15);
+            a.jcc(CC::AE, ms_done);
+            a.store32(M{r8, 0, rcx, 4}, r13);
+            a.inc(rcx);
+            a.jmp(ms_lp);
+            if (win) {
+                a.bind(ms_cuda);
+                a.mov(rcx, r8);
+                a.mov32(rdx, r13);
+                a.mov(r8, r15);
+                a.call_mem(fs(offsetof(S, gpu_fns) + 7 * 8));  // cuMemsetD32_v2
+                a.test32(rax, rax);
+                a.jcc(CC::NE, gpu_io_err);
+            }
+            a.bind(ms_done);
+            a.mov(rax, r15);
+            a.jmp(leave);
+        }
+
+        // ---- cap.gpu_sync (115 -> bit 12): () -> 0
+        if (has(kOpGpuSync)) {
+            a.bind(op[12]);
+            a.call(gpu_init);
+            if (win) {
+                const Asm::Label sync_ok = a.label();
+                a.load(rax, fs(offsetof(S, gpu_state)));
+                cmp_j(rax, 2, CC::NE, sync_ok);
+                a.call_mem(fs(offsetof(S, gpu_fns) + 12 * 8));  // cuCtxSynchronize
+                a.test32(rax, rax);
+                a.jcc(CC::NE, gpu_io_err);
+                a.bind(sync_ok);
+            }
+            a.jmp(done);
+        }
+
+        // ---- cap.gpu_load_ptx (113 -> bit 10): (Ptx, len) -> mod_handle
+        if (has(kOpGpuLoadPtx)) {
+            a.bind(op[10]);
+            const Asm::Label m_find = a.label(), m_found = a.label(), m_host = a.label(),
+                             m_copy = a.label(), m_cdone = a.label(), m_store = a.label(), m_fail_va = a.label();
+            a.load(r12, fs(offsetof(S, args) + 0));  // Ptx
+            a.load(r13, fs(offsetof(S, args) + 8));  // len
+            zero_j(r13, invalid);
+            a.imm(rax, kGpuMaxPtxBytes);
+            a.alu(Alu::Cmp, r13, rax);
+            a.jcc(CC::A, invalid);
+            check_buf(r12, r13, false);
+            a.mov(rdi, r12);
+            a.mov(rsi, r13);
+            a.call(gpu_ptx_gate);
+            false_j(gpu_perm_err);
+            a.call(gpu_init);
+            a.imm(r15, 0);
+            a.bind(m_find);
+            cmp_j(r15, int32_t(kV048GpuModSlots), CC::AE, gpu_quota_err);
+            a.mov(rax, r15);
+            a.shl(rax, 5);
+            a.lea(r14, fs(offsetof(S, gpu_mods)));
+            a.alu(Alu::Add, r14, rax);
+            a.load(rcx, M{r14, 0});
+            zero_j(rcx, m_found);
+            a.inc(r15);
+            a.jmp(m_find);
+            a.bind(m_found);
+            if (win) {
+                a.load(rax, fs(offsetof(S, gpu_state)));
+                cmp_j(rax, 2, CC::NE, m_host);
+                // Allocate NUL-terminated copy for cuModuleLoadData
+                a.imm(rcx, 0);
+                a.lea(rdx, M{r13, 1});
+                a.imm(r8, 0x3000);
+                a.imm(r9, 0x04);
+                a.call_mem(fs(offsetof(S, gpu_fns) + 14 * 8));  // VirtualAlloc
+                zero_j(rax, gpu_io_err);
+                a.mov(rdi, rax);  // temp buf
+                a.imm(rcx, 0);
+                a.bind(m_copy);
+                a.alu(Alu::Cmp, rcx, r13);
+                a.jcc(CC::AE, m_cdone);
+                a.load8(rax, M{r12, 0, rcx, 1});
+                a.store8(M{rdi, 0, rcx, 1}, rax);
+                a.inc(rcx);
+                a.jmp(m_copy);
+                a.bind(m_cdone);
+                a.imm(rax, 0);
+                a.store8(M{rdi, 0, r13, 1}, rax);
+                a.mov(rsi, rdi);  // save temp buf in rsi across call
+                a.lea(rcx, M{r14, 16});  // &cu_mod
+                a.mov(rdx, rdi);
+                a.call_mem(fs(offsetof(S, gpu_fns) + 8 * 8));  // cuModuleLoadData
+                a.mov(r12, rax);  // save rc
+                a.mov(rcx, rsi);
+                a.imm(rdx, 0);
+                a.imm(r8, 0x8000);
+                a.call_mem(fs(offsetof(S, gpu_fns) + 15 * 8));  // VirtualFree
+                a.test32(r12, r12);
+                a.jcc(CC::NE, m_fail_va);
+                a.lea(rcx, M{r14, 24});  // &cu_fn
+                a.load(rdx, M{r14, 16});  // cu_mod
+                a.lea(r8, fs(offsetof(S, gpu_entry)));
+                a.call_mem(fs(offsetof(S, gpu_fns) + 10 * 8));  // cuModuleGetFunction
+                a.test32(rax, rax);
+                a.jcc(CC::E, m_store);
+                a.load(rcx, M{r14, 16});
+                a.call_mem(fs(offsetof(S, gpu_fns) + 9 * 8));  // cuModuleUnload
+                a.bind(m_fail_va);
+                a.jmp(gpu_io_err);
+                a.bind(m_store);
+                a.imm(rax, 2);
+                a.store(M{r14, 0}, rax);
+                a.load(rax, M{r14, 8});
+                a.inc(rax);
+                a.shl(rax, kCapHandleGenShift);
+                a.lea(rcx, M{r15, 1});
+                a.alu(Alu::Or, rax, rcx);
+                a.jmp(leave);
+            }
+            a.bind(m_host);
+            a.imm(rax, 1);
+            a.store(M{r14, 0}, rax);
+            a.imm(rax, 0);
+            a.store(M{r14, 16}, rax);
+            a.store(M{r14, 24}, rax);
+            a.load(rax, M{r14, 8});
+            a.inc(rax);
+            a.shl(rax, kCapHandleGenShift);
+            a.lea(rcx, M{r15, 1});
+            a.alu(Alu::Or, rax, rcx);
+            a.jmp(leave);
+        }
+
+        // ---- cap.gpu_unload (117 -> bit 14): (mod_handle) -> 0
+        if (has(kOpGpuUnload)) {
+            a.bind(op[14]);
+            const Asm::Label u_fin = a.label();
+            a.load(rdi, fs(offsetof(S, args) + 0));
+            a.call(gpu_find_mod);
+            zero_j(rax, bad_handle);
+            a.mov(r14, rax);
+            if (win) {
+                a.load(rax, M{r14, 0});
+                cmp_j(rax, 2, CC::NE, u_fin);
+                a.load(rcx, M{r14, 16});
+                a.call_mem(fs(offsetof(S, gpu_fns) + 9 * 8));  // cuModuleUnload
+            }
+            a.bind(u_fin);
+            a.imm(rax, 0);
+            a.store(M{r14, 0}, rax);
+            a.store(M{r14, 16}, rax);
+            a.store(M{r14, 24}, rax);
+            a.load(rax, M{r14, 8});
+            a.inc(rax);
+            a.store(M{r14, 8}, rax);
+            a.jmp(done);
+        }
+
+        // ---- cap.gpu_launch (114 -> bit 11): (mod_h, Args, argc, grid_p, block_p) -> total_threads
+        if (has(kOpGpuLaunch)) {
+            a.bind(op[11]);
+            a.load(rdi, fs(offsetof(S, args) + 0));
+            a.call(gpu_find_mod);
+            zero_j(rax, bad_handle);
+            a.mov(r14, rax);  // &V048GpuMod
+            a.load(r12, fs(offsetof(S, args) + 8));   // Args
+            a.load(r13, fs(offsetof(S, args) + 16));  // argc
+            cmp_j(r13, int32_t(kGpuMaxArgs), CC::A, invalid);
+            a.mov(rax, r13);
+            a.shl(rax, 4);
+            check_buf(r12, rax, false);
+            a.mov(rdi, r12);
+            a.mov(rsi, r13);
+            a.call(gpu_prep_args);  // rax: 0=ok, 1=invalid, 2=bad_handle, 3=check_buf_fail
+            cmp_j(rax, 1, CC::E, invalid);
+            cmp_j(rax, 2, CC::E, bad_handle);
+            cmp_j(rax, 3, CC::E, check_buf_fail);
+            a.load(rdi, fs(offsetof(S, args) + 24));  // grid_p
+            a.imm(rsi, 0);
+            a.call(gpu_unpack);
+            zero_j(rax, invalid);
+            a.mov(r12, rax);        // grid_total
+            a.store(M{rsp, 96}, rcx);   // gx
+            a.store(M{rsp, 104}, rdx);  // gy
+            a.store(M{rsp, 112}, r8);   // gz
+            a.load(rdi, fs(offsetof(S, args) + 32));  // block_p
+            a.imm(rsi, 1);
+            a.call(gpu_unpack);
+            zero_j(rax, invalid);
+            a.mov(r13, rax);        // block_total
+            a.store(M{rsp, 120}, rcx);  // bx
+            a.store(M{rsp, 128}, rdx);  // by
+            a.store(M{rsp, 136}, r8);   // bz
+            a.load(rax, M{r14, 0});
+            cmp_j(rax, 2, CC::NE, gpu_io_err);  // no CUDA driver loaded
+            if (win) {
+                // cuLaunchKernel(f, gx, gy, gz, bx, by, bz, shared=0, stream=0, kernelParams, extra=0)
+                a.load(rcx, M{r14, 24});    // f
+                a.load(rdx, M{rsp, 96});    // gx
+                a.load(r8, M{rsp, 104});    // gy
+                a.load(r9, M{rsp, 112});    // gz
+                a.load(rax, M{rsp, 120}); a.store(M{rsp, 32}, rax);  // bx
+                a.load(rax, M{rsp, 128}); a.store(M{rsp, 40}, rax);  // by
+                a.load(rax, M{rsp, 136}); a.store(M{rsp, 48}, rax);  // bz
+                a.imm(rax, 0);
+                a.store(M{rsp, 56}, rax);   // sharedMemBytes = 0
+                a.store(M{rsp, 64}, rax);   // hStream = 0
+                a.lea(rax, fs(offsetof(S, gpu_arg_ptrs)));
+                a.store(M{rsp, 72}, rax);   // kernelParams
+                a.imm(rax, 0);
+                a.store(M{rsp, 80}, rax);   // extra = 0
+                a.call_mem(fs(offsetof(S, gpu_fns) + 11 * 8));  // cuLaunchKernel
+                a.test32(rax, rax);
+                a.jcc(CC::NE, gpu_io_err);
+                a.load(rax, fs(offsetof(S, gpu_dispatches)));
+                a.inc(rax);
+                a.store(fs(offsetof(S, gpu_dispatches)), rax);
+                a.mov(rax, r12);
+                a.mul(r13);
+                a.jmp(leave);
+            } else {
+                a.jmp(gpu_io_err);
+            }
+        }
+
+        // ---- cap.gpu_dispatch_ptx (89 -> bit 21): (Ptx, ptx_len, Args, argc, grid_p, block_p) -> total_threads
+        if (has(kOpGpuDispatchPtx)) {
+            a.bind(op[21]);
+            a.load(r12, fs(offsetof(S, args) + 0));
+            a.load(r13, fs(offsetof(S, args) + 8));
+            zero_j(r13, invalid);
+            a.imm(rax, kGpuMaxPtxBytes);
+            a.alu(Alu::Cmp, r13, rax);
+            a.jcc(CC::A, invalid);
+            check_buf(r12, r13, false);
+            a.mov(rdi, r12);
+            a.mov(rsi, r13);
+            a.call(gpu_ptx_gate);
+            false_j(gpu_perm_err);
+            a.load(r14, fs(offsetof(S, args) + 16));  // Args
+            a.load(r15, fs(offsetof(S, args) + 24));  // argc
+            cmp_j(r15, int32_t(kGpuMaxArgs), CC::A, invalid);
+            a.mov(rax, r15);
+            a.shl(rax, 4);
+            check_buf(r14, rax, false);
+            a.mov(rdi, r14);
+            a.mov(rsi, r15);
+            a.call(gpu_prep_args);
+            cmp_j(rax, 1, CC::E, invalid);
+            cmp_j(rax, 2, CC::E, bad_handle);
+            cmp_j(rax, 3, CC::E, check_buf_fail);
+            a.load(rdi, fs(offsetof(S, args) + 32));
+            a.imm(rsi, 0);
+            a.call(gpu_unpack);
+            zero_j(rax, invalid);
+            a.store(M{rsp, 96}, rcx); a.store(M{rsp, 104}, rdx); a.store(M{rsp, 112}, r8);
+            a.store(M{rsp, 144}, rax);  // grid_total
+            a.load(rdi, fs(offsetof(S, args) + 40));
+            a.imm(rsi, 1);
+            a.call(gpu_unpack);
+            zero_j(rax, invalid);
+            a.store(M{rsp, 120}, rcx); a.store(M{rsp, 128}, rdx); a.store(M{rsp, 136}, r8);
+            a.store(M{rsp, 152}, rax);  // block_total
+            a.call(gpu_init);
+            a.load(rax, fs(offsetof(S, gpu_state)));
+            cmp_j(rax, 2, CC::NE, gpu_io_err);
+            if (win) {
+                const Asm::Label d_cp = a.label(), d_cd = a.label(), d_fail = a.label(), d_unld = a.label();
+                a.imm(rcx, 0);
+                a.lea(rdx, M{r13, 1});
+                a.imm(r8, 0x3000);
+                a.imm(r9, 0x04);
+                a.call_mem(fs(offsetof(S, gpu_fns) + 14 * 8));
+                zero_j(rax, gpu_io_err);
+                a.mov(rdi, rax);
+                a.imm(rcx, 0);
+                a.bind(d_cp);
+                a.alu(Alu::Cmp, rcx, r13);
+                a.jcc(CC::AE, d_cd);
+                a.load8(rax, M{r12, 0, rcx, 1});
+                a.store8(M{rdi, 0, rcx, 1}, rax);
+                a.inc(rcx);
+                a.jmp(d_cp);
+                a.bind(d_cd);
+                a.imm(rax, 0);
+                a.store8(M{rdi, 0, r13, 1}, rax);
+                a.mov(rsi, rdi);
+                a.lea(rcx, M{rsp, 88});   // &tmp_mod
+                a.mov(rdx, rdi);
+                a.call_mem(fs(offsetof(S, gpu_fns) + 8 * 8));
+                a.mov(r14, rax);
+                a.mov(rcx, rsi);
+                a.imm(rdx, 0);
+                a.imm(r8, 0x8000);
+                a.call_mem(fs(offsetof(S, gpu_fns) + 15 * 8));
+                a.test32(r14, r14);
+                a.jcc(CC::NE, d_fail);
+                a.lea(rcx, M{rsp, 160});  // &tmp_fn (inside kFrame=168)
+                a.load(rdx, M{rsp, 88});
+                a.lea(r8, fs(offsetof(S, gpu_entry)));
+                a.call_mem(fs(offsetof(S, gpu_fns) + 10 * 8));
+                a.mov(r14, rax);
+                a.test32(r14, r14);
+                a.jcc(CC::NE, d_unld);
+                a.load(rcx, M{rsp, 160});
+                a.load(rdx, M{rsp, 96}); a.load(r8, M{rsp, 104}); a.load(r9, M{rsp, 112});
+                a.load(rax, M{rsp, 120}); a.store(M{rsp, 32}, rax);
+                a.load(rax, M{rsp, 128}); a.store(M{rsp, 40}, rax);
+                a.load(rax, M{rsp, 136}); a.store(M{rsp, 48}, rax);
+                a.imm(rax, 0); a.store(M{rsp, 56}, rax); a.store(M{rsp, 64}, rax);
+                a.lea(rax, fs(offsetof(S, gpu_arg_ptrs))); a.store(M{rsp, 72}, rax);
+                a.imm(rax, 0); a.store(M{rsp, 80}, rax);
+                a.call_mem(fs(offsetof(S, gpu_fns) + 11 * 8));
+                a.mov(r14, rax);
+                a.test32(r14, r14);
+                a.jcc(CC::NE, d_unld);
+                a.call_mem(fs(offsetof(S, gpu_fns) + 12 * 8));
+                a.mov(r14, rax);
+                a.bind(d_unld);
+                a.load(rcx, M{rsp, 88});
+                a.call_mem(fs(offsetof(S, gpu_fns) + 9 * 8));
+                a.test32(r14, r14);
+                a.jcc(CC::NE, d_fail);
+                a.load(rax, fs(offsetof(S, gpu_dispatches)));
+                a.inc(rax);
+                a.store(fs(offsetof(S, gpu_dispatches)), rax);
+                a.load(rax, M{rsp, 144});
+                a.load(rcx, M{rsp, 152});
+                a.mul(rcx);
+                a.jmp(leave);
+                a.bind(d_fail);
+                a.jmp(gpu_io_err);
+            } else {
+                a.jmp(gpu_io_err);
+            }
+        }
+
+        // ---- Helper: gpu_init() (preserves r12..r15) ----
+        a.bind(gpu_init);
+        {
+            const Asm::Label gi_fast_ret = a.label();
+            a.load(rax, fs(offsetof(S, gpu_state)));
+            a.test(rax, rax);
+            a.jcc(CC::NE, gi_fast_ret);
+            if (!win) {
+                a.imm(rax, 1);
+                a.store(fs(offsetof(S, gpu_state)), rax);
+                a.bind(gi_fast_ret);
+                a.ret();
+            } else {
+                const Asm::Label gi_fb = a.label(), gi_k = a.label(), gi_knames = a.label(),
+                                 gi_env = a.label(), gi_cu = a.label(), gi_cnames = a.label(),
+                                 gi_klp = a.label(), gi_clp = a.label(), gi_kadv = a.label(),
+                                 gi_cadv = a.label(), gi_cu_init = a.label();
+                a.push(r12); a.push(r13); a.push(r14); a.push(r15);
+                a.alu(Alu::Sub, rsp, 40);
+                // Resolve kernel32!GetEnvironmentVariableA, VirtualAlloc, VirtualFree -> gpu_fns[13..15]
+                a.lea(rcx, gi_k);
+                a.call_iat(kLoadLibraryA);
+                zero_j(rax, gi_fb);
+                a.mov(r12, rax);  // hKernel32
+                a.lea(r13, gi_knames);
+                a.imm(r14, 13);
+                a.bind(gi_klp);
+                cmp_j(r14, 16, CC::AE, gi_kadv);
+                a.mov(rcx, r12);
+                a.mov(rdx, r13);
+                a.call_iat(kGetProcAddress);
+                zero_j(rax, gi_fb);
+                a.store(fs(offsetof(S, gpu_fns), r14, 8), rax);
+                {
+                    const Asm::Label sk = a.label();
+                    a.bind(sk);
+                    a.load8(rax, M{r13, 0});
+                    a.inc(r13);
+                    a.test(rax, rax);
+                    a.jcc(CC::NE, sk);
+                }
+                a.inc(r14);
+                a.jmp(gi_klp);
+                a.bind(gi_kadv);
+                // Check CUDA_VISIBLE_DEVICES == "-1"
+                a.lea(rcx, gi_env);
+                a.lea(rdx, fs(offsetof(S, sym)));
+                a.imm(r8, 64);
+                a.call_mem(fs(offsetof(S, gpu_fns) + 13 * 8));
+                cmp_j(rax, 2, CC::NE, gi_cadv);
+                a.load8(rax, fs(offsetof(S, sym)));
+                cmp_j(rax, '-', CC::NE, gi_cadv);
+                a.load8(rax, fs(offsetof(S, sym) + 1));
+                cmp_j(rax, '1', CC::E, gi_fb);
+                a.bind(gi_cadv);
+                // LoadLibraryA("nvcuda.dll")
+                a.lea(rcx, gi_cu);
+                a.call_iat(kLoadLibraryA);
+                zero_j(rax, gi_fb);
+                a.mov(r12, rax);
+                a.lea(r13, gi_cnames);
+                a.imm(r14, 0);
+                a.bind(gi_clp);
+                cmp_j(r14, 13, CC::AE, gi_cu_init);
+                a.mov(rcx, r12);
+                a.mov(rdx, r13);
+                a.call_iat(kGetProcAddress);
+                zero_j(rax, gi_fb);
+                a.store(fs(offsetof(S, gpu_fns), r14, 8), rax);
+                {
+                    const Asm::Label sk = a.label();
+                    a.bind(sk);
+                    a.load8(rax, M{r13, 0});
+                    a.inc(r13);
+                    a.test(rax, rax);
+                    a.jcc(CC::NE, sk);
+                }
+                a.inc(r14);
+                a.jmp(gi_clp);
+                a.bind(gi_cu_init);
+                // cuInit(0), cuDeviceGet(&dev, 0), cuCtxCreate_v2(&ctx, 0, dev)
+                a.imm(rcx, 0);
+                a.call_mem(fs(offsetof(S, gpu_fns) + 0 * 8));
+                a.test32(rax, rax);
+                a.jcc(CC::NE, gi_fb);
+                a.lea(rcx, fs(offsetof(S, gpu_dev)));
+                a.imm(rdx, 0);
+                a.call_mem(fs(offsetof(S, gpu_fns) + 1 * 8));
+                a.test32(rax, rax);
+                a.jcc(CC::NE, gi_fb);
+                a.lea(rcx, fs(offsetof(S, gpu_ctx)));
+                a.imm(rdx, 0);
+                a.load32(r8, fs(offsetof(S, gpu_dev)));
+                a.call_mem(fs(offsetof(S, gpu_fns) + 2 * 8));
+                a.test32(rax, rax);
+                a.jcc(CC::NE, gi_fb);
+                a.imm(rax, 2);
+                a.store(fs(offsetof(S, gpu_state)), rax);
+                a.alu(Alu::Add, rsp, 40);
+                a.pop(r15); a.pop(r14); a.pop(r13); a.pop(r12);
+                a.ret();
+                a.bind(gi_fb);
+                a.imm(rax, 1);
+                a.store(fs(offsetof(S, gpu_state)), rax);
+                a.alu(Alu::Add, rsp, 40);
+                a.pop(r15); a.pop(r14); a.pop(r13); a.pop(r12);
+                a.bind(gi_fast_ret);
+                a.ret();
+                a.bind(gi_k); a.bytes(std::string_view("kernel32.dll\0", 13));
+                a.bind(gi_knames);
+                for (std::string_view s : {"GetEnvironmentVariableA", "VirtualAlloc", "VirtualFree"}) {
+                    a.bytes(s); a.bytes(std::string_view("\0", 1));
+                }
+                a.bind(gi_env); a.bytes(std::string_view("CUDA_VISIBLE_DEVICES\0", 21));
+                a.bind(gi_cu); a.bytes(std::string_view("nvcuda.dll\0", 11));
+                a.bind(gi_cnames);
+                for (std::string_view s : {
+                         "cuInit", "cuDeviceGet", "cuCtxCreate_v2", "cuMemAlloc_v2", "cuMemFree_v2",
+                         "cuMemcpyHtoD_v2", "cuMemcpyDtoH_v2", "cuMemsetD32_v2", "cuModuleLoadData",
+                         "cuModuleUnload", "cuModuleGetFunction", "cuLaunchKernel", "cuCtxSynchronize"}) {
+                    a.bytes(s); a.bytes(std::string_view("\0", 1));
+                }
+            }
+        }
+
+        // ---- Helper: gpu_find_buf(rdi = handle) -> rax = &V048GpuBuf or 0 ----
+        a.bind(gpu_find_buf);
+        {
+            const Asm::Label none = a.label();
+            a.mov(rax, rdi);
+            a.alu(Alu::And, rax, 0xFFFF);
+            a.lea(rcx, M{rax, -1});
+            cmp_j(rcx, int32_t(kV048GpuBufSlots), CC::AE, none);
+            a.shl(rcx, 5);
+            a.lea(rsi, fs(offsetof(S, gpu_bufs)));
+            a.alu(Alu::Add, rsi, rcx);
+            a.load(rcx, M{rsi, 0});
+            zero_j(rcx, none);
+            a.load(rcx, M{rsi, 8});
+            a.inc(rcx);
+            a.shl(rcx, kCapHandleGenShift);
+            a.alu(Alu::Or, rcx, rax);
+            a.alu(Alu::Cmp, rcx, rdi);
+            a.jcc(CC::NE, none);
+            a.mov(rax, rsi);
+            a.ret();
+            a.bind(none);
+            a.imm(rax, 0);
+            a.ret();
+        }
+
+        // ---- Helper: gpu_find_mod(rdi = handle) -> rax = &V048GpuMod or 0 ----
+        a.bind(gpu_find_mod);
+        {
+            const Asm::Label none = a.label();
+            a.mov(rax, rdi);
+            a.alu(Alu::And, rax, 0xFFFF);
+            a.lea(rcx, M{rax, -1});
+            cmp_j(rcx, int32_t(kV048GpuModSlots), CC::AE, none);
+            a.shl(rcx, 5);
+            a.lea(rsi, fs(offsetof(S, gpu_mods)));
+            a.alu(Alu::Add, rsi, rcx);
+            a.load(rcx, M{rsi, 0});
+            zero_j(rcx, none);
+            a.load(rcx, M{rsi, 8});
+            a.inc(rcx);
+            a.shl(rcx, kCapHandleGenShift);
+            a.alu(Alu::Or, rcx, rax);
+            a.alu(Alu::Cmp, rcx, rdi);
+            a.jcc(CC::NE, none);
+            a.mov(rax, rsi);
+            a.ret();
+            a.bind(none);
+            a.imm(rax, 0);
+            a.ret();
+        }
+
+        // ---- Helper: gpu_unpack(rdi = packed, rsi = is_block) -> rax=total (>=1) or 0 on invalid, rcx=x, rdx=y, r8=z ----
+        a.bind(gpu_unpack);
+        {
+            const Asm::Label y_ok = a.label(), z_ok = a.label(), is_blk = a.label(), u_bad = a.label();
+            a.mov(rax, rdi);
+            a.shr(rax, 60);
+            a.test(rax, rax);
+            a.jcc(CC::NE, u_bad);
+            a.mov(rcx, rdi); a.alu(Alu::And, rcx, 0xFFFFF);
+            zero_j(rcx, u_bad);
+            a.mov(rdx, rdi); a.shr(rdx, 20); a.alu(Alu::And, rdx, 0xFFFFF);
+            a.test(rdx, rdx); a.jcc(CC::NE, y_ok); a.imm(rdx, 1); a.bind(y_ok);
+            a.mov(r8, rdi); a.shr(r8, 40); a.alu(Alu::And, r8, 0xFFFFF);
+            a.test(r8, r8); a.jcc(CC::NE, z_ok); a.imm(r8, 1); a.bind(z_ok);
+            cmp_j(r8, 64, CC::A, u_bad);
+            a.test(rsi, rsi);
+            a.jcc(CC::NE, is_blk);
+            cmp_j(rcx, 65535, CC::A, u_bad);
+            cmp_j(rdx, 65535, CC::A, u_bad);
+            a.mov(rax, rcx); a.mul(rdx); a.mul(r8);
+            a.imm(r9, uint64_t(1) << 20);
+            a.alu(Alu::Cmp, rax, r9);
+            a.jcc(CC::A, u_bad);
+            a.ret();
+            a.bind(is_blk);
+            cmp_j(rcx, 1024, CC::A, u_bad);
+            cmp_j(rdx, 1024, CC::A, u_bad);
+            a.mov(rax, rcx); a.mul(rdx); a.mul(r8);
+            cmp_j(rax, 1024, CC::A, u_bad);
+            a.ret();
+            a.bind(u_bad);
+            a.imm(rax, 0);
+            a.ret();
+        }
+
+        // ---- Helper: gpu_prep_args(rdi = Args, rsi = argc) -> rax: 0=ok, 1=invalid, 2=bad_handle, 3=check_buf_fail ----
+        a.bind(gpu_prep_args);
+        {
+            const Asm::Label pa_lp = a.label(), pa_done = a.label(), pa_buf = a.label(),
+                             pa_al_lp = a.label(), pa_al_ok = a.label(), pa_store = a.label(),
+                             pa_err1 = a.label(), pa_err2 = a.label(), pa_err3 = a.label(), pa_ret = a.label();
+            a.push(r12); a.push(r13); a.push(r14); a.push(r15);
+            a.mov(r12, rdi);  // Args
+            a.mov(r13, rsi);  // argc
+            a.imm(r14, 0);    // i
+            a.imm(r15, 0);    // seen_count
+            a.bind(pa_lp);
+            a.alu(Alu::Cmp, r14, r13);
+            a.jcc(CC::AE, pa_done);
+            a.mov(rax, r14);
+            a.shl(rax, 4);
+            a.load(rcx, M{r12, 0, rax, 1});             // rec[0] = kind_low | (byte_off << 8)
+            a.load(rdx, M{r12, 8, rax, 1});             // rec[1] = val
+            a.mov(r8, rcx); a.alu(Alu::And, r8, 0xFF);  // kind_low
+            a.mov(r9, rcx); a.shr(r9, 8);               // byte_off
+            cmp_j(r8, 5, CC::A, pa_err1);
+            cmp_j(r8, 1, CC::E, pa_buf);
+            cmp_j(r8, 2, CC::E, pa_buf);
+            // scalar (0, 3, 4, 5)
+            a.store(fs(offsetof(S, gpu_arg_vals), r14, 8), rdx);
+            a.jmp(pa_store);
+            a.bind(pa_buf);
+            a.mov(rdi, rdx);
+            a.push(r8); a.push(r9);
+            a.call(gpu_find_buf);
+            a.pop(r9); a.pop(r8);
+            zero_j(rax, pa_err2);
+            a.load(rcx, M{rax, 24});  // buf.size
+            a.alu(Alu::Cmp, r9, rcx);
+            a.jcc(CC::A, pa_err3);
+            // aliasing check: same slot ptr & same byte_off with either rw
+            a.imm(rcx, 0);
+            a.bind(pa_al_lp);
+            a.alu(Alu::Cmp, rcx, r15);
+            a.jcc(CC::AE, pa_al_ok);
+            {
+                const Asm::Label nxt = a.label();
+                a.load(r10, fs(offsetof(S, gpu_seen_slot), rcx, 8));
+                a.alu(Alu::Cmp, r10, rax);
+                a.jcc(CC::NE, nxt);
+                a.load(r10, fs(offsetof(S, gpu_seen_off), rcx, 8));
+                a.alu(Alu::Cmp, r10, r9);
+                a.jcc(CC::NE, nxt);
+                a.load(r10, fs(offsetof(S, gpu_seen_rw), rcx, 8));
+                cmp_j(r8, 2, CC::E, pa_err1);
+                a.test(r10, r10);
+                a.jcc(CC::NE, pa_err1);
+                a.bind(nxt);
+            }
+            a.inc(rcx);
+            a.jmp(pa_al_lp);
+            a.bind(pa_al_ok);
+            a.store(fs(offsetof(S, gpu_seen_slot), r15, 8), rax);
+            a.store(fs(offsetof(S, gpu_seen_off), r15, 8), r9);
+            a.imm(rcx, 0); a.imm(rdx, 1);
+            a.alu(Alu::Cmp, r8, 2);
+            a.cmov(CC::E, rcx, rdx);
+            a.store(fs(offsetof(S, gpu_seen_rw), r15, 8), rcx);
+            a.inc(r15);
+            a.load(rdx, M{rax, 16});  // buf.ptr
+            a.alu(Alu::Add, rdx, r9); // + byte_off
+            a.store(fs(offsetof(S, gpu_arg_vals), r14, 8), rdx);
+            a.bind(pa_store);
+            a.lea(rax, fs(offsetof(S, gpu_arg_vals), r14, 8));
+            a.store(fs(offsetof(S, gpu_arg_ptrs), r14, 8), rax);
+            a.inc(r14);
+            a.jmp(pa_lp);
+            a.bind(pa_done);
+            a.imm(rax, 0);
+            a.jmp(pa_ret);
+            a.bind(pa_err1);
+            a.imm(rax, 1);
+            a.jmp(pa_ret);
+            a.bind(pa_err2);
+            a.imm(rax, 2);
+            a.jmp(pa_ret);
+            a.bind(pa_err3);
+            a.imm(rax, 3);
+            a.bind(pa_ret);
+            a.pop(r15); a.pop(r14); a.pop(r13); a.pop(r12);
+            a.ret();
+        }
+
+        // ---- Helper: gpu_ptx_gate(rdi = ptx_ptr, rsi = ptx_len) -> rax = 1 if valid & hazard-free else 0 ----
+        // Also extracts NUL-terminated .entry <ident> into S::gpu_entry.
+        a.bind(gpu_ptx_gate);
+        {
+            const Asm::Label pg_find = a.label(), pg_fail = a.label(), pg_ok = a.label(),
+                             s_ver = a.label(), s_tgt = a.label(), s_ent = a.label(),
+                             s_trap = a.label(), s_brk = a.label(), s_exit = a.label(),
+                             s_vpf = a.label(), s_asf = a.label(),
+                             ws_lp = a.label(), ws_inc = a.label(), ws_end = a.label(),
+                             id_lp = a.label(), id_done = a.label();
+            a.push(r12); a.push(r13); a.push(r14); a.push(r15);
+            a.mov(r12, rdi);  // ptx
+            a.mov(r13, rsi);  // len
+            // Require .version, .target, .entry
+            a.lea(r8, s_ver); a.imm(r9, 8); a.call(pg_find); cmp_j(rax, -1, CC::E, pg_fail);
+            a.lea(r8, s_tgt); a.imm(r9, 7); a.call(pg_find); cmp_j(rax, -1, CC::E, pg_fail);
+            a.lea(r8, s_ent); a.imm(r9, 6); a.call(pg_find); cmp_j(rax, -1, CC::E, pg_fail);
+            a.mov(r14, rax);
+            a.alu(Alu::Add, r14, 6);  // pos right after ".entry"
+            // Reject forbidden hazards
+            a.lea(r8, s_trap); a.imm(r9, 5); a.call(pg_find); cmp_j(rax, -1, CC::NE, pg_fail);
+            a.lea(r8, s_brk);  a.imm(r9, 6); a.call(pg_find); cmp_j(rax, -1, CC::NE, pg_fail);
+            a.lea(r8, s_exit); a.imm(r9, 5); a.call(pg_find); cmp_j(rax, -1, CC::NE, pg_fail);
+            a.lea(r8, s_vpf);  a.imm(r9, 7); a.call(pg_find); cmp_j(rax, -1, CC::NE, pg_fail);
+            a.lea(r8, s_asf);  a.imm(r9, 12); a.call(pg_find); cmp_j(rax, -1, CC::NE, pg_fail);
+            // Skip whitespace after ".entry"
+            a.bind(ws_lp);
+            a.alu(Alu::Cmp, r14, r13);
+            a.jcc(CC::AE, pg_fail);
+            a.load8(rax, M{r12, 0, r14, 1});
+            cmp_j(rax, ' ', CC::E, ws_inc);
+            cmp_j(rax, '\t', CC::E, ws_inc);
+            cmp_j(rax, '\r', CC::E, ws_inc);
+            cmp_j(rax, '\n', CC::E, ws_inc);
+            a.jmp(ws_end);
+            a.bind(ws_inc);
+            a.inc(r14);
+            a.jmp(ws_lp);
+            a.bind(ws_end);
+            // Copy entry identifier [A-Za-z0-9_$] into S::gpu_entry
+            a.imm(r15, 0);
+            a.bind(id_lp);
+            a.alu(Alu::Cmp, r14, r13);
+            a.jcc(CC::AE, id_done);
+            cmp_j(r15, 255, CC::AE, id_done);
+            a.load8(rax, M{r12, 0, r14, 1});
+            cmp_j(rax, '(', CC::E, id_done);
+            cmp_j(rax, ' ', CC::LE, id_done);
+            a.store8(fs(offsetof(S, gpu_entry), r15, 1), rax);
+            a.inc(r14);
+            a.inc(r15);
+            a.jmp(id_lp);
+            a.bind(id_done);
+            zero_j(r15, pg_fail);
+            a.imm(rax, 0);
+            a.store8(fs(offsetof(S, gpu_entry), r15, 1), rax);
+            a.bind(pg_ok);
+            a.imm(rax, 1);
+            a.pop(r15); a.pop(r14); a.pop(r13); a.pop(r12);
+            a.ret();
+            a.bind(pg_fail);
+            a.imm(rax, 0);
+            a.pop(r15); a.pop(r14); a.pop(r13); a.pop(r12);
+            a.ret();
+            // pg_find(r12=hay, r13=hlen, r8=needle, r9=nlen > 0) -> rax = index or -1
+            a.bind(pg_find);
+            {
+                const Asm::Label flp = a.label(), ilp = a.label(), fmiss = a.label(), fnf = a.label();
+                a.alu(Alu::Cmp, r13, r9);
+                a.jcc(CC::B, fnf);
+                a.mov(rcx, r13);
+                a.alu(Alu::Sub, rcx, r9);
+                a.imm(rax, 0);
+                a.bind(flp);
+                a.alu(Alu::Cmp, rax, rcx);
+                a.jcc(CC::A, fnf);
+                a.imm(rdx, 0);
+                a.bind(ilp);
+                a.mov(r10, rax);
+                a.alu(Alu::Add, r10, rdx);
+                a.load8(r10, M{r12, 0, r10, 1});
+                a.load8(r11, M{r8, 0, rdx, 1});
+                a.alu(Alu::Cmp, r10, r11);
+                a.jcc(CC::NE, fmiss);
+                a.inc(rdx);
+                a.alu(Alu::Cmp, rdx, r9);
+                a.jcc(CC::B, ilp);
+                a.ret();  // found at rax
+                a.bind(fmiss);
+                a.inc(rax);
+                a.jmp(flp);
+                a.bind(fnf);
+                a.imm(rax, UINT64_MAX);
+                a.ret();
+            }
+            a.bind(s_ver); a.bytes(std::string_view(".version", 8));
+            a.bind(s_tgt); a.bytes(std::string_view(".target", 7));
+            a.bind(s_ent); a.bytes(std::string_view(".entry", 6));
+            a.bind(s_trap); a.bytes(std::string_view("trap;", 5));
+            a.bind(s_brk); a.bytes(std::string_view("brkpt;", 6));
+            a.bind(s_exit); a.bytes(std::string_view("exit;", 5));
+            a.bind(s_vpf); a.bytes(std::string_view("vprintf", 7));
+            a.bind(s_asf); a.bytes(std::string_view("__assertfail", 12));
+        }
     }
 
     // ---- exit paths & helpers ---------------------------------------------------------------------------------------

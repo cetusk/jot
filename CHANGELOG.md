@@ -6,6 +6,28 @@ All notable changes to **jot** are documented in this file. Each release summary
 
 ---
 
+## [v0.5.3] - 2027-01-02 — Pure Zero-Trust GPU Runtime (`G-1`), PTX TensorCore/WarpShuffle (`G-2`) & General-Purpose `jot morph --swap` (`M-5` / `D-2b`)
+
+`v0.5.3` completes the remaining high-priority GPU and live-morphing milestones from real-world pure-`jot` LLM training feedback (`G-1`, `G-2`, `D-2b` / `M-5`) across both Stage 0 and the self-hosted pure-`.jots` toolchain — preserving unchanged zero-trust Minimal TCBs (`JOT-CERT/6`, `JOT-HYBRID/8`, `JOT-PTX-CERT/1`), Dual-OS zero warnings, and the Stage 1 cross-OS fixed point (`SHA-256(jotc2) == SHA-256(jotc3)`).
+
+### Highlights
+
+- **`G-2` — Pure `jotc_ptx` TensorCore MMA, `cp.async` & Warp Shuffle (`src/` + `tools/ptx/`)**:
+  - Extended pure `tools/ptx/` (`ptx_ir.jots`, `ptx_codegen.jots`, `ptx_tcb.jots`) and Stage 0 (`src/jot_tcb.hpp`, `src/jot_ptx_compiler.hpp`) with BF16/FP16 TensorCore MMA (`gpu.mma_m16n8k16_bf16`, `gpu.mma_m16n8k16_f16`), asynchronous shared-memory barriers (`gpu.cp_async_commit`, `gpu.cp_async_wait_all`), and warp-level shuffles (`gpu.shfl_xor`, `gpu.shfl_down`).
+  - Pure `jotc_ptx` certifies both `kernels/gpu_tensorcore_gemm_bf16.jots` and `kernels/gpu_tensorcore_gemm_bf16_tiled.jots` on `sm_89` (`VERIFIED JOT-PTX-CERT/1`), rejects `sm_75` fail-closed, and matches Stage 0 bit-for-bit on CPU CTA/warp emulation (identical `cert_digest`).
+- **`G-1` — Pure-Toolchain & Standalone `@cap.grant(gpu)` + Pre-Loaded PTX Runtime (`src/` + `tools/{verify,build,hybrid}/`)**:
+  - Added 5 low-overhead pre-loaded GPU capability ops (`CapOpId 113..117`: `cap.gpu_load_ptx`, `cap.gpu_launch`, `cap.gpu_sync`, `cap.gpu_memset32`, `cap.gpu_unload`) alongside `cap.gpu_info`..`cap.gpu_dispatch_ptx` (`84..89`) across Stage 0, `jotverify`, `jotbuild` (`pe-exe`/`elf-exe` standalone zero-libc `DISPATCH_EXT2`), and `jothybrid` (Tier 1/2/3).
+  - Supports up to **16 kernel arguments**, `f64` scalar args (kind `5`), packed VRAM byte sub-slice offsets `(byte_off << 8) | kind` with overlap/alias rejection (`cap.gpu_alias`), generation-tagged module/buffer handles, and fail-closed `JOT-PTX-CERT/1` / standalone PTX verification (`cap.gpu_cert_denied`), with dynamic CUDA (`nvcuda.dll` / `libcuda.so.1`) and deterministic CPU fallback (`CUDA_VISIBLE_DEVICES=-1`).
+  - Fixed Linux PIE `elf-exe` startup gate relocation mask (`0x001FFFDF`) in `tools/build/jb.jots` and `tools/hybrid/bin_extract.jots` so standalone `@cap.grant(gpu)`-only binaries execute cleanly under PIE ASLR.
+- **`M-5` (`D-2b`) — General-Purpose `jot morph --swap` API (`src/jot_morph.hpp`, `src/jot_main.cpp`, `tools/jotmorph.jots`, `tools/morph/engine.jots`)**:
+  - Added `jot morph --swap <baseline.jots> <candidate.jots> [--json]` to both Stage 0 and pure `jotmorph` / unified `jot` driver for arbitrary user `@unit`s.
+  - Pins the baseline's canonical `JOT-AXIOM/1` digest, verifies and W^X-seals Generation 1, then gates the candidate through `JOT-AXIOM/1` digest equality (`morph.axiom_mismatch` fail-closed before compiling), full IR/TCB/Hybrid verification, sealed W^X `RW -> RX` loading, and atomic generation swap (`jot.morph.swap/1` JSON schema).
+- **Adversarial Suite 117 & Dual-OS Verification (`117 / 117 suites`)**:
+  - Added **Suite 117** (`tests/jot_tests_phase7.cpp`) covering `G-2`, `G-1`, and `M-5` across Stage 0 and pure-`.jots` tools (CPU-only zero-GPU deterministic execution).
+  - Verified on Windows MSVC (`/W4 /WX`, 0 warnings) and Linux WSL2 GCC 14.3 (`-Wall -Wextra -Werror`, 0 warnings): `117 / 117` suites PASS, `bootstrap_stage1` fixed point & Linux Peak RSS budgets (`512 / 1,536 KiB`) untouched, `bootstrap_pure` PASS (22 pure-`.jots` programs + 14-suite `jottest`).
+
+---
+
 ## [v0.5.2] - 2027-01-02 — LLM & GPU Pipeline Usability, Soundness & PTX Op Parity (`S-1`..`S-3`, `G-3`, `V-1`, `D-1`, `D-2a`, `D-3`, `D-4`)
 
 `v0.5.2` delivers 9 high-impact items from real-world pure-`jot` LLM training and GPU compute feedback (`S-1`..`S-3`, `G-3`, `V-1`, `D-1`, `D-2a`, `D-3`, `D-4`) across both Stage 0 and the self-hosted pure-`.jots` toolchain — preserving unchanged zero-trust Minimal TCBs (`JOT-CERT/6`, `JOT-HYBRID/8`, `JOT-PTX-CERT/1`), zero warnings on Dual-OS, and the Stage 1 cross-OS fixed point (`SHA-256(jotc2) == SHA-256(jotc3)`).

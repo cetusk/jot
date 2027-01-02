@@ -1195,7 +1195,7 @@
   %caps:u64 = load.scalar<u64>(Work, 32)
   %t1:u64 = load.scalar<u64>(Work, 200051)
   %ker:bool = cmp.ne(%t1, 0)
-  %t2:u64 = bit.and(%caps, 991199)
+  %t2:u64 = bit.and(%caps, 2039775)
   %t3:u64 = load.scalar<u64>(Work, 120799)
   %t4:u64 = bit.and(%t3, 36028797018963456)
   %t5:u64 = bit.or(%t2, %t4)
@@ -1206,7 +1206,7 @@
   %policy:bool = cmp.ne(%t7, 0)
   %t8:bool = cmp.eq(%t2, 0)
   %bare:bool = bit.and(%policy, %t8)
-  %t9:u64 = bit.and(%caps, 196608)
+  %t9:u64 = bit.and(%caps, 1245184)
   %open_:bool = cmp.ne(%t9, 0)
   %t10:bool = bit.and(%open_, %policy)
   %k18:u64 = const.u64(18)
@@ -1329,7 +1329,12 @@
     %bcp:bool = cmp.ne(%cp, 0)
     %k512_f:u64 = const.u64(512)
     %v48_2:u64 = select.scalar(%bcp, %k512_f, %k0)
-    %v48:u64 = bit.or(%v48_01, %v48_2)
+    %v48_02:u64 = bit.or(%v48_01, %v48_2)
+    %gp:u64 = bit.and(%s, 1048576)
+    %bgp:bool = cmp.ne(%gp, 0)
+    %kgpu_f:u64 = const.u64(4160512)
+    %v48_3:u64 = select.scalar(%bgp, %kgpu_f, %k0)
+    %v48:u64 = bit.or(%v48_02, %v48_3)
     call.direct(put_8, Work, Out, %v48)
     %ncb:u64 = load.scalar<u64>(Work, 121180)
     %has_cb:bool = cmp.ne(%ncb, 0)
@@ -1399,6 +1404,14 @@
     %gate:u64 = load.scalar<u64>(Work, 51)
     %disp:u64 = isub(%gate, 4305)
     call.direct(poke32, Out, %k4317, %disp)
+  }
+  %c_e2l:bool = bit.and(%c_1, %c_2)
+  wave.if (%c_e2l) {
+    %k4253:u64 = const.u64(4253)
+    %k4236:u64 = const.u64(4236)
+    %m_at:u64 = select.scalar(%b_1, %k4253, %k4236)
+    %k_gmask:u64 = const.u64(2097119)
+    call.direct(poke32, Out, %m_at, %k_gmask)
   }
   wave.return_void
 }

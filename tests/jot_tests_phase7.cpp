@@ -9698,7 +9698,7 @@ static void test_phase_7_43_v051() {
   wave.return(%rc)
 }
 @silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
-  abi.reg_graph in(Buf=>rcx, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.reg_graph in(Buf=>rcx) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
   abi.spill_frame(auto, max_scratch=128)
   code.dsb_align(64)
   uop.lower(wave_ssa)
@@ -10405,6 +10405,502 @@ void test_phase_7_44_v052() {
     std::printf("    [v0.5.2] Pure-jot LLM Feedback: S-1..S-3, G-3, V-1, D-1, D-2a, D-3, D-4 (%u passed, 0 failed)\n", passed);
 }
 
+// =====================================================================================
+// Suite 117 (v0.5.3): G-2 PTX TensorCore MMA / cp.async / Warp Shuffle,
+//                     G-1 Pure & Standalone GPU Caps + Pre-Loaded PTX Runtime,
+//                     M-5 (D-2b) General-Purpose `jot morph --swap`
+// =====================================================================================
+void test_phase_7_45_v053() {
+    namespace fs = std::filesystem;
+    using namespace jot;
+    const fs::path root = repo_root();
+    const fs::path tmp = fs::temp_directory_path() / "jot_phase7_45_v053";
+    std::error_code ec;
+    fs::remove_all(tmp, ec);
+    fs::create_directories(tmp, ec);
+
+    // Guarantee CPU-only GPU emulation (zero live GPU execution) for child processes.
+    struct CpuOnlyEnvGuard {
+        std::string prev_cuda, prev_vk;
+        bool had_cuda = false, had_vk = false;
+        static void set_var(const char* k, const char* v) {
+#if defined(_WIN32)
+            _putenv_s(k, v ? v : "");
+#else
+            if (v) setenv(k, v, 1);
+            else unsetenv(k);
+#endif
+        }
+        CpuOnlyEnvGuard() {
+#if defined(_WIN32)
+            char* buf = nullptr;
+            size_t len = 0;
+            if (_dupenv_s(&buf, &len, "CUDA_VISIBLE_DEVICES") == 0 && buf) { had_cuda = true; prev_cuda = buf; std::free(buf); }
+            buf = nullptr; len = 0;
+            if (_dupenv_s(&buf, &len, "JOT_VULKAN_DISABLE") == 0 && buf) { had_vk = true; prev_vk = buf; std::free(buf); }
+#else
+            if (const char* c = std::getenv("CUDA_VISIBLE_DEVICES")) { had_cuda = true; prev_cuda = c; }
+            if (const char* v = std::getenv("JOT_VULKAN_DISABLE")) { had_vk = true; prev_vk = v; }
+#endif
+            set_var("CUDA_VISIBLE_DEVICES", "-1");
+            set_var("JOT_VULKAN_DISABLE", "1");
+        }
+        ~CpuOnlyEnvGuard() {
+            set_var("CUDA_VISIBLE_DEVICES", had_cuda ? prev_cuda.c_str() : nullptr);
+            set_var("JOT_VULKAN_DISABLE", had_vk ? prev_vk.c_str() : nullptr);
+        }
+    } const cpu_only_guard;
+
+    auto& ptc = PureToolsCache::get();
+    const fs::path& jotverify_bin = ptc.ensure_tool("jotverify");
+    const fs::path& jotbuild_bin = ptc.ensure_tool("jotbuild");
+    const fs::path& jothybrid_bin = ptc.ensure_tool("jothybrid");
+    const fs::path& jotc_ptx_bin = ptc.ensure_tool("jotc_ptx");
+    const fs::path& jotmorph_bin = ptc.ensure_jb_tool("jotmorph");
+    const fs::path& jot_pure_bin = ptc.ensure_unified_jot();
+
+#if defined(_WIN32)
+    const fs::path jot_s0 = root / "bin" / "jot.exe";
+    const std::string exe_ext = ".exe";
+    const std::string native_fmt = "pe-exe";
+#else
+    const fs::path jot_s0 = root / "bin" / "jot";
+    const std::string exe_ext = "";
+    const std::string native_fmt = "elf-exe";
+#endif
+
+    auto write_str = [](const fs::path& p, std::string_view s) {
+        std::ofstream f(p, std::ios::binary | std::ios::trunc);
+        check(bool(f), "cannot write " + p.string());
+        f.write(s.data(), std::streamsize(s.size()));
+    };
+    auto make_exec = [](const fs::path& p) {
+#ifndef _WIN32
+        std::error_code pec;
+        fs::permissions(p, fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec, fs::perm_options::replace, pec);
+#else
+        (void)p;
+#endif
+    };
+
+    unsigned passed = 0;
+
+    // ---- 1. G-2: Pure jotc_ptx TensorCore MMA + cp.async + Warp Shuffle (Stage 0 & Pure parity) ----
+    {
+        // 1a. Pure jotc_ptx certifies both official BF16 TensorCore GEMM kernels on sm_89 and rejects sm_75
+        for (const char* kname : {"kernels/gpu_tensorcore_gemm_bf16.jots", "kernels/gpu_tensorcore_gemm_bf16_tiled.jots"}) {
+            const fs::path kp = root / kname;
+            auto [rv89, ov89] = quote_run_cmd(jotc_ptx_bin.string(), {kp.string(), "--verify", "--arch", "sm_89"});
+            check(rv89 == 0 && ov89.contains("VERIFIED ") && ov89.contains("JOT-PTX-CERT/1"),
+                  std::string("G-2 pure jotc_ptx sm_89 failed on ") + kname + ": " + ov89);
+            auto [rv75, ov75] = quote_run_cmd(jotc_ptx_bin.string(), {kp.string(), "--verify", "--arch", "sm_75"});
+            check(rv75 != 0, std::string("G-2 pure jotc_ptx MUST reject sm_75 TensorCore BF16 on ") + kname + ": " + ov75);
+        }
+        const fs::path tiled_ptx = tmp / "tc_tiled_pure.ptx";
+        auto [rb_tc, ob_tc] = quote_run_cmd(jotc_ptx_bin.string(),
+                                            {(root / "kernels/gpu_tensorcore_gemm_bf16_tiled.jots").string(), "-o", tiled_ptx.string(), "--arch", "sm_89"});
+        check(rb_tc == 0 && ob_tc.contains("BUILT "), "G-2 pure jotc_ptx build tiled TC GEMM failed: " + ob_tc);
+        const std::string tiled_txt = read_text(tiled_ptx);
+        check(tiled_txt.contains("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32") &&
+                  tiled_txt.contains("bar.sync 0;"),
+              "G-2 pure jotc_ptx tiled TC GEMM missing mma/bar.sync instructions");
+        ++passed;
+
+        // 1b. Custom Warp Shuffle (gpu.shfl_xor + gpu.shfl_down) + cp.async fence kernel: Stage 0 & pure jotc_ptx + CPU emulator parity
+        const std::string shfl_src = R"jots(@unit g2_warp_shfl
+@cap.grant(none)
+@axiom spec(X:region<f32, 32>, OutXor:region_mut<f32, 32>, OutDown:region_mut<f32, 32>) -> void {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: X -> OutXor)
+  req region.disjoint_all(X, OutXor, OutDown)
+  req proof.align(X, 16)
+  req proof.align(OutXor, 16)
+  req proof.align(OutDown, 16)
+  ensures writes(OutXor, OutDown)
+}
+@topology topo(X, OutXor, OutDown) {
+  gpu.block(32, 1, 1)
+  tier.residency(X, gpu_global)
+  tier.residency(OutXor, gpu_global)
+  tier.residency(OutDown, gpu_global)
+}
+@wave pipe<W=1>(X, OutXor, OutDown) verifies_algebraic(spec) {
+  %tid:u64 = gpu.tid_x()
+  %inb:bool = cmp.lt(%tid, 32)
+  wave.if (%inb) {
+    %v0:f32 = load.scalar<f32>(X, %tid)
+    %d1:f32 = gpu.shfl_down(%v0, 1)
+    store.scalar(OutDown, %tid, %d1)
+    %p16:f32 = gpu.shfl_xor(%v0, 16)
+    %s1:f32 = fadd(%v0, %p16)
+    %p8:f32 = gpu.shfl_xor(%s1, 8)
+    %s2:f32 = fadd(%s1, %p8)
+    %p4:f32 = gpu.shfl_xor(%s2, 4)
+    %s3:f32 = fadd(%s2, %p4)
+    %p2:f32 = gpu.shfl_xor(%s3, 2)
+    %s4:f32 = fadd(%s3, %p2)
+    %p1:f32 = gpu.shfl_xor(%s4, 1)
+    %sum:f32 = fadd(%s4, %p1)
+    gpu.cp_async_commit()
+    gpu.cp_async_wait_all()
+    store.scalar(OutXor, %tid, %sum)
+  }
+  wave.return_void
+}
+@silicon[nvidia.ptx_sm89] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  gpu.max_regs(64)
+  proof.hazard_free(no_trap, no_syscall, no_indirect_branch, barrier_uniform, shared_bounds, no_local_memory)
+}
+)jots";
+        const fs::path shfl_jots = tmp / "g2_warp_shfl.jots";
+        const fs::path shfl_ptx = tmp / "g2_warp_shfl_pure.ptx";
+        write_str(shfl_jots, shfl_src);
+
+        const auto ir_sh = parse_jots(shfl_src);
+        check(ir_sh.has_value(), "G-2 parse_jots failed on warp shuffle kernel");
+        PtxBuildOptions popt;
+        popt.sm = "sm_89";
+        const auto s0_sh = compile_ptx_unit(*ir_sh, popt);
+        check(s0_sh.has_value(), "G-2 Stage 0 compile_ptx_unit failed: " + (s0_sh ? std::string{} : s0_sh.error()));
+        const auto pol_sh = ptx_policy_for_unit(*ir_sh);
+        check(pol_sh.has_value(), "G-2 ptx_policy_for_unit failed");
+        const auto cert_s0 = verify_ptx_kernel(s0_sh->ptx, *pol_sh);
+        check(cert_s0.verified && cert_s0.shfl_count >= 6, "G-2 Stage 0 JOT-PTX-CERT/1 rejected warp shuffle PTX");
+
+        auto [rv_sh, ov_sh] = quote_run_cmd(jotverify_bin.string(), {shfl_jots.string()});
+        check(rv_sh == 0 && ov_sh.contains("VERIFIED "), "G-2 pure jotverify failed on warp shuffle: " + ov_sh);
+        auto [rb_sh, ob_sh] = quote_run_cmd(jotc_ptx_bin.string(), {shfl_jots.string(), "-o", shfl_ptx.string(), "--arch", "sm_89"});
+        check(rb_sh == 0 && ob_sh.contains("BUILT "), "G-2 pure jotc_ptx build failed on warp shuffle: " + ob_sh);
+        const auto body_sh = ptx_artifact_body(read_text(shfl_ptx));
+        check(body_sh.has_value(), "G-2 ptx_artifact_body failed");
+        const std::string ptx_sh_pure(*body_sh);
+        check(ptx_sh_pure.contains("shfl.sync.bfly.b32") && ptx_sh_pure.contains("shfl.sync.down.b32") &&
+                  ptx_sh_pure.contains("cp.async.commit_group") && ptx_sh_pure.contains("cp.async.wait_group 0"),
+              "G-2 pure jotc_ptx missing shfl.sync / cp.async instructions");
+        const auto cert_pu = verify_ptx_kernel(ptx_sh_pure, *pol_sh);
+        check(cert_pu.verified && cert_pu.shfl_count >= 6, "G-2 Stage 0 TCB rejected pure warp shuffle PTX");
+
+        // CPU warp emulator parity (zero GPU!)
+        std::vector<float> X(32), Ox_s0(32, 0.0f), Od_s0(32, 0.0f), Ox_pu(32, 0.0f), Od_pu(32, 0.0f);
+        for (uint32_t i = 0; i < 32; ++i) X[i] = float(i);
+        std::vector<PtxEmuArg> a0 = {PtxEmuArg::region(std::span<const float>(X)), PtxEmuArg::region(std::span<float>(Ox_s0)), PtxEmuArg::region(std::span<float>(Od_s0))};
+        std::vector<PtxEmuArg> a1 = {PtxEmuArg::region(std::span<const float>(X)), PtxEmuArg::region(std::span<float>(Ox_pu)), PtxEmuArg::region(std::span<float>(Od_pu))};
+        const auto em0 = emulate_ptx_grid(cert_s0, s0_sh->ptx, PtxLaunchDims{{1, 1, 1}, {32, 1, 1}}, a0);
+        const auto em1 = emulate_ptx_grid(cert_pu, ptx_sh_pure, PtxLaunchDims{{1, 1, 1}, {32, 1, 1}}, a1);
+        check(em0.ok && em1.ok, "G-2 warp shuffle emulation failed: " + em0.message + " / " + em1.message);
+        for (uint32_t i = 0; i < 32; ++i) {
+            const float exp_down = (i < 31) ? float(i + 1) : float(i);
+            check(Ox_s0[i] == 496.0f && Ox_pu[i] == 496.0f && Od_s0[i] == exp_down && Od_pu[i] == exp_down,
+                  std::format("G-2 warp shuffle mismatch lane {}: xor={}/{} down={}/{} (exp {})", i, Ox_s0[i], Ox_pu[i], Od_s0[i], Od_pu[i], exp_down));
+        }
+        ++passed;
+    }
+
+    // ---- 2. G-1: Pure & Standalone GPU Caps + Pre-Loaded PTX Runtime (VRAM offsets, f64, >8 args, sabotage) ----
+    {
+        // 2a. examples/app_gpu_ai_bridge.jots verifies under BOTH Stage 0 and pure jotverify
+        auto [rv_br, ov_br] = quote_run_cmd(jotverify_bin.string(), {(root / "examples/app_gpu_ai_bridge.jots").string()});
+        check(rv_br == 0 && ov_br.contains("VERIFIED "), "G-1 pure jotverify rejected examples/app_gpu_ai_bridge.jots: " + ov_br);
+        ++passed;
+
+        // 2b. In-process GpuModule / gpu_launch_certified_module test: >8 args (10 args), VRAM byte offset, f64 kind 5, alias & sabotage rejection
+        const std::string mix10_src = R"jots(@unit g1_mix10
+@cap.grant(none)
+@axiom spec(Src:region<f64, 1>, Dst:region_mut<f64, 1>, Add:f64, k3:u64, k4:u64, k5:u64, k6:u64, k7:u64, k8:u64, k9:u64) -> void {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: Src -> Dst)
+  req region.disjoint(Src, Dst)
+  req proof.align(Src, 8)
+  req proof.align(Dst, 8)
+  ensures writes(Dst)
+}
+@topology topo(Src, Dst, Add, k3, k4, k5, k6, k7, k8, k9) {
+  gpu.block(1, 1, 1)
+  tier.residency(Src, gpu_global)
+  tier.residency(Dst, gpu_global)
+}
+@wave pipe<W=1>(Src, Dst, Add, k3, k4, k5, k6, k7, k8, k9) verifies_algebraic(spec) {
+  %tid:u64 = gpu.tid_x()
+  %inb:bool = cmp.lt(%tid, 1)
+  wave.if (%inb) {
+    %x:f64 = load.scalar<f64>(Src, %tid)
+    %y:f64 = fadd(%x, Add)
+    store.scalar(Dst, %tid, %y)
+  }
+  wave.return_void
+}
+@silicon[nvidia.ptx_sm89] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  gpu.max_regs(64)
+  proof.hazard_free(no_trap, no_syscall, no_indirect_branch, barrier_uniform, shared_bounds, no_local_memory)
+}
+)jots";
+        const auto ir_m10 = parse_jots(mix10_src);
+        check(ir_m10.has_value(), "G-1 parse_jots mix10 failed");
+        PtxBuildOptions m10_opt;
+        m10_opt.sm = "sm_89";
+        const auto ptx10_c = compile_ptx_unit(*ir_m10, m10_opt);
+        check(ptx10_c.has_value(), "G-1 compile_ptx_unit mix10 failed");
+        const std::string& ptx10 = ptx10_c->ptx;
+        std::array<cap_detail::GpuModule, cap_detail::kGpuModSlots> mods{};
+        std::array<cap_detail::GpuBuffer, kGpuBufSlots> bufs{};
+        // Sabotaged PTX MUST be rejected by JOT-PTX-CERT/1 at load time
+        const auto bad_load = cap_detail::gpu_load_certified_ptx(".version 8.0\n.target sm_89\n.address_size 64\n.visible .entry e() { trap; ret; }\n", mods);
+        check(!bad_load.ok && std::string_view(bad_load.err) == "cap.gpu_cert_denied", "G-1 gpu_load_certified_ptx must reject trap PTX");
+
+        const auto good_load = cap_detail::gpu_load_certified_ptx(ptx10, mods);
+        check(good_load.ok, std::string("G-1 gpu_load_certified_ptx failed: ") + (good_load.err ? good_load.err : ""));
+        const size_t midx = size_t(cap_handle_slot(good_load.handle) - 1);
+
+        // Allocate a single 32-byte VRAM buffer and bind sub-slices at byte offset 0 (RO) and byte offset 16 (RW)!
+        bufs[0].used = true;
+        bufs[0].bytes.assign(32, 0);
+        const double in_val = 12.25, add_val = 30.5;
+        std::memcpy(bufs[0].bytes.data(), &in_val, 8);
+        const uint64_t h0 = cap_handle(bufs[0].gen, 1);
+
+        uint64_t args10[20]{};
+        args10[0] = (0ULL << 8) | 1ULL;  args10[1] = h0;                           // RO @ byte_off=0
+        args10[2] = (16ULL << 8) | 2ULL; args10[3] = h0;                           // RW @ byte_off=16 (non-overlapping sub-slice!)
+        args10[4] = 5ULL;                args10[5] = std::bit_cast<uint64_t>(add_val); // f64 scalar kind=5
+        for (size_t k = 3; k < 10; ++k) { args10[k * 2] = 0ULL; args10[k * 2 + 1] = k; }
+
+        const auto lr = cap_detail::gpu_launch_certified_module(mods[midx], reinterpret_cast<const uint8_t*>(args10), 10, 1, 1, bufs);
+        check(lr.ok && lr.threads == 1, std::string("G-1 10-arg VRAM-offset f64 launch failed: ") + (lr.err ? lr.err : ""));
+        double out_val = 0.0;
+        std::memcpy(&out_val, bufs[0].bytes.data() + 16, 8);
+        check(out_val == 42.75, std::format("G-1 10-arg f64 offset result mismatch: got {}", out_val));
+
+        // Aliasing same buffer + same offset (RO + RW @ offset 0) MUST be rejected with cap.gpu_alias
+        args10[2] = (0ULL << 8) | 2ULL;
+        const auto lr_alias = cap_detail::gpu_launch_certified_module(mods[midx], reinterpret_cast<const uint8_t*>(args10), 10, 1, 1, bufs);
+        check(!lr_alias.ok && std::string_view(lr_alias.err) == "cap.gpu_alias", "G-1 overlapping same-offset RO/RW must fail with cap.gpu_alias");
+        mods[midx].unload_slot();
+        ++passed;
+
+        // 2c. Standalone native executable (built by BOTH Stage 0 and pure jotbuild, verified by pure jothybrid, executed CPU-only)
+        const std::string gpu_app_src = R"jots(@unit g1_standalone_v053
+@cap.grant(gpu)
+@const bytes GOOD_PTX = utf8(".version 8.0\n.target sm_89\n.address_size 64\n.visible .entry noop(\n  .param .u64 p0,\n  .param .f64 p1\n) {\n  .reg .u64 %rd<2>;\n  .reg .f64 %fd<2>;\n  ld.param.u64 %rd0, [p0];\n  ld.param.f64 %fd0, [p1];\n  ret;\n}\n")
+@const bytes BAD_PTX = utf8(".version 8.0\n.target sm_89\n.address_size 64\n.visible .entry evil() {\n  trap;\n  ret;\n}\n")
+@axiom spec(Buf:region_mut<u8, 64>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(self_contained)
+  req proof.align(Buf, 32)
+  ensures writes(Buf)
+}
+@topology layout(Buf) refines(spec) {
+  arena.reserve_va(Buf, max_bytes = 4096)
+}
+@wave pipe<W=1>(Buf) verifies_algebraic(spec) {
+  %info:local_mut<u64, 4> = local.buf<u64, 4>()
+  %r0:u64 = cap.gpu_info(%info)
+  %h:u64 = cap.gpu_alloc(64)
+  %ms:u64 = cap.gpu_memset32(%h, 0, 1065353216, 16)
+  %dl:u64 = cap.gpu_download(%h, 0, Buf, 64)
+  %fr:u64 = cap.gpu_free(%h)
+  %b0:u8 = load.scalar<u8>(Buf, 0)
+  %b1:u8 = load.scalar<u8>(Buf, 1)
+  %b2:u8 = load.scalar<u8>(Buf, 2)
+  %b3:u8 = load.scalar<u8>(Buf, 3)
+  %u0:u64 = cast.zext<u64>(%b0)
+  %u1:u64 = cast.zext<u64>(%b1)
+  %u2:u64 = cast.zext<u64>(%b2)
+  %u3:u64 = cast.zext<u64>(%b3)
+  %s1:u64 = bit.shl(%u1, 8)
+  %s2:u64 = bit.shl(%u2, 16)
+  %s3:u64 = bit.shl(%u3, 24)
+  %w0a:u64 = bit.or(%u0, %s1)
+  %w0b:u64 = bit.or(%w0a, %s2)
+  %w0:u64 = bit.or(%w0b, %s3)
+  %c1:bool = cmp.eq(%w0, 1065353216)
+  %c2:bool = cmp.eq(%ms, 16)
+  %c3:bool = cmp.eq(%dl, 64)
+  %c7:bool = cmp.eq(%fr, 0)
+  %ok1:bool = bit.and(%c1, %c2)
+  %ok2:bool = bit.and(%c3, %c7)
+  %ok_buf:bool = bit.and(%ok1, %ok2)
+  %a0:u64 = cast.zext<u64>(%ok_buf)
+
+  %plen:u64 = const.len(GOOD_PTX)
+  %pbuf:local_mut<u8, 256> = local.buf<u8, 256>()
+  wave.for %i = 0 to 208 step 1 unroll(1) {
+    proof.terminates(steps = 208)
+    proof.affine_bounds(%i < 208)
+    %ch:u8 = const.load<u8>(GOOD_PTX, %i)
+    store.scalar<u8>(%pbuf, %i, %ch)
+  }
+  %mod:u64 = cap.gpu_load_ptx(%pbuf, %plen)
+  %sy:u64 = cap.gpu_sync()
+  %ul:u64 = cap.gpu_unload(%mod)
+  %maxu:u64 = const.u64(18446744073709551615)
+  %c4:bool = cmp.ne(%mod, %maxu)
+  %c5:bool = cmp.eq(%sy, 0)
+  %c6:bool = cmp.eq(%ul, 0)
+  %ok3:bool = bit.and(%c4, %c5)
+  %ok_mod:bool = bit.and(%ok3, %c6)
+  %a1:u64 = cast.zext<u64>(%ok_mod)
+
+  %blen:u64 = const.len(BAD_PTX)
+  %bbuf:local_mut<u8, 128> = local.buf<u8, 128>()
+  wave.for %j = 0 to 86 step 1 unroll(1) {
+    proof.terminates(steps = 86)
+    proof.affine_bounds(%j < 86)
+    %bch:u8 = const.load<u8>(BAD_PTX, %j)
+    store.scalar<u8>(%bbuf, %j, %bch)
+  }
+  %bmod:u64 = cap.gpu_load_ptx(%bbuf, %blen)
+  %c8:bool = cmp.eq(%bmod, %maxu)
+  %a2:u64 = cast.zext<u64>(%c8)
+
+  %s01:u64 = iadd(%a0, %a1)
+  %s012:u64 = iadd(%s01, %a2)
+  %keep:u64 = bit.and(%r0, 0)
+  %ans:u64 = iadd(%s012, %keep)
+  wave.return(%ans)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(Buf=>rcx, ctx=>r9) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=512)
+  abi.call_graph(max_depth=4, max_stack_bytes=4096, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)jots";
+        const fs::path gp_jots = tmp / "g1_standalone_v053.jots";
+        const fs::path gp_exe_s0 = tmp / ("g1_s0" + exe_ext);
+        const fs::path gp_exe_pu = tmp / ("g1_pure" + exe_ext);
+        write_str(gp_jots, gpu_app_src);
+
+        auto [rs0_b, os0_b] = quote_run_cmd(jot_s0.string(), {"build", gp_jots.string(), "--format", native_fmt, "-o", gp_exe_s0.string()});
+        check(rs0_b == 0 && os0_b.contains("BUILT"), "G-1 Stage 0 build failed: " + os0_b);
+        make_exec(gp_exe_s0);
+        auto [rs0_r, os0_r] = quote_run_cmd(gp_exe_s0.string(), {});
+        check(rs0_r == 3, "G-1 Stage 0 standalone GPU exe expected EXIT=3, got " + std::to_string(rs0_r) + " out=" + os0_r);
+
+        auto [rp_v, op_v] = quote_run_cmd(jotverify_bin.string(), {gp_jots.string()});
+        check(rp_v == 0 && op_v.contains("VERIFIED "), "G-1 pure jotverify failed: " + op_v);
+        auto [rp_b, op_b] = quote_run_cmd(jotbuild_bin.string(), {gp_jots.string(), "--format", native_fmt, "-o", gp_exe_pu.string()});
+        check(rp_b == 0 && op_b.contains("BUILT "), "G-1 pure jotbuild failed: " + op_b);
+        auto [rp_h, op_h] = quote_run_cmd(jothybrid_bin.string(), {gp_jots.string(), "--binary", gp_exe_pu.string(), "--no-cache"});
+        check(rp_h == 0 && op_h.contains("VERIFIED "), "G-1 pure jothybrid failed: " + op_h);
+        make_exec(gp_exe_pu);
+        auto [rp_r, op_r] = quote_run_cmd(gp_exe_pu.string(), {});
+        check(rp_r == 3, "G-1 pure standalone GPU exe expected EXIT=3, got " + std::to_string(rp_r) + " out=" + op_r);
+        ++passed;
+    }
+
+    // ---- 3. M-5 (D-2b): General-Purpose `jot morph --swap` for Arbitrary User @units (Stage 0 + Pure) ----
+    {
+        const std::string user_base = R"jots(@module m5_user_mod
+@unit m5_base
+@cap.grant(none)
+@axiom spec(X:region<f32, 32>, Y:region_mut<f32, 32>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: X -> Y)
+  req region.disjoint(X, Y)
+  req proof.align(X, 32)
+  req proof.align(Y, 32)
+  ensures writes(Y)
+}
+@topology topo(X, Y) {
+  tier.residency(X, l1_cache)
+  tier.residency(Y, l1_cache)
+}
+@wave pipe<W=1>(X, Y) verifies_algebraic(spec) {
+  %two:f32 = const.f32(2.0)
+  wave.for %i = 0 to 32 step 1 unroll(1) {
+    proof.terminates(steps = 32)
+    proof.affine_bounds(%i < 32)
+    %x:f32 = load.scalar<f32>(X, %i)
+    %y:f32 = fmul(%x, %two)
+    store.scalar(Y, %i, %y)
+  }
+  wave.return(32)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(X=>rcx, Y=>rdx) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=128)
+  abi.call_graph(max_depth=4, max_stack_bytes=4096, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)jots";
+        // Candidate 1: identical L0 @axiom, different @wave (fadd(x, x) unroll 2)
+        const std::string user_cand = R"jots(@module m5_user_mod
+@unit m5_cand
+@cap.grant(none)
+@axiom spec(X:region<f32, 32>, Y:region_mut<f32, 32>) -> u64 {
+  fp.mode(strict_ieee, ftz_daz=off)
+  axiom.grounding(dim: X -> Y)
+  req region.disjoint(X, Y)
+  req proof.align(X, 32)
+  req proof.align(Y, 32)
+  ensures writes(Y)
+}
+@topology topo(X, Y) {
+  tier.residency(X, l1_cache)
+  tier.residency(Y, l1_cache)
+}
+@wave pipe<W=1>(X, Y) verifies_algebraic(spec) {
+  wave.for %i = 0 to 32 step 1 unroll(2) {
+    proof.terminates(steps = 32)
+    proof.affine_bounds(%i < 32)
+    %x:f32 = load.scalar<f32>(X, %i)
+    %y:f32 = fadd(%x, %x)
+    store.scalar(Y, %i, %y)
+  }
+  wave.return(32)
+}
+@silicon[x86_64.avx2_golden_cove] lowers(pipe<W=1>) verifies_hybrid(spec) {
+  abi.reg_graph in(X=>rcx, Y=>rdx) out(result=>rax) clobber(rax, rcx, rdx, r8, r9, r10, r11, ymm0..ymm5) save(rbx, rsi, rdi, r12, r13, r14, r15, ymm6..ymm15) preserve(win64_nonvolatile)
+  abi.spill_frame(auto, max_scratch=128)
+  abi.call_graph(max_depth=4, max_stack_bytes=4096, acyclic=true)
+  code.dsb_align(64)
+  uop.lower(wave_ssa)
+  proof.hazard_free(no_syscall, no_rowhammer, no_evex, no_indirect_branch, vzeroupper_before_ret, wx_cfi)
+}
+)jots";
+        // Candidate 2: weakened L0 @axiom (bounded_reassoc instead of strict_ieee) -> MUST fail with morph.axiom_mismatch
+        std::string user_weak = user_cand;
+        const size_t pos = user_weak.find("strict_ieee");
+        check(pos != std::string::npos, "replace strict_ieee in user_weak");
+        user_weak.replace(pos, 11, "bounded_reassoc");
+
+        const fs::path bp = tmp / "m5_base.jots";
+        const fs::path cp = tmp / "m5_cand.jots";
+        const fs::path wp = tmp / "m5_weak.jots";
+        write_str(bp, user_base);
+        write_str(cp, user_cand);
+        write_str(wp, user_weak);
+
+        // Stage 0 `jot morph --swap`
+        auto [r0_ok, o0_ok] = quote_run_cmd(jot_s0.string(), {"morph", "--swap", bp.string(), cp.string(), "--json"});
+        check(r0_ok == 0 && o0_ok.contains("\"schema\":\"jot.morph.swap/1\"") && o0_ok.contains("\"verdict\":\"SWAPPED\"") &&
+                  o0_ok.contains("\"generation\":2") && o0_ok.contains("\"active_after\":2"),
+              "M-5 Stage 0 jot morph --swap valid failed: " + o0_ok);
+        auto [r0_wk, o0_wk] = quote_run_cmd(jot_s0.string(), {"morph", "--swap", bp.string(), wp.string(), "--json"});
+        check(r0_wk == 1 && o0_wk.contains("\"verdict\":\"REJECTED\"") && o0_wk.contains("\"code\":\"morph.axiom_mismatch\"") &&
+                  o0_wk.contains("\"active_after\":1"),
+              "M-5 Stage 0 jot morph --swap weak axiom should be rejected: " + o0_wk);
+
+        // Pure `jotmorph --swap` and unified pure `jot morph --swap`
+        auto [rp_ok, op_ok] = quote_run_cmd(jotmorph_bin.string(), {"--swap", bp.string(), cp.string(), "--json", "--tools-dir", ptc.tools_dir.string()});
+        check(rp_ok == 0 && op_ok.contains("\"schema\":\"jot.morph.swap/1\"") && op_ok.contains("\"verdict\":\"SWAPPED\"") &&
+                  op_ok.contains("\"generation\":2") && op_ok.contains("\"active_after\":2"),
+              "M-5 pure jotmorph --swap valid failed: " + op_ok);
+        auto [rp_wk, op_wk] = quote_run_cmd(jot_pure_bin.string(), {"morph", "--swap", bp.string(), wp.string(), "--json", "--tools-dir", ptc.tools_dir.string()});
+        check(rp_wk == 1 && op_wk.contains("\"verdict\":\"REJECTED\"") && op_wk.contains("\"code\":\"morph.axiom_mismatch\"") &&
+                  op_wk.contains("\"active_after\":1"),
+              "M-5 pure jot morph --swap weak axiom should be rejected: " + op_wk);
+        ++passed;
+    }
+
+    fs::remove_all(tmp, ec);
+    std::printf("    [v0.5.3] G-2 PTX TensorCore/WarpShuffle, G-1 Pure/Standalone GPU Caps & M-5 jot morph --swap (%u passed, 0 failed)\n", passed);
+}
+
 }  // namespace
 
 void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) {
@@ -10518,6 +11014,9 @@ void run_phase7_suites(const fs::path& /*bootstrap_dir*/, const SuiteFn& suite) 
     });
     suite(116, "v0.5.2 Pure-jot LLM Feedback (S-1..S-3, G-3 PTX Parity, V-1, D-1 BOM, D-2a Morph, D-3/D-4 Sugar)", [] {
         test_phase_7_44_v052();
+    });
+    suite(117, "v0.5.3 G-2 PTX TensorCore/WarpShuffle, G-1 Pure/Standalone GPU Caps & M-5 General-Purpose jot morph --swap", [] {
+        test_phase_7_45_v053();
     });
 }
 

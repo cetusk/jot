@@ -932,6 +932,8 @@ void print_usage(FILE* f) {
     jot_io::println(f, "           Phase 4.9A: static baseline vs live-morphing (kernels/morph: StreamFilter, CacheTriad, RealTimeWave2D) + 5 live sabotage attempts");
     jot_io::println(f, "       jot morph --demo [--port <0..65535> (8765)] [--duration-sec <N>]");
     jot_io::println(f, "           live comparison dashboard on 127.0.0.1 only; --port 0: any free port (see the printed URL); ends on POST /api/shutdown or after N s");
+    jot_io::println(f, "       jot morph --swap <baseline.jots> <candidate.jots> [--json]");
+    jot_io::println(f, "           general-purpose certified live-morph gate for arbitrary user @units under a pinned JOT-AXIOM/1 digest");
     jot_io::println(f, "       jot link <manifest.jotg> [--json] [--cache-dir <dir>] [--no-cache]");
     jot_io::println(f, "           v0.1.5 JOT-COMP-CERT/1 compositional Merkle DAG proof linker with O(delta) incremental verification");
     jot_io::println(f, "       jot opt <file.jots> [--write <out.jots>] [--iters <N>] [--bench-n <N>] [--no-unroll] [--no-fma] [--no-bench] [--json]");
@@ -2562,11 +2564,12 @@ int cmd_probe(bool json) {
 
 std::filesystem::path find_examples();
 
-// Phase 4.9A: jot morph --bench [--json] | --demo [--port <P>] [--duration-sec <N>]
+// Phase 4.9A / v0.5.3: jot morph --bench [--json] | --demo [--port <P>] [--duration-sec <N>] | --swap <base.jots> <cand.jots> [--json]
 int cmd_morph(const std::vector<std::string>& args, bool json) {
-    bool bench = false, demo = false;
+    bool bench = false, demo = false, swap = false;
     uint16_t port = 8765;
     uint32_t duration = 0;
+    std::string base_file, cand_file;
     const auto number = [](const std::string& s, auto& out) {
         const auto r = std::from_chars(s.data(), s.data() + s.size(), out);
         return !s.empty() && r.ec == std::errc() && r.ptr == s.data() + s.size();
@@ -2576,14 +2579,24 @@ int cmd_morph(const std::vector<std::string>& args, bool json) {
         const bool value = i + 1 < args.size();
         if (args[i] == "--bench") bench = true;
         else if (args[i] == "--demo") demo = true;
-        else if (args[i] == "--port") ok = demo_option = value && number(args[++i], port);
+        else if (args[i] == "--swap") {
+            if (swap || i + 2 >= args.size()) {
+                ok = false;
+            } else {
+                swap = true;
+                base_file = args[++i];
+                cand_file = args[++i];
+            }
+        } else if (args[i] == "--port") ok = demo_option = value && number(args[++i], port);
         else if (args[i] == "--duration-sec") ok = demo_option = value && number(args[++i], duration);
         else ok = false;
     }
-    if (!ok || bench == demo || (bench && demo_option) || (demo && json)) {
+    const int modes = int(bench) + int(demo) + int(swap);
+    if (!ok || modes != 1 || (!demo && demo_option) || (demo && json)) {
         print_usage(stderr);
         return 1;
     }
+    if (swap) return run_morph_swap(base_file, cand_file, json);
     const std::filesystem::path root = find_examples().parent_path();  // the checkout: kernels/ is next to examples/
     return bench ? run_morph_bench(json, root) : run_morph_demo(port, duration, root);
 }

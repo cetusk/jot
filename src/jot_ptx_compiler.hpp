@@ -1648,6 +1648,35 @@ private:
             bind(name, out);
             return;
         }
+        if (op_name == "gpu.shfl_xor" || op_name == "gpu.shfl_down") {
+            nargs(2);
+            if (t != VT::F32 && t != VT::U32 && t != VT::I32) {
+                fail(std::format("{} requires 32-bit scalar type (f32/u32/i32), got {}", op_name, vt_name(t)));
+            }
+            if (cross_) fail(std::format("{} in a cross-ISA lowering", op_name));
+            const uint64_t threads = uint64_t(block_[0]) * block_[1] * block_[2];
+            if (threads % 32 != 0) fail(std::format("{} needs whole warps (gpu.block threads {} is not a multiple of 32)", op_name, threads));
+            const int src_r = reg(get(a[0], t));
+            POp delta_op;
+            if (auto uimm = tcb_detail::parse_uint(trim(a[1])); uimm && *uimm <= 31) {
+                delta_op = T(std::to_string(*uimm));
+            } else {
+                const Value dv = get(a[1]);
+                if (dv.ty == VT::U32 || dv.ty == VT::I32) {
+                    delta_op = op(dv);
+                } else if (dv.ty == VT::U64 || dv.ty == VT::I64) {
+                    const int d32 = newv(RC::R);
+                    ins(dv.ty == VT::U64 ? "cvt.u32.u64" : "cvt.u32.s64", {V(d32), op(dv)}, true);
+                    delta_op = V(d32);
+                } else {
+                    fail(std::format("{} lane delta must be integer, got {}", op_name, vt_name(dv.ty)));
+                }
+            }
+            const char* sop = op_name == "gpu.shfl_xor" ? "shfl.sync.bfly.b32" : "shfl.sync.down.b32";
+            ins(sop, {V(def()), V(src_r), delta_op, T("31"), T("-1")}, true);
+            bind(name, out);
+            return;
+        }
         fail(std::format("gpu.unsupported_op: '{}' has no PTX lowering", op_name));
     }
 

@@ -455,8 +455,9 @@ struct CapResources {
     // v0.1.2: native framebuffer windows and zero-copy read-only mmaps
     std::array<cap_detail::NativeWindow, kWinSlots> wins{};
     std::array<cap_detail::MmapView, kMmapSlots> mmaps{};
-    // v0.1.4: zero-trust device buffer table
+    // v0.1.4 / v0.5.3 (G-1): zero-trust device buffer & pre-loaded PTX module tables
     std::array<cap_detail::GpuBuffer, kGpuBufSlots> gpu_bufs{};
+    std::array<cap_detail::GpuModule, cap_detail::kGpuModSlots> gpu_mods{};
     // v0.2.8: zero-libc kernel async I/O rings (Linux io_uring / Windows IOCP)
     std::array<cap_detail::IoRingSlot, cap_detail::kIoRingSlots> io_rings{};
     // v0.4.8: dynamic native library FFI handles (@cap.grant(ffi))
@@ -519,6 +520,7 @@ struct CapResources {
         for (cap_detail::NativeWindow& w : wins) w.close();
         for (cap_detail::MmapView& mm : mmaps) mm.close();
         for (cap_detail::GpuBuffer& g : gpu_bufs) g.free_slot();
+        for (cap_detail::GpuModule& m : gpu_mods) m.unload_slot();
         for (cap_detail::IoRingSlot& r : io_rings) r.close();
         for (FfiSym& s : ffi_syms) {
             s.fn = nullptr;
@@ -2424,6 +2426,51 @@ inline uint64_t dispatch_hi(CapContext& c, uint32_t op_id, const std::array<uint
                 ++c.telemetry.gpu_dispatches;
                 c.telemetry.gpu_threads += dr.threads;
                 return dr.threads;
+            }
+            // ---- v0.5.3 (G-1): pre-loaded PTX module, low-overhead launch, sync, memset32, unload ----
+            case kOpGpuLoadPtx: {  // (ptx_buf, ptx_len) -> mod_handle
+                if (!in_bounds(c, a[0], a[1], false)) return fail(c, "cap.buffer_bounds");
+                auto& R = res();
+                const std::string_view ptx(reinterpret_cast<const char*>(ptr(a[0])), size_t(a[1]));
+                const auto lr = gpu_load_certified_ptx(ptx, R.gpu_mods);
+                if (!lr.ok) return fail(c, lr.err ? lr.err : "cap.gpu_cert_denied");
+                return lr.handle;
+            }
+            case kOpGpuLaunch: {  // (mod_handle, args_buf, arg_count, grid_packed, block_packed) -> total_threads
+                if (a[2] > kGpuMaxArgs) return fail(c, "cap.gpu_args");
+                if (!in_bounds(c, a[1], a[2] << 4, false)) return fail(c, "cap.buffer_bounds");
+                const uint64_t slot = cap_handle_slot(a[0]);
+                const GpuModule* m = c.res && slot >= 1 && slot <= kGpuModSlots ? &c.res->gpu_mods[size_t(slot - 1)] : nullptr;
+                if (m == nullptr || !m->used || a[0] != cap_handle(m->gen, slot)) return fail(c, "cap.bad_handle");
+                auto& R = res();
+                const auto dr = gpu_launch_certified_module(*m, ptr(a[1]), a[2], a[3], a[4], R.gpu_bufs);
+                if (!dr.ok) return fail(c, dr.err ? dr.err : "cap.gpu_trap");
+                ++c.telemetry.gpu_dispatches;
+                c.telemetry.gpu_threads += dr.threads;
+                return dr.threads;
+            }
+            case kOpGpuSync: {  // () -> 0
+                return 0;
+            }
+            case kOpGpuMemset32: {  // (handle, off_bytes, val_u32, count) -> count
+                const uint64_t slot = cap_handle_slot(a[0]);
+                GpuBuffer* g = c.res && slot >= 1 && slot <= kGpuBufSlots ? &c.res->gpu_bufs[size_t(slot - 1)] : nullptr;
+                if (g == nullptr || !g->used || a[0] != cap_handle(g->gen, slot)) return fail(c, "cap.bad_handle");
+                if ((a[1] & 3u) != 0 || a[1] > g->bytes.size() || a[3] > (g->bytes.size() - a[1]) / 4u) {
+                    return fail(c, "cap.buffer_bounds");
+                }
+                const uint32_t v32 = uint32_t(a[2] & 0xFFFFFFFFu);
+                for (uint64_t i = 0; i < a[3]; ++i) {
+                    std::memcpy(g->bytes.data() + a[1] + i * 4u, &v32, 4);
+                }
+                return a[3];
+            }
+            case kOpGpuUnload: {  // (mod_handle) -> 0
+                const uint64_t slot = cap_handle_slot(a[0]);
+                GpuModule* m = c.res && slot >= 1 && slot <= kGpuModSlots ? &c.res->gpu_mods[size_t(slot - 1)] : nullptr;
+                if (m == nullptr || !m->used || a[0] != cap_handle(m->gen, slot)) return fail(c, "cap.bad_handle");
+                m->unload_slot();
+                return 0;
             }
             // ---- v0.2.8: zero-libc kernel async I/O ring (Linux io_uring / Windows IOCP) ----
             case kOpIoRingOpen: {  // (entries) -> ring_handle

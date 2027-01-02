@@ -2095,6 +2095,88 @@ inline int run_morph_demo(uint16_t port, uint32_t duration_sec, const std::files
     return clean ? 0 : 1;
 }
 
+// v0.5.3 (M-5 / D-2b): General-purpose certified morph swap for arbitrary user @units.
+// Pins the baseline unit's canonical JOT-AXIOM/1 digest, verifies & seals Generation 1, then runs the full zero-trust
+// morph gate (JOT-AXIOM/1 digest match -> verify_ir -> compile -> JOT-CERT/6 -> JOT-HYBRID/8 -> W^X RW->RX seal -> atomic swap)
+// on the candidate unit. Exit codes: 0 = SWAPPED, 1 = REJECTED (active generation unchanged), 2 = I/O or baseline error.
+inline int run_morph_swap(const std::filesystem::path& baseline_path, const std::filesystem::path& candidate_path, bool json) {
+    using namespace morph_detail;
+    const auto emit_err = [&](const std::string& msg) -> int {
+        if (json) {
+            Json j;
+            j.str("schema", "jot.morph.swap/1")
+                .str("verdict", "ERROR")
+                .flag("swapped", false)
+                .str("baseline", baseline_path.string())
+                .str("candidate", candidate_path.string())
+                .str("error", msg);
+            std::fprintf(stdout, "%s\n", j.done().c_str());
+            std::fflush(stdout);
+        } else {
+            std::fprintf(stderr, "jot morph --swap: %s\n", msg.c_str());
+        }
+        return 2;
+    };
+    const auto read_all = [](const std::filesystem::path& p) -> std::expected<std::string, std::string> {
+        std::ifstream f(p, std::ios::binary);
+        if (!f) return std::unexpected(std::format("cannot read '{}'", p.string()));
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        return ss.str();
+    };
+    auto base_txt = read_all(baseline_path);
+    if (!base_txt) return emit_err(base_txt.error());
+    auto cand_txt = read_all(candidate_path);
+    if (!cand_txt) return emit_err(cand_txt.error());
+
+    auto engine = MorphEngine::create(baseline_path.filename().string(), *base_txt);
+    if (!engine) return emit_err("baseline rejected: " + engine.error());
+
+    const MorphResult r = (*engine)->try_morph_source(candidate_path.filename().string(), *cand_txt, SabotageKind::None);
+    const std::string ax_hex = to_hex((*engine)->axiom_digest());
+    const std::string cand_ax_hex = to_hex(r.axiom_digest);
+    const std::string ir_hex = to_hex(r.ir_root);
+    const std::string cert_hex = to_hex(r.cert_digest);
+    if (json) {
+        Json j;
+        j.str("schema", "jot.morph.swap/1")
+            .str("verdict", r.outcome())
+            .flag("swapped", r.swapped)
+            .str("baseline", baseline_path.string())
+            .str("candidate", candidate_path.string())
+            .u64("generation", r.generation)
+            .u64("active_before", r.active_before)
+            .u64("active_after", r.active_after)
+            .str("axiom_digest", ax_hex)
+            .str("candidate_axiom_digest", cand_ax_hex)
+            .str("ir_root", ir_hex)
+            .str("cert_digest", cert_hex)
+            .u64("code_bytes", r.code_bytes)
+            .u64("wcet_upper_cycles", r.wcet_upper_cycles)
+            .num("compile_ms", r.compile_ms)
+            .num("verify_ms", r.verify_ms)
+            .num("seal_ms", r.seal_ms)
+            .num("total_ms", r.total_ms)
+            .str("code", r.code)
+            .str("where", r.where)
+            .str("message", r.message);
+        std::fprintf(stdout, "%s\n", j.done().c_str());
+        std::fflush(stdout);
+    } else if (r.swapped) {
+        std::fprintf(stdout, "SWAPPED %s -> %s (generation %llu -> %llu, axiom=%s.., cert=%s.., %.2f ms)\n",
+                     baseline_path.string().c_str(), candidate_path.string().c_str(),
+                     static_cast<unsigned long long>(r.active_before), static_cast<unsigned long long>(r.active_after),
+                     ax_hex.substr(0, 16).c_str(), cert_hex.substr(0, 16).c_str(), r.total_ms);
+        std::fflush(stdout);
+    } else {
+        std::fprintf(stdout, "REJECTED %s (%s %s: %s; active generation unchanged: %llu)\n",
+                     candidate_path.string().c_str(), r.code.c_str(), r.where.c_str(), r.message.c_str(),
+                     static_cast<unsigned long long>(r.active_after));
+        std::fflush(stdout);
+    }
+    return r.swapped ? 0 : 1;
+}
+
 }  // namespace jot
 
 #if defined(_MSC_VER)
